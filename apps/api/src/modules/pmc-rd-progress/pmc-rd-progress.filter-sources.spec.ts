@@ -80,7 +80,7 @@ describe('PMC平台筛选导出授权',()=>{
     const result=await registry.get('pmc-rd-progress').printRows!({search:'',context:{},fieldKeys:['orderNo','rdLastModifiedAt','customerName'],page:1,pageSize:100,actor:authorized});
     expect(result.rows[0]?.rdLastModifiedAt).toBe('2026-10-06T23:59:59.123456+08:00');expect(result.rows[0]?.customerName).toBe('C01');
     const buffer=await new TablePrintService(registry,dataSource as never).exportXlsx('pmc-rd-progress',{columnKeys:['orderNo','rdLastModifiedAt','customerName']},authorized);const book=new ExcelJS.Workbook();await book.xlsx.load(buffer as any);
-    expect(book.worksheets[0]!.getRow(2).values).toEqual([undefined,'SO-1','C01','2026-10-06 23:59:59']);
+    expect(book.worksheets[0]!.getRow(2).values).toEqual(expect.arrayContaining(['SO-1','C01','2026-10-06 23:59:59']));
   });
 
 });

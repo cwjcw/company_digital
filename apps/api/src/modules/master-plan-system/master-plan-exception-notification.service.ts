@@ -28,7 +28,8 @@ export class MasterPlanExceptionNotificationService {
     } catch (error) {
       await manager.query(`ROLLBACK TO SAVEPOINT ${savepoint}`);
       await manager.query(`RELEASE SAVEPOINT ${savepoint}`);
-      this.logger.warn(`主计划异常通知未入队（${tenantId}/${key}）；业务事务已继续，工作日汇总仍会重新统计未解决异常`);
+      const errorContext = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      this.logger.warn(`主计划异常通知未入队（${tenantId}/${key}）；业务事务已继续，工作日汇总仍会重新统计未解决异常；错误：${errorContext}`);
       return null;
     }
   }

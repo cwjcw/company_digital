@@ -54,6 +54,18 @@ describe("MasterPlanExceptionNotificationService", () => {
     expect(notifications.enqueueGroupEvent).not.toHaveBeenCalled();
   });
 
+  it("logs the enqueue exception details while keeping the business transaction recoverable", async () => {
+    const warn = jest.spyOn((service as any).logger, "warn").mockImplementation(() => undefined);
+    notifications.enqueueGroupEvent.mockRejectedValueOnce(new Error("notification insert failed"));
+
+    await expect(service.enqueueDemandConflict(manager, tenant, {
+      exception_key: "demand-consistency:hash", exception_type: "DEMAND_CONSISTENCY_BLOCKED", version: 5
+    }, { allocations: [], bases: [], reasons: ["源数据待确认"] })).resolves.toBeNull();
+
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("Error: notification insert failed"));
+    expect(manager.query).toHaveBeenCalledWith(expect.stringMatching(/^ROLLBACK TO SAVEPOINT mps_notify_/));
+  });
+
   it("queues terminal retry exhaustion with business details and a versioned dedup key", async () => {
     await service.enqueueOutboxRetryLimit(manager, tenant, {
       id: "internal-outbox-id", version: 7, actor_id: null, business_key: "ORD-2/ITEM-2",

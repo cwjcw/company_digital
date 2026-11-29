@@ -7,11 +7,11 @@ import { MasterPlanApplicationService } from './master-plan.application.service'
 import type { MasterPlanActor } from './master-plan.types';
 
 const actor:MasterPlanActor={tenantId:'TEST',userId:'0199eb00-0000-7000-8000-000000000099',username:'fixture',permissions:['*'],tableDataScopes:[],requestId:'fixture',source:'web'};
-it('preserves allocation import dates and excludes derived review dates from writable/template fields',async()=>{
+it('preserves allocation import dates and keeps local review-date fields writable',async()=>{
   const app=new MasterPlanApplicationService({query:jest.fn().mockResolvedValue([])} as never,{} as never);
   await expect(app.validateImportUpdates('mps-order-allocations',[{row:2,id:null,expectedVersion:null,values:{orderNumber:'SO',itemCode:'ITEM',allocatedQuantity:'1',divisionId:actor.userId,orderDate:'2026-10-01'}}],actor)).resolves.toEqual([]);
-  expect(reviewDueDateCreateFields).toHaveLength(10);
-  expect(reviewDueDateFields.filter(f=>['orderDate','productReviewDueDate'].includes(f.key)).every(f=>!f.editable)).toBe(true);
+  expect(reviewDueDateCreateFields).toHaveLength(9);
+  expect(reviewDueDateFields.filter(f=>['orderDate','productReviewDueDate'].includes(f.key)).every(f=>f.editable)).toBe(true);
 });
 
 const integration=process.env.KDOS_POSTGRES_INTEGRATION==='true'?describe:describe.skip;
