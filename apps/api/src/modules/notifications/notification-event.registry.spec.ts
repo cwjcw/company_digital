@@ -7,6 +7,10 @@ describe("Notification Event Registry", () => {
       allowedRecipientRules: ["FIXED_USERS"],
       templateVariables: expect.arrayContaining([{ key: "runId", label: "运行ID" }, { key: "errorReason", label: "错误原因" }]),
     });
+    expect(notificationEventDefinition("erp.sync.recovered")).toMatchObject({ moduleCode: "data-operations", resourceCode: "erp-order-sync",
+      allowedRecipientRules: ["FIXED_USERS"], templateVariables: expect.arrayContaining([{ key: "recordsInserted", label: "新增记录数" }]) });
+    expect(notificationEventDefinition("erp.order_sync.failed")).toMatchObject({ moduleCode: "data-operations", resourceCode: "erp-order-sync",
+      allowedRecipientRules: ["FIXED_USERS"], templateVariables: expect.arrayContaining([{ key: "nextExpectedAt", label: "预计下次同步时间" }]) });
   });
 
   it("registers the equipment fault and shipping plan events", () => {

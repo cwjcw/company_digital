@@ -23,7 +23,7 @@ export class OrderSyncController {
   @Post("runs") start(@Body() body: StartSyncRun, @Req() req: UserRequest) { assertImport(req); return this.application.start(body, actor(req)); }
   @Post("batches") commit(@Body() body: CommitSyncBatch, @Req() req: UserRequest) { assertImport(req); return this.application.commit(body, actor(req)); }
   @Post("runs/:runId/complete") complete(@Param("runId") runId: string, @Body() body: { sourceKey: string; metrics?: unknown }, @Req() req: UserRequest) { assertImport(req); return this.application.complete(runId, body.sourceKey, body.metrics, actor(req)); }
-  @Post("runs/:runId/fail") fail(@Param("runId") runId:string,@Body() body:{sourceKey:string;errorMessage:string;retryCount:number},@Req() req:UserRequest) { assertImport(req); return this.application.fail(runId,body.sourceKey,body.errorMessage,body.retryCount,actor(req)); }
+  @Post("runs/:runId/fail") fail(@Param("runId") runId:string,@Body() body:{sourceKey:string;errorMessage:string;retryCount:number;nextExpectedAt?:string|null},@Req() req:UserRequest) { assertImport(req); return this.application.fail(runId,body.sourceKey,body.errorMessage,body.retryCount,actor(req),body.nextExpectedAt); }
   @Get("report") report(@Req() req:UserRequest) { assertImport(req); return this.repository.report(); }
   @Get("projection-consumers") projectionConsumers(@Req() req:UserRequest) { assertImport(req); return this.repository.projectionConsumers(); }
   @Put("projection-consumers/:consumerKey") configureProjection(@Param("consumerKey") consumerKey:string,@Body() body:ConfigureProjectionConsumer,@Req() req:UserRequest) {

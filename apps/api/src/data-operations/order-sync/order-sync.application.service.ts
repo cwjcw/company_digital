@@ -7,6 +7,14 @@ import { NotificationService } from "../../modules/notifications/notification.se
 const recordTypes = new Set(["ORDER_HEADER","ORDER_LINE","DELIVERY_PLAN","OUTBOUND_LINE","INBOUND_LINE","INVENTORY"]);
 const tenantId = () => process.env.KDOS_DEFAULT_TENANT_CODE ?? "KAINAN";
 
+export function formatShanghaiTimestamp(value: unknown): string {
+  const date = value instanceof Date ? value : new Date(String(value ?? ""));
+  if (Number.isNaN(date.getTime())) return "时间不可用";
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }).formatToParts(date);
+  const part = (type: string) => parts.find(value => value.type === type)?.value ?? "00";
+  return `${part("year")}-${part("month")}-${part("day")} ${part("hour")}:${part("minute")}:${part("second")}`;
+}
+
 @Injectable()
 export class OrderSyncApplicationService {
   private readonly logger = new Logger(OrderSyncApplicationService.name);
@@ -44,27 +52,53 @@ export class OrderSyncApplicationService {
     return this.repository.commitBatch(input, actor);
   }
 
-  complete(runId: string, sourceKey: string, metrics: unknown, actor: SyncActor) {
-    return this.repository.completeRun(runId, sourceKey, metrics, actor);
+  async complete(runId: string, sourceKey: string, metrics: unknown, actor: SyncActor) {
+    const completed = await this.repository.completeRun(runId, sourceKey, metrics, actor);
+    if (!completed?.recovered || !completed.recovery) return completed;
+    const recovery = completed.recovery as Record<string, unknown>;
+    try {
+      await this.notifications.enqueueEvent(tenantId(), {
+        eventType: "erp.sync.recovered",
+        channel: "WECHAT_WORK",
+        dedupKey: `erp-sync-recovery:${sourceKey}:${runId}`,
+        payload: {
+          sourceName: completed.source_account_name ?? sourceKey,
+          firstFailedAt: formatShanghaiTimestamp(recovery.firstFailedAt),
+          recoveredAt: formatShanghaiTimestamp(completed.completed_at),
+          consecutiveFailureCount: recovery.consecutiveFailureCount ?? 0,
+          recordsRead: recovery.recordsRead ?? 0,
+          recordsInserted: recovery.recordsInserted ?? 0,
+          recordsUpdated: recovery.recordsUpdated ?? 0,
+          runId,
+          sourceStatus: completed.source_status === "ACTIVE" ? "同步已恢复（ACTIVE）" : String(completed.source_status ?? "状态未知"),
+        },
+        createdBy: actor.userId,
+      });
+    } catch (error) {
+      this.logger.error(`ERP同步已成功且来源已恢复，但恢复通知未能入队；source=${sourceKey}; run=${runId}; reason=${error instanceof Error ? error.message : String(error)}`);
+    }
+    return completed;
   }
 
-  async fail(runId: string, sourceKey: string, errorMessage: string, retryCount: number, actor: SyncActor) {
+  async fail(runId: string, sourceKey: string, errorMessage: string, retryCount: number, actor: SyncActor, nextExpectedAt?: string | null) {
     if (!sourceKey || !errorMessage || !Number.isInteger(retryCount) || retryCount < 0) throw new BadRequestException("失败记录参数无效");
-    const failed = await this.repository.failRun(runId,sourceKey,errorMessage,retryCount,actor);
+    const failed = await this.repository.failRun(runId,sourceKey,errorMessage,retryCount,actor,nextExpectedAt);
     if (!failed) return null;
     try {
       const phase = errorMessage.match(/阶段=([^，,]+)/)?.[1] ?? failed.run_type ?? "同步运行";
       await this.notifications.enqueueEvent(tenantId(), {
-        eventType: "erp.sync.failed",
+        eventType: "erp.order_sync.failed",
         channel: "WECHAT_WORK",
         dedupKey: `erp-sync-failure:${runId}`,
         payload: {
           sourceName: failed.source_account_name ?? failed.source_system ?? sourceKey,
           syncTask: `${String(failed.run_type ?? "ERP")}同步`,
-          failedAt: failed.completed_at,
+          failedAt: formatShanghaiTimestamp(failed.completed_at),
           failedPhase: phase,
           errorReason: errorMessage.slice(0, 1200),
-          lastSuccessfulAt: failed.last_successful_sync_at ?? "无成功记录",
+          consecutiveFailureCount: failed.consecutive_failure_count ?? 1,
+          lastSuccessfulAt: failed.last_successful_sync_at ? formatShanghaiTimestamp(failed.last_successful_sync_at) : "无成功记录",
+          nextExpectedAt: failed.next_expected_at ? formatShanghaiTimestamp(failed.next_expected_at) : "暂无可确认的自动调度时间",
           runId,
         },
         createdBy: actor.userId,

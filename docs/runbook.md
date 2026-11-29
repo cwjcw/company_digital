@@ -60,6 +60,8 @@ ERP订单 staging 同步由三个 user systemd timer 每30分钟独立运行。�
 
 N8N 每日 SSH 同步科加智能订单统一调用 `data-operations/order-sync/sync-kejia-orders.sh`。该入口固定使用科加账套、复用 2026-01-01 初始化/增量游标和只读 SQL 守卫，并在采集成功后排空销售订单正式投影；不得在 N8N Command 中展开数据库密码、API Key 或 SQL。
 
+订单staging失败预警使用 `erp.order_sync.failed`，恢复通知使用 `erp.sync.recovered`；两者复用现有Notification Outbox、MSG-001固定收件人和Dispatcher。时间显示为Asia/Shanghai的`YYYY-MM-DD HH:mm:ss`。失败次数按各自source从最后一次成功后计算；恢复仅由实际成功run将来源从FAILED改为ACTIVE时触发，并由`sourceKey + runId`去重。失败上下文带出数据源、阶段、操作、异常类型和原始消息；下次预计运行时间由同步进程读取对应活动systemd Timer的`NextElapseUSecRealtime`，Timer信息不可用时通知明确说明无法确认。迁移141从现有失败通知路由复制接收人配置，不新增调度任务。
+
 若 E10 批次持续满 1000 条且 `cursor_before = cursor_after`，必须立即停止 E10 timer/service；这表示 `datetime2(7)` 与 Python 微秒游标未统一或其他分页键失效。修复后先用真实源库连续验证至少两页游标推进，再将旧运行通过 fail Application Command 结束，手工执行一次增量恢复；确认所有流 `stalled_pages = 0` 且运行完成后才重新启用 timer。不得删除失败运行和批次审计记录。
 
 Check applied migrations and RLS with a privileged maintenance connection:

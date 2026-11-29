@@ -6,12 +6,13 @@ Command API. Initialization and incremental cursors are intentionally separate.
 """
 from __future__ import annotations
 
-import argparse, csv, hashlib, io, json, os, signal, sys, time
+import argparse, csv, hashlib, io, json, os, signal, subprocess, sys, time, traceback
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Sequence
+from zoneinfo import ZoneInfo
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -20,6 +21,35 @@ from dotenv import load_dotenv
 
 ROOT=Path(__file__).resolve().parents[2]; CONFIG=Path(__file__).with_name("sources.json")
 START=datetime(2026,1,1); MIN_BUSINESS_DATE=datetime(1900,1,1); LIMIT=1000; OVERLAP=timedelta(minutes=2); ZERO_UUID="00000000-0000-0000-0000-000000000000"; MIN_INT=-2147483648
+
+class SyncOperationError(RuntimeError):
+    pass
+
+def describe_source_error(config:dict, phase:str, operation:str, error:BaseException)->str:
+    message=str(error).strip() or "驱动未返回具体错误文本"
+    frames=traceback.extract_tb(error.__traceback__)
+    tds_prelogin=any("prelogin" in (frame.filename+frame.name).lower() for frame in frames)
+    if isinstance(error,TimeoutError):
+        if tds_prelogin:
+            operation="等待SQL Server TDS pre-login握手响应"
+            message += "；客户端堆栈确认超时发生在TDS pre-login响应等待阶段，网络或SQL Server监听端根因未确定"
+        else:
+            message += "；连接等待超时，现有异常不足以区分网络、数据库监听或其他原因"
+    account=config.get("account_name") or config.get("key") or "未知ERP数据源"
+    return f"数据源={account}（{config.get('key','unknown')}），阶段={phase}，操作={operation}，异常类型={type(error).__name__}，错误信息={message}"
+
+def next_scheduled_sync_at(source_key:str)->str|None:
+    """Read the actual next time from the existing per-source systemd timer."""
+    try:
+        result=subprocess.run(["systemctl","--user","show",f"kdos-erp-order-sync@{source_key}.timer","--property=NextElapseUSecRealtime","--value"],
+            check=True,capture_output=True,text=True,timeout=3)
+        raw=result.stdout.strip()
+        if not raw or raw.lower() in {"n/a","unknown"}: return None
+        value=raw.split(" ",1)[1].rsplit(" ",1)[0]
+        scheduled=datetime.strptime(value,"%Y-%m-%d %H:%M:%S").replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+        return scheduled.isoformat(timespec="seconds")
+    except (OSError,subprocess.SubprocessError,ValueError,IndexError):
+        return None
 
 def iso(v:Any)->str|None:
     if v is None:return None
@@ -68,18 +98,18 @@ class Source:
     def database(self):return self.db.database
     @property
     def adapter(self):return self.config["adapter"]
-    def query(self,sql:str,params:Sequence[Any]=()):
+    def query(self,sql:str,params:Sequence[Any]=(),operation:str="执行SQL Server只读查询"):
         upper=sql.strip().upper()
         if not upper.startswith("SELECT") or ";" in sql or any(f" {word} " in f" {upper} " for word in ["INSERT","UPDATE","DELETE","ALTER","DROP","CREATE","MERGE","TRUNCATE","EXEC","DBCC","NOLOCK"]):raise RuntimeError("只读保护拒绝SQL")
         for attempt in range(1,4):
             cur=self.connection.cursor()
             try:
                 cur.execute(sql,tuple(params)); cols=[c[0] for c in cur.description or []];return [dict(zip(cols,row)) for row in cur.fetchall()]
-            except Exception:
-                if attempt==3:raise
+            except Exception as error:
+                if attempt==3:raise SyncOperationError(describe_source_error(self.config,"SOURCE_QUERY",operation,error)) from error
                 time.sleep(2**(attempt-1))
             finally:cur.close()
-    def now(self):return self.query("SELECT GETDATE() source_now")[0]["source_now"]
+    def now(self):return self.query("SELECT GETDATE() source_now",operation="读取SQL Server当前时间（GETDATE）")[0]["source_now"]
     def close(self):self.connection.close()
 
 def load_source(key:str)->Source:
@@ -89,7 +119,15 @@ def load_source(key:str)->Source:
         values={k:os.environ[n] for k,n in names.items()}; db=MSSQLDatabase(autoconnect=False,**values)
     else:
         db=MSSQLDatabase(autoconnect=False,database=cfg["source_database"],server=os.environ["TPLUS_SQL_HOST"],port=os.environ["TPLUS_SQL_PORT"],user=os.environ["TPLUS_SQL_USER"],password=os.environ["TPLUS_SQL_PASSWORD"])
-    con=db._connect_pytds();con.autocommit=True;cur=con.cursor();cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED; SET LOCK_TIMEOUT 5000; SET NOCOUNT ON");cur.close()
+    try:
+        con=db._connect_pytds()
+    except Exception as error:
+        raise SyncOperationError(describe_source_error(cfg,"SOURCE_PREFLIGHT","建立SQL Server只读连接（pytds）",error)) from error
+    try:
+        con.autocommit=True;cur=con.cursor();cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED; SET LOCK_TIMEOUT 5000; SET NOCOUNT ON");cur.close()
+    except Exception as error:
+        con.close()
+        raise SyncOperationError(describe_source_error(cfg,"SOURCE_PREFLIGHT","设置SQL Server只读会话",error)) from error
     return Source(cfg,db,con)
 
 E10_SCOPE="""((h.ORDER_DATE>=%s AND h.ORDER_DATE<=%s) OR (h.ORDER_DATE<%s AND (ISNULL(h.[CLOSE],N'0')=N'0' OR EXISTS(SELECT 1 FROM dbo.SALES_ORDER_DOC_D ld JOIN dbo.SALES_ORDER_DOC_SD ls ON ls.SALES_ORDER_DOC_D_ID=ld.SALES_ORDER_DOC_D_ID WHERE ld.SALES_ORDER_DOC_ID=h.SALES_ORDER_DOC_ID AND (ISNULL(ls.[CLOSE],N'0')=N'0' OR ISNULL(ls.BUSINESS_QTY,0)>ISNULL(ls.DELIVERED_BUSINESS_QTY,0))))))"""
@@ -207,7 +245,7 @@ def initialize(source:Source,api:Api):
             table,minimum,sql=init_sql(source,stream); cur=cursors.get(("INITIALIZATION",stream),{}); cdate=source_time(cur.get("initialization_business_date") or MIN_BUSINESS_DATE); cpk=cur.get("initialization_source_pk") or minimum; cpk=int(cpk) if source.adapter=="tplus" else cpk; batch=int(start.get("lastBatchByStream",{}).get(stream,0)); total=0
             while True:
                 before={"businessDate":iso(cdate),"sourcePk":str(cpk)}
-                began=time.perf_counter();rows=source.query(sql,params_for_init(source,stream,snapshot,cdate,cpk));batch+=1
+                began=time.perf_counter();rows=source.query(sql,params_for_init(source,stream,snapshot,cdate,cpk),operation=f"初始化读取 {table}（同步流 {stream}）");batch+=1
                 records=[record(source,stream,table,x) for x in rows]
                 if rows:
                     cdate=rows[-1]["business_date"] if stream not in ("inventory","outbound_initial") else cdate;cpk=str(rows[-1]["source_id"])
@@ -242,7 +280,7 @@ def incremental(source:Source,api:Api,run_type="INCREMENTAL",snapshot:datetime|N
             page_pk=int(page_pk) if source.adapter=="tplus" else page_pk;batch=int(start.get("lastBatchByStream",{}).get(stream,0));total=0
             while True:
                 before={"modifiedAt":iso(page_time),"sourcePk":str(page_pk)}
-                began=time.perf_counter();rows=source.query(sql,(page_time,page_time,page_pk,upper));batch+=1;records=[record(source,stream,table,x, bool(x.get("modified_at") and x["modified_at"]<=overlap_boundary)) for x in rows]
+                began=time.perf_counter();rows=source.query(sql,(page_time,page_time,page_pk,upper),operation=f"增量读取 {table}（同步流 {stream}）");batch+=1;records=[record(source,stream,table,x, bool(x.get("modified_at") and x["modified_at"]<=overlap_boundary)) for x in rows]
                 if rows:
                     page_time=rows[-1]["modified_at"];page_pk=str(rows[-1]["source_id"]);last_actual_time=page_time;last_actual_pk=page_pk
                 after={"modifiedAt":iso(last_actual_time),"sourcePk":str(last_actual_pk)} if last_actual_time is not None and last_actual_pk is not None else None
@@ -256,7 +294,7 @@ def incremental(source:Source,api:Api,run_type="INCREMENTAL",snapshot:datetime|N
     if failures:
         metrics["failures"]=failures
         error_message="\n".join(failures)
-        api.call("POST",f"/data-operations/order-sync/runs/{run['id']}/fail",{"sourceKey":source.key,"errorMessage":error_message,"retryCount":0})
+        api.call("POST",f"/data-operations/order-sync/runs/{run['id']}/fail",{"sourceKey":source.key,"errorMessage":error_message,"retryCount":0,"nextExpectedAt":next_scheduled_sync_at(source.key)})
         raise RuntimeError(error_message)
     api.call("POST",f"/data-operations/order-sync/runs/{run['id']}/complete",{"sourceKey":source.key,"metrics":metrics})
 
@@ -288,9 +326,9 @@ def record_pre_run_failure(api:Api,source_key:str,command:str,error:Exception)->
     })
     run=started["run"]
     api.last_run=run
-    message=f"阶段=SOURCE_PREFLIGHT，错误={type(error).__name__}: {error}"
+    message=error.args[0] if isinstance(error,SyncOperationError) else describe_source_error(config,"SOURCE_PREFLIGHT","建立ERP源连接或读取同步预检信息",error)
     api.call("POST",f"/data-operations/order-sync/runs/{run['id']}/fail",{
-        "sourceKey":source_key,"errorMessage":message,"retryCount":0,
+        "sourceKey":source_key,"errorMessage":message,"retryCount":0,"nextExpectedAt":next_scheduled_sync_at(source_key),
     })
 
 def report_unclosed_run(api:Api,source_key:str)->bool:
@@ -301,7 +339,7 @@ def report_unclosed_run(api:Api,source_key:str)->bool:
         return False
     message=f"阶段=PROCESS_EXIT，错误=systemd检测到同步进程异常退出；运行未正常结束，请检查对应unit日志。runType={run.get('runType')} startedAt={run.get('startedAt')}"
     api.call("POST",f"/data-operations/order-sync/runs/{run['id']}/fail",{
-        "sourceKey":source_key,"errorMessage":message,"retryCount":0,
+        "sourceKey":source_key,"errorMessage":message,"retryCount":0,"nextExpectedAt":next_scheduled_sync_at(source_key),
     })
     print(json.dumps({"event":"erp_sync_unclosed_run_marked_failed","source":source_key,"runId":run["id"]},ensure_ascii=False))
     return True
@@ -323,7 +361,9 @@ def main():
     except Exception as error:
         try:
             if api.last_run and api.last_run.get("status")=="RUNNING":
-                api.call("POST",f"/data-operations/order-sync/runs/{api.last_run['id']}/fail",{"sourceKey":a.source,"errorMessage":str(error),"retryCount":0})
+                config=next(x for x in json.loads(CONFIG.read_text())["sources"] if x["key"]==a.source)
+                message=error.args[0] if isinstance(error,SyncOperationError) else describe_source_error(config,"SYNC_PROCESS","执行ERP同步",error)
+                api.call("POST",f"/data-operations/order-sync/runs/{api.last_run['id']}/fail",{"sourceKey":a.source,"errorMessage":message,"retryCount":0,"nextExpectedAt":next_scheduled_sync_at(a.source)})
             elif api.last_run is None and a.command!="fail-running":
                 record_pre_run_failure(api,a.source,a.command,error)
         except Exception as record_error:

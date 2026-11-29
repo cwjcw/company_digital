@@ -149,8 +149,26 @@ export class OrderSyncRepository {
       if (!run) throw new Error("同步运行不存在或已经完成");
       const runType = run.run_type;
       if (!["INITIALIZATION","COMPENSATION","INCREMENTAL"].includes(runType)) throw new Error("同步运行类型无效");
-      await manager.query(`UPDATE erp_sync_runs SET status='COMPLETED',completed_at=now(),metrics=$4::jsonb,updated_by=$5,updated_at=now(),version=version+1
-        WHERE tenant_id=$1 AND id=$2 AND source_id=$3`, [tenant(), runId, sourceRows[0].id, JSON.stringify(metrics ?? {}), actor.displayName]);
+      const sourceWasFailed = sourceRows[0].status === "FAILED";
+      let recovery: Record<string, unknown> | null = null;
+      if (sourceWasFailed && runType !== "INITIALIZATION") {
+        const [failureWindow] = await manager.query(`WITH latest_success AS (
+            SELECT MAX(completed_at) AS completed_at FROM erp_sync_runs WHERE tenant_id=$1 AND source_id=$2 AND status='COMPLETED'
+          ) SELECT COUNT(*)::integer AS consecutive_failures,MIN(r.completed_at) AS first_failed_at
+          FROM erp_sync_runs r CROSS JOIN latest_success s
+          WHERE r.tenant_id=$1 AND r.source_id=$2 AND r.status='FAILED'
+            AND (s.completed_at IS NULL OR r.started_at>s.completed_at)`, [tenant(), sourceRows[0].id]);
+        const [counts] = await manager.query(`SELECT COALESCE(SUM(read_count),0)::integer AS records_read,
+            COALESCE(SUM(inserted_count),0)::integer AS records_inserted,COALESCE(SUM(updated_count),0)::integer AS records_updated
+          FROM erp_sync_batches WHERE tenant_id=$1 AND source_id=$2 AND run_id=$3 AND status='COMMITTED'`,
+          [tenant(), sourceRows[0].id, runId]);
+        recovery = { firstFailedAt: failureWindow?.first_failed_at ?? null,
+          consecutiveFailureCount: Number(failureWindow?.consecutive_failures ?? 0),
+          recordsRead: Number(counts?.records_read ?? 0), recordsInserted: Number(counts?.records_inserted ?? 0),
+          recordsUpdated: Number(counts?.records_updated ?? 0) };
+      }
+      const [completed] = await manager.query(`UPDATE erp_sync_runs SET status='COMPLETED',completed_at=now(),metrics=$4::jsonb,updated_by=$5,updated_at=now(),version=version+1
+        WHERE tenant_id=$1 AND id=$2 AND source_id=$3 RETURNING *`, [tenant(), runId, sourceRows[0].id, JSON.stringify(metrics ?? {}), actor.displayName]);
       const status = runType === "INITIALIZATION" ? "COMPENSATING" : "ACTIVE";
       await manager.query(`UPDATE erp_sync_sources SET status=$3,initialization_completed_at=CASE WHEN $4 IN ('COMPENSATION','INCREMENTAL') AND initialization_completed_at IS NULL THEN now() ELSE initialization_completed_at END,
         incremental_enabled=CASE WHEN $4 IN ('COMPENSATION','INCREMENTAL') THEN true ELSE incremental_enabled END,last_sync_at=now(),updated_by=$5,updated_at=now(),version=version+1
@@ -165,11 +183,13 @@ export class OrderSyncRepository {
           AND b.cursor_after->>'modifiedAt' IS NOT NULL ORDER BY b.created_at DESC,b.batch_number DESC LIMIT 1),
         updated_by=$3,updated_at=now(),version=version+1
         WHERE c.tenant_id=$1 AND c.source_id=$2 AND c.phase='INCREMENTAL'`, [tenant(), sourceRows[0].id, actor.displayName]);
-      return run;
+      return { ...run, ...completed, source_account_name: sourceRows[0].source_account_name,
+        status: "COMPLETED", source_status: status,
+        recovered: sourceWasFailed && status === "ACTIVE", recovery };
     });
   }
 
-  async failRun(runId: string, sourceKey: string, errorMessage: string, retryCount: number, actor: SyncActor) {
+  async failRun(runId: string, sourceKey: string, errorMessage: string, retryCount: number, actor: SyncActor, nextExpectedAt?: string | null) {
     return this.dataSource.transaction(async (manager) => {
       await this.scope(manager);
       const [source] = await manager.query(`SELECT * FROM erp_sync_sources WHERE tenant_id=$1 AND source_key=$2 FOR UPDATE`, [tenant(),sourceKey]);
@@ -181,8 +201,16 @@ export class OrderSyncRepository {
         const [failed] = await manager.query(`UPDATE erp_sync_runs SET status='FAILED',completed_at=now(),error_message=$4,retry_count=$5,updated_by=$6,updated_at=now(),version=version+1
           WHERE tenant_id=$1 AND id=$2 AND source_id=$3 RETURNING *`,[tenant(),runId,source.id,errorMessage.slice(0,2000),retryCount,actor.displayName]);
         await manager.query(`UPDATE erp_sync_sources SET status='FAILED',updated_by=$3,updated_at=now(),version=version+1 WHERE tenant_id=$1 AND id=$2`,[tenant(),source.id,actor.displayName]);
+        const [failureWindow] = await manager.query(`WITH latest_success AS (
+            SELECT MAX(completed_at) AS completed_at FROM erp_sync_runs WHERE tenant_id=$1 AND source_id=$2 AND status='COMPLETED'
+          ) SELECT COUNT(*)::integer AS consecutive_failures,MIN(r.completed_at) AS first_failed_at
+          FROM erp_sync_runs r CROSS JOIN latest_success s
+          WHERE r.tenant_id=$1 AND r.source_id=$2 AND r.status='FAILED'
+            AND (s.completed_at IS NULL OR r.started_at>s.completed_at)`, [tenant(), source.id]);
         return { ...failed, source_key: source.source_key, source_system: source.source_system,
-          source_account_name: source.source_account_name, last_successful_sync_at: source.last_sync_at };
+          source_account_name: source.source_account_name, last_successful_sync_at: source.last_sync_at,
+          consecutive_failure_count: Number(failureWindow?.consecutive_failures ?? 1),
+          first_failed_at: failureWindow?.first_failed_at ?? failed.completed_at, next_expected_at: nextExpectedAt ?? null };
       }
       return null;
     });

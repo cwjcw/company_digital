@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "pnpm build && node dist/main.js",
+    "dev": "../../scripts/release-guard.sh branch && pnpm build && node dist/main.js",
     "build": "tsc -p tsconfig.json --incremental false",
     "start": "node dist/main.js",
     "lint": "eslint \"src/**/*.ts\"",

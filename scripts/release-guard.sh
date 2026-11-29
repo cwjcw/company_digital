@@ -4,10 +4,20 @@ set -Eeuo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 require_main() {
-  local branch
+  local branch upstream ahead
   branch="$(git -C "$ROOT" branch --show-current)"
   if [[ "$branch" != main ]]; then
     echo "错误：KDOS 正式开发与部署必须在 main 分支（当前：${branch:-detached}）。" >&2
+    return 1
+  fi
+  upstream="$(git -C "$ROOT" rev-parse --abbrev-ref --symbolic-full-name 'main@{upstream}' 2>/dev/null || true)"
+  if [[ -z "$upstream" ]]; then
+    echo "错误：main 未配置远端跟踪分支，无法确认正式代码已推送。" >&2
+    return 1
+  fi
+  ahead="$(git -C "$ROOT" rev-list --count "$upstream..main")"
+  if (( ahead > 0 )); then
+    echo "错误：main 有 $ahead 个提交尚未推送到 $upstream；请完成 GitHub 同步后再开始正式开发。" >&2
     return 1
   fi
 }

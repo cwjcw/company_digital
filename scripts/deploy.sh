@@ -4,7 +4,7 @@ set -Eeuo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/deploy-common.sh"
 
 usage() {
-  echo "用法：$0 {web|api|all|check}" >&2
+  echo "用法：$0 {web|api|all|check|preflight}" >&2
 }
 
 assert_deployable_worktree() {
@@ -186,7 +186,7 @@ deploy_all() {
 
 main() {
   local command="${1:-}" web_port
-  [[ "$command" =~ ^(web|api|all|check)$ ]] || { usage; return 2; }
+  [[ "$command" =~ ^(web|api|all|check|preflight)$ ]] || { usage; return 2; }
   scripts/release-guard.sh branch
   require_safe_env
   assert_deployable_worktree
@@ -201,6 +201,10 @@ main() {
       wait_for_url Web "$BASE_URL/health"
       wait_for_url API "$BASE_URL/api/v1/health"
       check_versions all
+      ;;
+    preflight)
+      assert_deployment_will_not_rollback all
+      printf 'Deployment preflight: main=%s, target=%s; production versions are ancestors.\n' "$(git branch --show-current)" "$(display_commit "$REPOSITORY_HEAD")"
       ;;
   esac
 }

@@ -75,3 +75,38 @@ describe("OrderSyncRepository projection cursor and lease", () => {
     await expect(new OrderSyncRepository(dataSource as never).claimProjectionBatch("sales-orders-v1", actor)).rejects.toThrow("投影订阅仍在失败退避期");
   });
 });
+
+describe("OrderSyncRepository ERP failure windows", () => {
+  it("counts consecutive failures and first failure time within the locked source only", async () => {
+    const { dataSource, statements } = fakeDataSource([[{ id: "source-kejia", source_key: "tplus-kejia", status: "ACTIVE" }],
+      [{ id: "run-failed", completed_at: "2026-11-29T10:00:00Z" }], [], [],
+      [{ consecutive_failures: 2, first_failed_at: "2026-11-29T09:30:00Z" }]]);
+    const repository = new OrderSyncRepository(dataSource as never);
+
+    const result = await repository.failRun("run-failed", "tplus-kejia", "context", 0, actor, "2026-11-29T10:30:00+08:00");
+    const windowQuery = statementContaining(statements, "WITH latest_success AS");
+    expect(result).toMatchObject({ consecutive_failure_count: 2, first_failed_at: "2026-11-29T09:30:00Z", next_expected_at: "2026-11-29T10:30:00+08:00" });
+    expect(windowQuery).toContain("r.source_id=$2");
+    expect(windowQuery).toContain("r.status='FAILED'");
+    expect(windowQuery).toContain("r.started_at>s.completed_at");
+  });
+
+  it("derives recovery only from a FAILED source and reports the failure series and committed batch counts", async () => {
+    const { dataSource, statements } = fakeDataSource([
+      [{ id: "source-kejia", source_key: "tplus-kejia", status: "FAILED" }],
+      [{ id: "run-recovery", run_type: "INCREMENTAL", status: "RUNNING" }],
+      [{ consecutive_failures: 2, first_failed_at: "2026-11-29T09:30:00Z" }],
+      [{ records_read: 12, records_inserted: 4, records_updated: 3 }],
+      [{ status: "COMPLETED", completed_at: "2026-11-29T10:30:12Z" }], [], [], [],
+    ]);
+    const result = await new OrderSyncRepository(dataSource as never).completeRun("run-recovery", "tplus-kejia", {}, actor);
+    const windowQuery = statementContaining(statements, "WITH latest_success AS");
+    const batchQuery = statementContaining(statements, "SUM(read_count)");
+
+    expect(result).toMatchObject({ recovered: true, source_status: "ACTIVE", recovery: { consecutiveFailureCount: 2,
+      firstFailedAt: "2026-11-29T09:30:00Z", recordsRead: 12, recordsInserted: 4, recordsUpdated: 3 } });
+    expect(windowQuery).toContain("MAX(completed_at)");
+    expect(windowQuery).toContain("r.source_id=$2");
+    expect(batchQuery).toContain("run_id=$3");
+  });
+});

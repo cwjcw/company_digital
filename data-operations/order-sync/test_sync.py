@@ -1,6 +1,7 @@
 import sys
 import json
 import unittest
+from unittest.mock import patch
 from decimal import Decimal
 from datetime import datetime
 from pathlib import Path
@@ -13,6 +14,52 @@ HERE = Path(__file__).parent
 
 
 class IncrementalCursorTests(unittest.TestCase):
+    def test_empty_timeout_error_includes_phase_operation_and_unconfirmed_root_cause(self):
+        config={"key":"tplus-kejia","account_name":"科加智能"}
+        with self.assertRaises(TimeoutError) as captured:
+            raise TimeoutError()
+        message=sync.describe_source_error(config,"SOURCE_PREFLIGHT","建立SQL Server只读连接（pytds）",captured.exception)
+        self.assertIn("数据源=科加智能（tplus-kejia）",message)
+        self.assertIn("阶段=SOURCE_PREFLIGHT",message)
+        self.assertIn("操作=建立SQL Server只读连接（pytds）",message)
+        self.assertIn("异常类型=TimeoutError",message)
+        self.assertIn("不足以区分网络、数据库监听",message)
+
+    def test_timeout_stack_identifies_tds_prelogin_without_claiming_network_root_cause(self):
+        config={"key":"tplus-kejia","account_name":"科加智能"}
+        def prelogin(): raise TimeoutError()
+        try: prelogin()
+        except TimeoutError as error:
+            message=sync.describe_source_error(config,"SOURCE_PREFLIGHT","建立SQL Server只读连接",error)
+        self.assertIn("操作=等待SQL Server TDS pre-login握手响应",message)
+        self.assertIn("网络或SQL Server监听端根因未确定",message)
+
+    def test_next_expected_sync_comes_from_existing_systemd_timer_as_shanghai_time(self):
+        result=SimpleNamespace(stdout="Sun 2026-11-29 19:30:00 CST\n")
+        with patch.object(sync.subprocess,"run",return_value=result) as run:
+            self.assertEqual(sync.next_scheduled_sync_at("tplus-kejia"),"2026-11-29T19:30:00+08:00")
+        self.assertIn("kdos-erp-order-sync@tplus-kejia.timer",run.call_args.args[0])
+
+    def test_preflight_failure_persists_context_and_real_timer_time(self):
+        class FakeApi:
+            last_run=None
+            calls=[]
+            def call(self,method,path,body=None):
+                self.calls.append((method,path,body))
+                if method=="GET": return {"source_snapshot_at":None,"initialization_completed_at":"2026-01-01"}
+                if path=="/data-operations/order-sync/runs":
+                    self.last_run={"id":"run-preflight","status":"RUNNING"}
+                    return {"run":self.last_run}
+                return {"ok":True}
+        api=FakeApi()
+        error=sync.SyncOperationError("数据源=科加智能（tplus-kejia），阶段=SOURCE_PREFLIGHT，操作=等待SQL Server TDS pre-login握手响应，异常类型=TimeoutError，错误信息=驱动未返回具体错误文本")
+        with patch.object(sync,"next_scheduled_sync_at",return_value="2026-11-29T19:30:00+08:00"):
+            sync.record_pre_run_failure(api,"tplus-kejia","run",error)
+        body=api.calls[-1][2]
+        self.assertIn("阶段=SOURCE_PREFLIGHT",body["errorMessage"])
+        self.assertIn("异常类型=TimeoutError",body["errorMessage"])
+        self.assertEqual(body["nextExpectedAt"],"2026-11-29T19:30:00+08:00")
+
     def test_unclosed_process_run_is_failed_and_alertable(self):
         class FakeApi:
             calls = []
@@ -106,7 +153,7 @@ class IncrementalCursorTests(unittest.TestCase):
             config = {"account_name": "synthetic", "field_mapping": {"businessDate": "d", "modifiedAt": "u", "primaryKey": "id"}}
             calls = []
             def now(self): return now
-            def query(self, sql, params=()):
+            def query(self, sql, params=(), operation="执行查询"):
                 stream = "inbound_detail" if "r.rdDirectionFlag=1" in sql else next((name for name in ["outbound_detail", "order_header", "order_detail", "inventory"] if sync.incremental_sql(self, name)[2] == sql), "unknown")
                 self.calls.append(stream)
                 if stream == "inbound_detail": raise RuntimeError("schema failure")
