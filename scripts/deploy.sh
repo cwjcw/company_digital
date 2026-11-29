@@ -24,6 +24,21 @@ assert_deployable_worktree() {
   fi
 }
 
+assert_deployment_will_not_rollback() {
+  local scope="$1" deployed
+  case "$scope" in
+    web) deployed="$(read_web_commit 2>/dev/null || true)" ;;
+    api) deployed="$(read_api_commit 2>/dev/null || true)" ;;
+    all)
+      deployed="$(read_api_commit 2>/dev/null || true)"
+      scripts/release-guard.sh ancestor "$deployed" "$REPOSITORY_HEAD"
+      deployed="$(read_web_commit 2>/dev/null || true)"
+      ;;
+    *) echo "错误：未知部署范围 $scope" >&2; return 2 ;;
+  esac
+  scripts/release-guard.sh ancestor "$deployed" "$REPOSITORY_HEAD"
+}
+
 wait_for_url() {
   local name="$1" url="$2"
   local attempt
@@ -113,6 +128,7 @@ build_services() {
 }
 
 deploy_web() {
+  assert_deployment_will_not_rollback web
   build_services web
   "${COMPOSE[@]}" up -d --no-deps web
   wait_for_url Web "$BASE_URL/health"
@@ -147,6 +163,7 @@ deploy_document_worker() {
 }
 
 deploy_api() {
+  assert_deployment_will_not_rollback api
   build_services api document-worker
   "${COMPOSE[@]}" up -d --no-deps api
   wait_for_url API "$BASE_URL/api/v1/health"
@@ -155,6 +172,7 @@ deploy_api() {
 }
 
 deploy_all() {
+  assert_deployment_will_not_rollback all
   build_services api web document-worker
   "${COMPOSE[@]}" up -d --no-deps api
   wait_for_url API "$BASE_URL/api/v1/health"
@@ -169,6 +187,7 @@ deploy_all() {
 main() {
   local command="${1:-}" web_port
   [[ "$command" =~ ^(web|api|all|check)$ ]] || { usage; return 2; }
+  scripts/release-guard.sh branch
   require_safe_env
   assert_deployable_worktree
   REPOSITORY_HEAD="$(git rev-parse HEAD)"

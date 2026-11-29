@@ -6,7 +6,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "dev": "pnpm --parallel --filter @tracker/api --filter @tracker/web dev",
+    "dev": "./scripts/release-guard.sh branch && pnpm --parallel --filter @tracker/api --filter @tracker/web dev",
     "build": "pnpm -r build",
     "lint": "pnpm -r lint",
     "typecheck": "pnpm -r typecheck",
