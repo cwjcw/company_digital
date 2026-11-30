@@ -61,6 +61,7 @@ integration("monthly to base on isolated PostgreSQL (no production settings)",()
       ALTER TABLE mps_base_plans ADD COLUMN IF NOT EXISTS monthly_plan_id uuid;
       ALTER TABLE mps_base_plans ADD COLUMN IF NOT EXISTS blank_completion_date date,ADD COLUMN IF NOT EXISTS packaging_completion_date date;
       ALTER TABLE mps_process_cycles ADD COLUMN IF NOT EXISTS blank_days integer;
+      CREATE FUNCTION mps_execution_content(kind text,r jsonb) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT false';
       CREATE FUNCTION mps_weekly_has_execution(t varchar,w uuid) RETURNS boolean LANGUAGE sql STABLE AS 'SELECT false';
       CREATE TABLE idempotency_keys(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),key varchar NOT NULL UNIQUE,request_hash varchar NOT NULL,response_json jsonb NOT NULL,created_by uuid,updated_by uuid,created_at timestamptz NOT NULL DEFAULT now());
       INSERT INTO mps_system_settings(tenant_id,setting_key,name,value_json,created_by,updated_by) VALUES('MONTHLY-BASE-TEST','shipping_temporary_unlock_until','合成临时解锁','"2040-01-01T00:00:00Z"','0199bc00-0000-7000-8000-000000000003','0199bc00-0000-7000-8000-000000000003');

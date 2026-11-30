@@ -63,10 +63,14 @@ export function MasterPlanDashboard() {
     { key: "overdueCount", title: "延期月计划条数", value: data?.plans.overdueCount, gap: "overdue" as const }
   ].filter(metric => visible(metric.key));
   const processColumns = [
-    { title: "工序", key: "name", dataIndex: "name", width: 100 },
-    { title: "状态分布（月计划条数）", key: "status", width: 330, render: (_: unknown, row: typeof procs[number]) => statesText(row.states) || "—" },
-    ...([["requiredQuantity", "需求数量"], ["reportedQuantity", "累计实际报工"], ["productionProgress", "生产进度"]] as const).map(([key, title]) => ({ title, key, width: 150, render: (_: unknown, row: typeof procs[number]) => <span className={key === "productionProgress" && Number(row.values[key]) >= 1 ? "mps-progress-complete" : undefined}>{mpsMetric(row.values[key], key)}</span> }))
-  ].filter(column => column.key === "name" || column.key === "status" && procs.some(p => visible(p.code + "Status")) || column.key === "requiredQuantity" && procs.some(p => visible(p.code + "RequiredQuantity")) || column.key === "reportedQuantity" && procs.some(p => visible(p.code + "ReportedQuantity")) || column.key === "productionProgress" && procs.some(p => visible(p.code + "ProductionProgress")));
+    { title: "工序", key: "name", dataIndex: "name", permissionField: `${registry[0]!.code}Status`, width: 100 },
+    { title: "状态分布（月计划条数）", key: "status", permissionField: `${registry[0]!.code}Status`, width: 330, render: (_: unknown, row: typeof procs[number]) => statesText(row.states) || "—" },
+    ...([["requiredQuantity", "需求数量", "RequiredQuantity"], ["reportedQuantity", "累计实际报工", "ReportedQuantity"], ["productionProgress", "生产进度", "ProductionProgress"]] as const).map(([key, title, permissionSuffix]) => ({ title, key, permissionField: `${registry[0]!.code}${permissionSuffix}`, width: 150, render: (_: unknown, row: typeof procs[number]) => <span className={key === "productionProgress" && Number(row.values[key]) >= 1 ? "mps-progress-complete" : undefined}>{mpsMetric(row.values[key], key)}</span> }))
+  ].filter(column => column.key === "name"
+    || column.key === "status" && procs.every(p => visible(p.code + "Status"))
+    || column.key === "requiredQuantity" && procs.every(p => visible(p.code + "RequiredQuantity"))
+    || column.key === "reportedQuantity" && procs.every(p => visible(p.code + "ReportedQuantity"))
+    || column.key === "productionProgress" && procs.every(p => visible(p.code + "ProductionProgress")));
   if (!canRead) return <Alert type="error" message="没有PMC综合驾驶舱查看权限" />;
   return <div className="mps-dashboard mps-cockpit">
     <MpsDashboardToolbar filters={filters} session={session} fields={data?.visibleFields ?? []} onChange={apply} onClear={() => { setFilters({}); setDrill(null); }} onRefresh={() => void client.invalidateQueries({ queryKey: [resource, session] })} refreshing={result.isFetching} />

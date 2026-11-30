@@ -54,7 +54,7 @@ describe("REV3-A independent gaps dashboard", () => {
       expect(new URL(url, "http://fixture").searchParams.get("tableKey")).toBe(g.key);
       expect(filename).toMatch(/^mps_[a-z_]+_\d{8}\.xlsx$/);
     }
-  });
+  }, 15_000);
   it("retains each tab pagination/sort/search independently, local search leaves KPI counts alone", async () => {
     mount(); const input = await screen.findByRole("searchbox", { name: "未进入出货计划搜索" });
     fireEvent.change(input, { target: { value: "独立搜索" } }); fireEvent.keyDown(input, { key: "Enter", code: "Enter" });

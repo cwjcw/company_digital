@@ -63,3 +63,4 @@ See `ARCHITECTURE.md`, `SECURITY.md`, `docs/runbook.md`, and `docs/integration-g
 
 - 新增或修改业务可维护表格时也应读取上述 Skill 核对适用范围；支持用户显式调用 `$table-delete-standard`。加载 Skill 不自动授权全项目改造、真实删除、用户授权变更或无关测试。
 - 与现有 Skill 协同：标准业务表遵守 `kdos-form-platform` 的“勾选行＋顶部工具栏删除”规则，表内不另设删除入口；验证按 `kdos-form-validation` 的实际影响分级执行，不默认运行全部测试层级。现有归档、不可删除资源和历史留存规则继续有效。
+- KDOS 日常、全量及发布前测试统一使用 `scripts/verify.sh`（`pnpm verify:quick|verify:full|verify:release`）；测试范围、隔离 PostgreSQL 前提、skip 原因及发布门禁见 `docs/operations/TESTING.md`。测试必须遵守当前业务合同和字段权限；失败需按真实根因分类，不得为绿灯降低权限、删除断言或改成 skip。

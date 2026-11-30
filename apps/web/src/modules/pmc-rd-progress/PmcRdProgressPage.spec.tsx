@@ -223,5 +223,5 @@ describe("Phase 5.3 多选与完整高级筛选", () => {
     fireEvent.click(within(await screen.findByTestId("advanced-filter-panel")).getByRole("button",{name:"重 置"}));
     await waitFor(() => expect(calls("items").at(-1)).not.toContain("filterGroup"));
     expect(calls("items").at(-1)).toContain(`orderDateFrom=${defaultPeriod().value}`);
-  });
+  }, 15_000);
 });

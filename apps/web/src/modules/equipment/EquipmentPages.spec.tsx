@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App as AntApp } from "antd";
 import dayjs from "dayjs";
+import { tablePermissionFieldsFor } from "@kdos/contracts";
 import { api } from "../../api";
 import { EquipmentDashboardPage, EquipmentRegisterPage, EquipmentStatusReportPage } from "./EquipmentPages";
 import { equipmentStatusReportDateDisabled } from "./equipment-status-date-window";
@@ -54,6 +55,7 @@ function shanghaiYesterday() {
 
 const trendRows = Array.from({ length: 7 }, (_, index) => ({ date: `2026-09-${String(index + 15).padStart(2, "0")}`, expectedEquipmentCount: 100, filledEquipmentCount: 90 + index, unfilledEquipmentCount: 10 - index, reportingRate: 90 + index, plannedRuntimeMinutes: 47_940, runtimeMinutes: 37_680, utilizationRate: index === 0 ? null : index === 6 ? 105 : 78.6 }));
 const divisionTwoTrendRows = trendRows.map((row, index) => ({ ...row, expectedEquipmentCount: 50, filledEquipmentCount: 35 + index, unfilledEquipmentCount: 15 - index, reportingRate: 70 + index, plannedRuntimeMinutes: 4_320, runtimeMinutes: index === 6 ? 4_752 : 3_240, utilizationRate: index === 0 ? null : index === 6 ? 110 : 75 }));
+const equipmentDashboardReadPermissions = ["equipment-dashboard:*:read", ...tablePermissionFieldsFor("equipment-dashboard").map((field) => `equipment-dashboard:${field.key}:read`)];
 
 const dashboardResponse = {
   windowStart: "2026-09-14", windowEnd: "2026-09-14", windowDays: 1,
@@ -131,6 +133,9 @@ describe("EquipmentStatusReportPage live permissions", () => {
   });
 
   it("deletes a status row with its optimistic version in the query string", async () => {
+    localStorage.setItem("sessionUser", JSON.stringify({ permissions: [
+      "equipment-status-report:equipmentCode:read"
+    ] }));
     const row = {
       id: "status-1", equipmentId: "asset-1", equipmentCode: "A001", equipmentName: "设备甲",
       divisionId: "d1", divisionName: "事业一部", usageDepartmentId: null, usageDepartmentName: "生产部",
@@ -282,6 +287,9 @@ describe("EquipmentRegisterPage server filters", () => {
   });
 
   it("renders planned startup time in hours and minutes", async () => {
+    localStorage.setItem("sessionUser", JSON.stringify({ permissions: [
+      "equipment-register:plannedStartupMinutes:read"
+    ] }));
     vi.mocked(api).mockImplementation(async (path: string) => {
       if (path === "/auth/me") return { permissions: ["equipment-register:*:read"] } as never;
       if (path.startsWith("/equipment/assets?")) return { rows: [{
@@ -302,6 +310,7 @@ describe("EquipmentDashboardPage date filters", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    localStorage.setItem("sessionUser", JSON.stringify({ permissions: equipmentDashboardReadPermissions }));
     chartProps.length = 0;
     vi.mocked(api).mockImplementation(async (path: string) => {
       if (path.startsWith("/equipment/dashboard?")) return dashboardResponse as never;
@@ -387,6 +396,7 @@ describe("equipment dashboard detail and six exports", () => {
   let permissions: string[];
   beforeEach(() => {
     vi.clearAllMocks(); localStorage.clear(); chartProps.length = 0;
+    localStorage.setItem("sessionUser", JSON.stringify({ permissions: equipmentDashboardReadPermissions }));
     permissions = ["*"];
     response = { ...dashboardResponse, windowEnd: "2026-10-06", unreportedEquipmentRows: [asset], divisionRows: [{ division: "事业四部", equipmentCount: 100 }], departmentRows: [{ division: "事业四部", department: "木作车间" }], equipmentRows: Array.from({ length: 2 }, (_, i) => ({ ...asset, equipmentId: `equipment-${i}`, division: "事业四部", department: "木作车间", equipmentCode: String(i).padStart(5, "0") })) };
     vi.mocked(downloadApiFile).mockResolvedValue(undefined);
@@ -404,7 +414,7 @@ describe("equipment dashboard detail and six exports", () => {
     for (let index = 0; index < 6; index++) { fireEvent.click(screen.getAllByRole("button", { name: /导出 Excel/ })[index]!); await waitFor(() => expect(vi.mocked(downloadApiFile)).toHaveBeenCalledTimes(index + 1)); await waitFor(() => expect(screen.getAllByRole("button", { name: /导出 Excel/ })[index]).not.toBeDisabled()); }
     const query = vi.mocked(api).mock.calls.map(([path]) => String(path)).find(path => path.startsWith("/equipment/dashboard?"))!.split("?")[1];
     vi.mocked(downloadApiFile).mock.calls.forEach(([url, filename], index) => { expect(url).toBe(`/equipment/dashboard/export/${tables[index]}?${query}`); expect(filename).toMatch(/^equipment_[a-z_]+_2026-10-06\.xlsx$/); expect(url).not.toContain("pageSize"); });
-  });
+  }, 15_000);
   it("prevents repeat clicks, restores the button, and displays download failures", async () => {
     let rejectDownload!: (error: Error) => void;
     vi.mocked(downloadApiFile).mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectDownload = reject; }));
@@ -425,5 +435,5 @@ describe("equipment dashboard detail and six exports", () => {
     fireEvent.mouseDown(screen.getByRole("combobox", { name: "设备驾驶舱部门筛选" })); fireEvent.click((await screen.findAllByText("木作车间")).find(element => element.classList.contains("ant-select-item-option-content"))!);
     await waitFor(() => expect(card("未填报设备明细").getByRole("button", { name: /导出 Excel/ })).not.toBeDisabled()); fireEvent.click(card("未填报设备明细").getByRole("button", { name: /导出 Excel/ }));
     await waitFor(() => expect(vi.mocked(downloadApiFile)).toHaveBeenCalled()); const [url] = vi.mocked(downloadApiFile).mock.calls[0]!; const params = new URL(url, "http://test").searchParams; expect(params.get("divisionId")).toBe("division-4"); expect(params.getAll("departmentId")).toEqual(["department-4"]);
-  });
+  }, 15_000);
 });

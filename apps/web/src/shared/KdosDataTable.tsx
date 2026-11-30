@@ -279,10 +279,21 @@ function filterColumns<RecordType>(columns: ColumnsType<RecordType>, visible: Se
 function orderColumns<RecordType>(columns: ColumnsType<RecordType>, orderedKeys: string[]): ColumnsType<RecordType> {
   const rank = new Map(orderedKeys.map((key, index) => [key, index]));
   const indexOf = (column: ColumnType<RecordType> & { children?: ColumnsType<RecordType> }): number => {
-    if (column.children?.length) return Math.min(...column.children.map((child) => indexOf(child as ColumnType<RecordType> & { children?: ColumnsType<RecordType> })));
+    if (column.children?.length) {
+      const childRank = Math.min(...column.children.map((child) => indexOf(child as ColumnType<RecordType> & { children?: ColumnsType<RecordType> })));
+      return childRank;
+    }
     return rank.get(columnKey(column)) ?? Number.MAX_SAFE_INTEGER;
   };
-  return [...columns].sort((left, right) => indexOf(left as ColumnType<RecordType> & { children?: ColumnsType<RecordType> }) - indexOf(right as ColumnType<RecordType> & { children?: ColumnsType<RecordType> }));
+  const sorted = [...columns].sort((left, right) => indexOf(left as ColumnType<RecordType> & { children?: ColumnsType<RecordType> }) - indexOf(right as ColumnType<RecordType> & { children?: ColumnsType<RecordType> }));
+  const hasCanonicalGroupOrder = (column: (typeof columns)[number]) => Number.isFinite((column as ColumnType<RecordType> & { kdosGroupOrder?: number }).kdosGroupOrder);
+  const groupSlotsBeforeFirst = columns.slice(0, columns.findIndex(hasCanonicalGroupOrder)).filter((column) => !hasCanonicalGroupOrder(column)).length;
+  const canonicalGroups = columns.filter(hasCanonicalGroupOrder).sort((left, right) =>
+    (left as ColumnType<RecordType> & { kdosGroupOrder: number }).kdosGroupOrder - (right as ColumnType<RecordType> & { kdosGroupOrder: number }).kdosGroupOrder);
+  if (!canonicalGroups.length) return sorted;
+  const ungrouped = sorted.filter((column) => !hasCanonicalGroupOrder(column));
+  const insertion = Math.min(groupSlotsBeforeFirst, ungrouped.length);
+  return [...ungrouped.slice(0, insertion), ...canonicalGroups, ...ungrouped.slice(insertion)];
 }
 
 /**

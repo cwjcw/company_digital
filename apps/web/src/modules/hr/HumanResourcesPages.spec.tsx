@@ -13,7 +13,10 @@ describe("HrDepartureCheckPage", () => {
   afterEach(async () => { await act(async () => { cleanup(); }); });
   beforeEach(() => {
     cleanup(); mockedApi.mockReset();
-    localStorage.setItem("sessionUser", JSON.stringify({ sub: "hr-user", permissions: ["hr-departure-check:*:read", "hr-departure-check:*:create"] }));
+    localStorage.setItem("sessionUser", JSON.stringify({ sub: "hr-user", permissions: [
+      "hr-departure-check:*:read", "hr-departure-check:*:create",
+      "hr-departure-check:account:read", "hr-departure-check:name:read", "hr-departure-check:status:read"
+    ] }));
   });
 
   it("manually adds an account and displays the directory comparison result", async () => {

@@ -327,20 +327,21 @@ function groupedColumns(resource: string, fields: TablePermissionFieldDefinition
   const groups: any[] = [];
   /* 辅助计划分组：结构与标题来自唯一正式定义（周/月一致），组内只渲染当前用户可读字段。 */
   for (const key of auxiliaryPlanFieldKeys) grouped.add(key);
-  for (const group of auxiliaryPlanGroups) {
+  for (const [groupIndex, group] of auxiliaryPlanGroups.entries()) {
     const children = group.fields
       .map((key) => fields.find((field) => field.key === key))
       .filter((field): field is TablePermissionFieldDefinition => Boolean(field))
       .map((field) => ({ ...column(field), onHeaderCell: () => ({ className: "kdos-auxiliary-group-sub" }) }));
     /* 权限组未授予该分组任何字段读权限时，仍保留一级分组标题（结构由正式定义决定），组内占位不泄露数据。 */
     const safeChildren = children.length ? children : [{
-      title: "无可见字段", dataIndex: `auxiliary-${group.key}-placeholder`, width: 90,
+      title: "无可见字段", dataIndex: `__auxiliary-${group.key}-placeholder`, width: 90,
       render: () => "—",
       onHeaderCell: () => ({ className: "kdos-auxiliary-group-sub" })
     }];
     groups.push({
       title: group.title,
       key: `auxiliary-${group.key}`,
+      kdosGroupOrder: groupIndex,
       className: "kdos-auxiliary-group",
       onHeaderCell: () => ({ className: "kdos-auxiliary-group-head" }),
       children: safeChildren
@@ -368,13 +369,14 @@ function groupedColumns(resource: string, fields: TablePermissionFieldDefinition
     children.forEach((child) => grouped.add(child.dataIndex as string));
     /* 权限组未授予该工序任何字段读权限时，仍保留工序名称（结构由 canonical registry 决定），组内占位不泄露数据。 */
     const safeChildren = children.length ? children : [{
-      title: "无可见字段", dataIndex: `process-${process.code}-placeholder`, width: 90,
+      title: "无可见字段", dataIndex: `__process-${process.code}-placeholder`, width: 90,
       render: () => "—",
       onHeaderCell: () => ({ className: `${processColorClass(process.code)} kdos-process-sub`, style: { background: color.sub, color: color.text } })
     }];
     groups.push({
       title: process.name,
       key: `process-${process.code}`,
+      kdosGroupOrder: auxiliaryPlanGroups.length + process.order - 1,
       className: processColorClass(process.code),
       onHeaderCell: () => ({ className: `${processColorClass(process.code)} kdos-process-head`, style: { background: color.header, color: color.text } }),
       children: safeChildren

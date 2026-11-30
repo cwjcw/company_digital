@@ -16,9 +16,9 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); client?.clear(); });
 describe("cockpit destination initialization without changing accepted direct defaults", () => {
-  it("direct B still starts at Shanghai yesterday; carried NONE starts unrestricted", async () => {
+  it("direct B still starts in the current Shanghai month; carried NONE starts unrestricted", async () => {
     const view = mount("orders"); await waitFor(() => expect(urls().some(u => u.pathname.endsWith("/orders"))).toBe(true));
-    const direct = urls().find(u => u.pathname.endsWith("/orders"))!; expect(direct.searchParams.get("dateType")).toBe("ORDER"); expect(direct.searchParams.get("dateValue")).toBe(new Date(Date.now() - 86400000).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" }));
+    const direct = urls().find(u => u.pathname.endsWith("/orders"))!; expect(direct.searchParams.get("dateType")).toBe("ORDER"); expect(direct.searchParams.get("datePeriod")).toBe("MONTH"); expect(direct.searchParams.get("dateValue")).toBe(new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" }).slice(0, 7));
     view.unmount(); client.clear(); vi.mocked(api).mockClear();
     mount("orders", '?from=pmc-cockpit&dateType=NONE&orderNumbers=["SO-CARRIED"]');
     await waitFor(() => expect(urls().some(u => u.pathname.endsWith("/orders"))).toBe(true)); const carried = urls().find(u => u.pathname.endsWith("/orders"))!;

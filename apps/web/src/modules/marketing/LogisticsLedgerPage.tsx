@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Alert, App as AntApp, Button, DatePicker, Form, Input, Modal, Select, Space, Tooltip, Upload } from 'antd';
+import { Alert, App as AntApp, Button, DatePicker, Form, Input, Modal, Select, Space, Table, Tooltip, Upload } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import { logisticsBusinessFields, logisticsDetailKeys, logisticsFeeKeys, logisticsResource as resource, type LogisticsImportPreview } from '@kdos/contracts';
@@ -115,8 +115,26 @@ export function LogisticsLedgerPage() {
     <Modal title="物流台账导入预览" open={Boolean(preview)} width={1100} onCancel={() => !importing && setPreview(undefined)} onOk={() => void confirm()} confirmLoading={importing} okText="确认导入" cancelText="取消" okButtonProps={{ disabled: !preview?.token || Boolean(preview?.errors.length) }}>
       {error && <Alert type="error" message={error} showIcon />}
       <p>{preview?.shipments ?? 0} 柜，{preview?.total ?? 0} 条明细；任何错误都不会部分写入。预览显示前50行。</p>
-      {Boolean(preview?.errors.length) && <KdosDataTable resource="logistics-import-errors" systemFields={false} simple rowKey={r => `${r.row}:${r.field}:${r.reason}`} dataSource={preview?.errors ?? []} columns={[{ title: 'Excel行号', dataIndex: 'row', width: 90 }, { title: '字段', dataIndex: 'field', width: 100 }, { title: '原因', dataIndex: 'reason' }, { title: '原始冲突值', dataIndex: 'values', render: (values?: Array<{ row: number; value: string }>) => values?.map(v => `第${v.row}行：${v.value}`).join('；') }]} />}
-      <KdosDataTable resource="logistics-import-preview" systemFields={false} simple rowKey="row" dataSource={preview?.rows ?? []} columns={[{ title: 'Excel行号', dataIndex: 'row', width: 90 }, ...logisticsBusinessFields.filter(f => f.key !== 'totalFee').map(f => ({ title: f.label, key: f.key, width: 150, render: (_: unknown, r: { values: Record<string, unknown> }) => f.key === 'ownerUserId' ? references.members.find(u => u.id === r.values[f.key])?.displayName ?? String(r.values[f.key] ?? '') : String(r.values[f.key] ?? '') }))]} scroll={{ x: 'max-content' }} />
+      {Boolean(preview?.errors.length) && <Table
+        size="small" pagination={false} rowKey={r => `${r.row}:${r.field}:${r.reason}`}
+        dataSource={preview?.errors ?? []}
+        columns={[
+          { title: 'Excel行号', dataIndex: 'row', width: 90 }, { title: '字段', dataIndex: 'field', width: 100 }, { title: '原因', dataIndex: 'reason' },
+          { title: '原始冲突值', dataIndex: 'values', render: (values: Array<{ row: number; value: string }> | undefined, row: LogisticsImportPreview['errors'][number]) => canRead(row.field) ? values?.map(v => `第${v.row}行：${v.value}`).join('；') : '无字段读取权限' }
+        ]}
+      />}
+      <Table
+        size="small" pagination={false} rowKey="row" scroll={{ x: 'max-content' }} dataSource={preview?.rows ?? []}
+        columns={[
+          { title: 'Excel行号', dataIndex: 'row', width: 90 },
+          ...logisticsBusinessFields.filter(f => f.key !== 'totalFee' && canRead(f.key)).map(f => ({
+            title: f.label, key: f.key, width: 150,
+            render: (_: unknown, row: LogisticsImportPreview['rows'][number]) => f.key === 'ownerUserId'
+              ? references.members.find(user => user.id === row.values[f.key])?.displayName ?? String(row.values[f.key] ?? '')
+              : String(row.values[f.key] ?? '')
+          }))
+        ]}
+      />
     </Modal>
   </div>;
 }

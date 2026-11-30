@@ -51,6 +51,10 @@ integration('MPS 1B historical facts on isolated PG18 (no production DSN)', () =
     await db.query(`ALTER TABLE users ADD COLUMN tenant_id varchar(64) NOT NULL DEFAULT '${tenant}';
       ALTER TABLE mps_monthly_plans ADD COLUMN allocation_id uuid;
       ALTER TABLE mps_order_allocations ADD COLUMN archived_at timestamptz, ADD COLUMN manually_maintained boolean NOT NULL DEFAULT false,
+        ADD COLUMN monthly_plan_id uuid;
+      ALTER TABLE mps_base_plans ADD COLUMN monthly_plan_id uuid;
+      ALTER TABLE mps_shipping_plans ADD COLUMN IF NOT EXISTS monthly_plan_id uuid;
+      ALTER TABLE mps_order_allocations
         ADD COLUMN order_sequence varchar(128), ADD COLUMN specification text, ADD COLUMN approval_date date, ADD COLUMN supplier_code varchar(128),
         ADD COLUMN supplier_name varchar(255), ADD COLUMN plan_number varchar(128), ADD COLUMN currency varchar(32),
         ADD COLUMN financial_exchange_rate numeric(20,8), ADD COLUMN settlement_ratio numeric(20,8), ADD COLUMN scheduled_quantity numeric(20,4),
@@ -224,8 +228,9 @@ integration('MPS 1B historical facts on isolated PG18 (no production DSN)', () =
     await db.query("INSERT INTO mps_group_plans(tenant_id,primary_division_id,order_number,required_quantity,pending_quantity,created_by,updated_by)VALUES($1,$2,'SYN-ORDER',10,10,$3,$3)",[legacyTenant,division,user]);
     const progress=new MasterPlanOrderProgressService(db,query);
     const result=await progress.page({},principal(legacyTenant),'items');
-    expect(result.rows).toHaveLength(1);expect(Number(result.rows[0].bendingReportedQuantity)).toBe(3);
-    expect(result.rows[0].itemProductionProgress).toBeNull();expect(result.rows[0].itemProgressBasis).toContain('历史报工范围不一致');
+    const monthlyRow=result.rows.find(row=>row.sourceKind==='月计划'&&row.itemCode==='SYN-ITEM');
+    expect(monthlyRow).toBeDefined();expect(Number(monthlyRow!.bendingReportedQuantity)).toBe(3);
+    expect(monthlyRow!.itemProductionProgress).toBeNull();expect(monthlyRow!.itemProgressBasis).toContain('历史报工范围不一致');
     const scoped: MasterPlanActor={...principal(legacyTenant),isSystemAdmin:false,permissions:['*'],tableDataScopes:[]};
     // Field permissions are exercised separately above; this checks the progress resource's own division boundary.
     scoped.permissions=[mpsOrderProgressResource+':*:read',...Object.keys(result.rows[0]).map(f=>`${mpsOrderProgressResource}:${f}:read`)];

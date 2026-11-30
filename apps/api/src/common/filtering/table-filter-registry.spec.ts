@@ -19,6 +19,7 @@ import { RdOrderBomReportQueryService } from "../../modules/rd/rd-order-bom-repo
 import { KnowledgeFilterSourceProvider } from "../../modules/knowledge/knowledge.filter-sources";
 import { KnowledgeAuthorizationService } from "../../modules/knowledge/knowledge.scope";
 import { SystemFilterSourceProvider } from "./system-filter-sources";
+import { AbnormalCostFilterSources } from "../../modules/abnormal-cost/abnormal-cost.filter-sources";
 
 /**
  * KN-FILTER-001 第四轮跨模块测试：契约声明的“已注册且可筛选”资源必须由各模块 provider 真正注册，
@@ -29,6 +30,8 @@ function buildRegistry() {
   new FinanceMovementsQueryService({query:async()=>[]} as never,registry).onModuleInit();
   new FinanceOrdersQueryService({query:async()=>[]} as never,registry).onModuleInit();
   new FinanceFilterSourceProvider(registry, { query: async () => [] } as never).onModuleInit();
+  /* AbnormalCostModule registers these six business table sources at startup. */
+  new AbnormalCostFilterSources(registry, {} as never, {} as never).onModuleInit();
   new MasterPlanFilterSourceProvider(registry, { list: async () => ({ rows: [], total: 0 }) } as never, {} as never).onModuleInit();
   new MasterPlanDivisionOrderProgressFilterSource(registry, { assert: () => undefined, filterCandidateScope: () => "1=1", canReadFilterField: () => true, page: async () => ({ rows: [], total: 0 }) } as never).onModuleInit();
   new ReviewDueDateQueryService({} as never,registry,{} as never).onModuleInit();

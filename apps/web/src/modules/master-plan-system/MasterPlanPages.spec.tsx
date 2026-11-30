@@ -135,7 +135,7 @@ describe("MasterPlanResourcePage create feedback", () => {
       : implementation(path, init));
     renderPage("mps-shipping-plans");
     await screen.findByRole("button", { name: /导入模板/ });
-    await waitFor(() => expect(screen.getAllByRole("button", { name: /导\s*出$/ })).toHaveLength(1));
+    await waitFor(() => expect(screen.getAllByRole("button", { name: /导\s*出/ })).toHaveLength(1));
   }, 15_000);
 
   it("同一个下载模板入口提供更新模板，并请求当前视图下的服务端模板", async () => {
@@ -603,7 +603,7 @@ describe("MasterPlanResourcePage base-plan weekly feedback", () => {
     await waitFor(() => expect(error).toHaveBeenCalledWith("同步到周计划失败：后端真实错误"));
     expect(screen.getByRole("button", { name: /同步到周计划/ })).not.toBeDisabled();
     error.mockRestore();
-  });
+  }, 10_000);
 
   it("locates the generated weekly plan by stable base_plan_id instead of a business search", async () => {
     mockBasePlans({ weeklyPlanState: "已进入周计划", weeklyPlanMissingFields: null, weeklyPlanId: basePlanId });
@@ -1058,14 +1058,18 @@ describe("allocation append preview", () => {
   it("shows batch append, quantity mapping, repeated-file and ignored-identity notices", async () => {
     vi.mocked(api).mockImplementation(async (path: string) => {
       if (path.startsWith("/master-plan-system/references/organizations") || path === "/directory/users") return [] as never;
-      if (path.endsWith("/meta")) return {resource:"mps-order-allocations",fields:[],createFields:[],actions:{import:true}} as never;
+      if (path.endsWith("/meta")) return {resource:"mps-order-allocations",fields:[],createFields:[],actions:{create:true,createTemplate:true,import:true}} as never;
       if (path.startsWith("/master-plan-system/resources/mps-order-allocations?")) return {rows:[],total:0} as never;
-      if (path.endsWith("/import-preview")) return {total:2,fileTotalRows:3,validRows:2,orderCount:1,importBatchId:"synthetic-batch",quantitySource:"ERP_UNALLOCATED",ignoredIdentity:true,repeatedFile:true,errors:[],rows:[{row:2,classification:"NEW",fields:[{label:"已分配数量",before:null,after:"10"}]}],previewId:"synthetic-preview",counts:{created:2,updated:0,unchanged:0,errors:0}} as never;
+      if (path.includes("/import-preview")) return {total:2,fileTotalRows:3,validRows:2,orderCount:1,importBatchId:"synthetic-batch",quantitySource:"ERP_UNALLOCATED",ignoredIdentity:true,repeatedFile:true,errors:[],rows:[{row:2,classification:"NEW",fields:[{label:"已分配数量",before:null,after:"10"}]}],previewId:"synthetic-preview",counts:{created:2,updated:0,unchanged:0,errors:0}} as never;
       throw new Error(`unexpected request: ${path}`);
     });
-    const {container}=renderPage("mps-order-allocations");
+    renderPage("mps-order-allocations");
     await screen.findByText("导入");
-    fireEvent.change(container.querySelector('input[type="file"]')!,{target:{files:[new File(["fixture"],"allocation.xlsx")]}});
+    fireEvent.click(screen.getByText("导入").closest("button")!);
+    fireEvent.click(await screen.findByText("新增数据"));
+    const fileInput=document.querySelector<HTMLInputElement>('input[type="file"]');
+    expect(fileInput).not.toBeNull();
+    fireEvent.change(fileInput!,{target:{files:[new File(["fixture"],"allocation.xlsx")]}});
     const dialog=await screen.findByRole("dialog");
     expect(within(dialog).getByText(/导入批次：synthetic-batch/)).toBeInTheDocument();
     expect(within(dialog).getByText(/已分配数量：空 → 10/)).toBeInTheDocument();

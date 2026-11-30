@@ -19,6 +19,7 @@ description: Implement, review, or refactor the KDOS/凯南信息化平台的表
 6. 前端只负责交互提示和视觉禁用，后端始终是权限、数据范围和字段安全的最终边界。
 7. 修改后至少运行与改动相关的 lint、typecheck、单元测试和构建；无法运行时明确说明原因和未验证范围。
 8. 输出结果时说明：修改了什么、关键规则如何落地、验证结果、仍存在的真实风险。
+9. 按变更范围选择 `scripts/verify.sh quick <scope> <test-file>`；完整交付使用 `scripts/verify.sh full`，发布预检使用 `scripts/verify.sh release`。测试失败区分产品缺陷、已确认规则变化、权限夹具、测试环境和资源竞争；不可弱化权限或断言来制造绿灯。完整范围及隔离数据库前提见 `docs/operations/TESTING.md`。
 
 ### 1.1 Git 与开发目录统一规范（适用于所有 KDOS 开发任务）
 

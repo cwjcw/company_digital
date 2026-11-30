@@ -40,7 +40,10 @@ integration("MPS 1A reliability on dedicated PostgreSQL18 (never production)", (
     db = await createMpsTestDatabase("sync_1a_fixture", actor, division);
     // The 1A fixture intentionally focuses on leases/outbox rather than 1B's
     // migration; the current sync code probes this 1B capability before routes.
+    await db.query("CREATE FUNCTION mps_execution_content(kind text,r jsonb) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT false'");
     await db.query("CREATE FUNCTION mps_weekly_has_execution(t varchar,w uuid) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT false'");
+    await db.query(`CREATE TABLE mps_three_day_work_orders(tenant_id text,weekly_plan_id uuid,production_start_date date,
+      production_end_date date,remark text,processing_remark text)`);
   }, 30000);
   beforeEach(async () => {
     await db.query("TRUNCATE mps_reconciliation_outbox,mps_sync_logs,mps_data_exceptions,audit_logs,fixture_effects,mps_order_allocations,mps_base_plans CASCADE");

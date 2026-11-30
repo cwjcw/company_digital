@@ -25,5 +25,11 @@ export default defineConfig({
       "/plans": { target: "ws://localhost:15173", ws: true }
     }
   },
-  test: { environment: "jsdom", setupFiles: "./src/test-setup.ts", exclude: ["e2e/**", "node_modules/**", "dist/**"] }
+  test: {
+    environment: "jsdom",
+    setupFiles: "./src/test-setup.ts",
+    exclude: ["e2e/**", "node_modules/**", "dist/**"],
+    maxWorkers: 2,
+    minWorkers: 1
+  }
 });

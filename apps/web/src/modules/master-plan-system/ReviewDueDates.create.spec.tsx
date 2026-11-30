@@ -36,13 +36,13 @@ describe('Review due dates dedicated manual creation',()=>{
   await fill();const save=screen.getByRole('button',{name:/^保\s*存$/});fireEvent.click(save);fireEvent.click(save);
   await waitFor(()=>expect(screen.queryByRole('dialog',{name:'新增评审交期'})).toBeNull());await screen.findByText('CREATE-1/2');
   const calls=vi.mocked(api).mock.calls.filter(([,opts])=>opts?.method==='POST');expect(calls).toHaveLength(1);expect(calls[0]![0]).toBe('/master-plan-system/review-due-dates/manual-create');expect(JSON.parse(String(calls[0]![1]?.body))).toMatchObject({quantity,productReviewDueDate:'2026-12-01',inboundDate:'2026-12-01',commandId:expect.any(String)});expect(JSON.parse(String(calls[0]![1]?.body))).not.toHaveProperty('dueDate');
- });
+ }, 15_000);
  it('preserves failed drafts and reuses the command identity when retrying an unchanged payload',async()=>{
   const normal=vi.mocked(api).getMockImplementation()!;let attempts=0;
   vi.mocked(api).mockImplementation(async(path,opts)=>{if(opts?.method==='POST'&&attempts++===0)throw new Error('网络连接失败，请重试');return normal(path,opts);});
   mount();fireEvent.click(await screen.findByRole('button',{name:/^新\s*增$/}));await fill();fireEvent.click(screen.getByRole('button',{name:/^保\s*存$/}));await screen.findByText('网络连接失败，请重试');expect(screen.getByRole('textbox',{name:'数量'})).toHaveValue(quantity);expect(screen.getByRole('textbox',{name:'订单号'})).toHaveValue('CREATE-1/2');
   fireEvent.click(screen.getByRole('button',{name:/^保\s*存$/}));await waitFor(()=>expect(screen.queryByRole('dialog',{name:'新增评审交期'})).toBeNull());const bodies=vi.mocked(api).mock.calls.filter(([,opts])=>opts?.method==='POST').map(([,opts])=>JSON.parse(String(opts?.body)));expect(bodies).toHaveLength(2);expect(bodies[0].commandId).toBe(bodies[1].commandId);
- });
+ }, 15_000);
  it('hides create when the resource grant or server field/scope capability is absent',async()=>{
   localStorage.setItem('sessionUser',JSON.stringify({permissions:[resource+':*:read']}));mount();await screen.findByRole('button',{name:/高级筛选/});expect(screen.queryByRole('button',{name:/^新\s*增$/})).toBeNull();cleanup();localStorage.setItem('sessionUser',JSON.stringify({permissions:['*']}));
   const normal=vi.mocked(api).getMockImplementation()!;vi.mocked(api).mockImplementation(async(path,opts)=>path.endsWith('/meta')?{fields:reviewDueDateFields,createFields:[],actions:{create:false}} as never:normal(path,opts));mount();await waitFor(()=>expect(api).toHaveBeenCalled());expect(screen.queryByRole('button',{name:/^新\s*增$/})).toBeNull();

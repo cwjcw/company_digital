@@ -18,11 +18,13 @@ const task = {
   actualDeliveryDate: null, lifecycleStatus: "IN_PROGRESS", displayStatus: "NORMAL", progress: 20
 };
 
-const permissions = (resource: string, update = true) => [
-  `${resource}:*:read`, ...(update ? [`${resource}:*:update`] : []),
-  ...(update ? ["projectName", "sourceType", "ownerId", "supervisorId", "participantIds", "departmentId", "priority", "plannedStartDate", "dueDate", "actualDeliveryDate", "taskName", "collaboratorIds"]
-    .map((field) => `${resource}:${field}:update`) : [])
-];
+const permissions = (resource: string, update = true) => {
+  const fields = ["projectCode", "taskCode", "projectName", "sourceType", "ownerId", "supervisorId", "participantIds", "departmentId", "priority", "plannedStartDate", "dueDate", "actualDeliveryDate", "taskName", "collaboratorIds"];
+  return [
+    `${resource}:*:read`, ...fields.map((field) => `${resource}:${field}:read`), ...(update ? [`${resource}:*:update`] : []),
+    ...(update ? fields.filter((field) => field !== "projectCode" && field !== "taskCode").map((field) => `${resource}:${field}:update`) : [])
+  ];
+};
 
 const queryClients = new Set<QueryClient>();
 
@@ -44,8 +46,8 @@ beforeEach(() => {
     } as never;
     if (path === "/table-filters/resources") return [{ code: "supervision-projects", filterableFields: [] }, { code: "supervision-tasks", filterableFields: [] }] as never;
     if (path.startsWith("/table-print/resources")) return [] as never;
-    if (path.startsWith("/table-filters/rows?resource=supervision-projects")) return { rows: [savedProject], total: 1, page: 1, pageSize: 50 } as never;
-    if (path.startsWith("/table-filters/rows?resource=supervision-tasks")) return { rows: [task], total: 1, page: 1, pageSize: 50 } as never;
+    if (path.startsWith("/table-filters/rows?resource=supervision-projects")) return { rows: [savedProject], total: 1, page: 1, pageSize: 100 } as never;
+    if (path.startsWith("/table-filters/rows?resource=supervision-tasks")) return { rows: [task], total: 1, page: 1, pageSize: 100 } as never;
     if (init?.method === "PATCH") {
       if (path.includes("/projects/")) { savedProject = { ...savedProject, ...JSON.parse(String(init.body)), version: 2 }; return savedProject as never; }
       return { ...task, ...JSON.parse(String(init.body)), version: 2 } as never;
@@ -101,7 +103,7 @@ describe("项目与任务表格编辑", () => {
   }, 15000);
 
   it("任务双击打开只读详情且隐藏无权的编辑、删除和打印操作", async () => {
-    const view = renderPage(<SupervisionTasksPage />, { sub: "user-1", username: "worker", permissions: ["supervision-tasks:*:read"] });
+    const view = renderPage(<SupervisionTasksPage />, { sub: "user-1", username: "worker", permissions: ["supervision-tasks:*:read", "supervision-tasks:taskCode:read", "supervision-tasks:taskName:read"] });
     const row = await view.findByText("ST-001").then((cell) => cell.closest("tr")!);
     fireEvent.doubleClick(row);
     const dialog = await screen.findByRole("dialog");
@@ -189,7 +191,7 @@ describe("项目与任务表格编辑", () => {
     vi.mocked(api).mockImplementation(async (path: string, init?: RequestInit) => {
       if (path === "/supervision/options") return { users: [{ id: "user-1", label: "员工一" }], departments: [{ id: "dept-1", name: "部门一" }], projects: [] } as never;
       if (path === "/table-filters/resources") return [{ code: "supervision-tasks", filterableFields: [] }] as never;
-      if (path.startsWith("/table-filters/rows?resource=supervision-tasks")) return { rows: [task], total: 1, page: 1, pageSize: 50 } as never;
+      if (path.startsWith("/table-filters/rows?resource=supervision-tasks")) return { rows: [task], total: 1, page: 1, pageSize: 100 } as never;
       if (init?.method === "PATCH") throw new Error("字段保存失败");
       return [] as never;
     });
@@ -272,7 +274,7 @@ describe("项目与任务顶部安全删除", () => {
 
 
 describe("项目变更与创建任务候选缓存一致性", () => {
-  const session = { sub: "user-2", permissions: [...permissions("supervision-projects"), "supervision-projects:*:create", "supervision-tasks:*:read", "supervision-tasks:*:create"] };
+  const session = { sub: "user-2", permissions: [...permissions("supervision-projects"), "supervision-projects:*:create", ...permissions("supervision-tasks", false), "supervision-tasks:*:create"] };
   const candidate = { id: project.id, projectCode: project.projectCode, projectName: project.projectName, lifecycleStatus: project.lifecycleStatus };
   const dependencies = ["supervision-projects", "supervision-options", "supervision-tasks", "supervision-task-progress", "supervision-project-dashboard", "supervision-employee-dashboard", "supervision-owner-report", "supervision-owner-drill"];
   const seedDependencies = (client: QueryClient) => {

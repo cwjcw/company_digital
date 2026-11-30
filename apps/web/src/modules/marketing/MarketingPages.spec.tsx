@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { App as AntApp } from "antd";
+import { tablePermissionFieldsFor } from "@kdos/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api";
 import { BusinessCustomerMappingsPage, OrderSchedulePage } from "./MarketingPages";
@@ -16,7 +17,8 @@ function renderPage(page: React.ReactNode) {
 }
 
 function grantDelete(resource: string) {
-  localStorage.setItem("sessionUser", JSON.stringify({ sub: "tester", permissions: [`${resource}:*:read`, `${resource}:*:delete`] }));
+  const fieldReads = tablePermissionFieldsFor(resource as "business-customer-mapping" | "order-schedule").map(({ key }) => `${resource}:${key}:read`);
+  localStorage.setItem("sessionUser", JSON.stringify({ sub: "tester", permissions: [`${resource}:*:read`, `${resource}:*:delete`, ...fieldReads] }));
 }
 
 afterEach(() => cleanup());
