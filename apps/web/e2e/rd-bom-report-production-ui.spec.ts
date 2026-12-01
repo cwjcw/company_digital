@@ -55,7 +55,8 @@ test('production administrator receives row capability and opens/cancels the sta
  await expect(input).toHaveValue(detail.rdExpectedDate??'');
  await input.click();
  await expect(page.locator('.ant-picker-dropdown:visible')).toBeVisible();
- await page.keyboard.press('Escape');
+ await modal.locator('.ant-modal-title').click();
+ await expect(page.locator('.ant-picker-dropdown:visible')).toHaveCount(0);
  await modal.getByRole('button',{name:/取\s*消/}).click();
  await expect(modal).not.toBeVisible();
  const repeated=await readAuthenticated(page,new URL((await detailResponse).url()).pathname);
