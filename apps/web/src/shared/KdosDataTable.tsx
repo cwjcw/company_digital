@@ -64,6 +64,7 @@ export function hasFieldPermission(resource: string, field: string, action: "rea
 
 const pendingProcessReportDerivedFields = new Set(["cumulativeReportedQuantity", "remainingQuantity"]);
 const newRdOrderBomSummaryFields = new Set(["initialBomCompletionRate"]);
+const rdBomSummaryDefaultHiddenFields = new Set(["sourceSyncStatus"]);
 
 /**
  * 工序报工待报工视图的两个汇总字段由 API 按资源 read 权限裁剪，不配置独立字段权限。
@@ -709,9 +710,10 @@ export function KdosDataTable<RecordType extends DataRecord>({
     const savedVisible = Array.isArray(saved?.visibleFieldKeys) ? [...new Set(saved.visibleFieldKeys.filter((key): key is string => typeof key === "string"))] : null;
     const ordered = savedOrdered.filter((key) => allowed.has(key));
     const mergedOrder = [...ordered, ...[...allowed].filter((key) => !ordered.includes(key))];
+    const isRdBomSummary = resource === "rd-order-bom-report" && ["rd-bom-orders", "rd-bom-divisions"].includes(viewKey ?? "");
     const visible = savedVisible
       ? [...new Set(savedVisible.filter((key) => allowed.has(key)))]
-      : [...allowed];
+      : [...allowed].filter((key) => !isRdBomSummary || !rdBomSummaryDefaultHiddenFields.has(key));
     if (resource === "mps-process-reports" && viewKey === "PENDING" && savedVisible) {
       /*
        * Older layouts were saved while these derived fields were unavailable to the field selector.

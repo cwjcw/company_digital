@@ -16,7 +16,7 @@ vi.mock('../../shared/KdosDataTable', () => ({
     <span data-testid="column-alignments">{props.columns.map((column: any) => column.align).join('|')}</span>
     <span data-testid="date-render">{props.columns.find((column: any) => column.key === 'orderDate')?.render?.('2026-11-10 14:52:36')}</span>
     <span data-testid="empty-date-render">{JSON.stringify(props.columns.find((column: any) => column.key === 'customerDueDate')?.render?.(null))}</span>
-    {props.rowActions?.({id:'allocation-1',rdExpectedDate:null})}
+    {props.rowActions?.({id:'allocation-1',rdExpectedDate:null,canEditExpectedDate:true})}
   </div>
 }));
 
@@ -53,9 +53,10 @@ describe('研发中心订单BOM报表页面', () => {
     await waitFor(() => expect(api).toHaveBeenCalledWith(expect.stringContaining('context=%7B%22view%22%3A%22divisions%22%7D'), expect.anything()));
   });
 
-  it('allows a permitted user to clear and save the allocation-specific expected date', async () => {
+  it('uses the standard row-level edit action and allows a permitted user to clear and save the allocation-specific expected date', async () => {
     mount();
-    fireEvent.click(await screen.findByRole('button',{name:'编辑日期'}));
+    await screen.findByText('rd-bom-detail');
+    fireEvent.click(screen.getByRole('button',{name:'编辑'}));
     await waitFor(()=>expect(api).toHaveBeenCalledWith('/rd/reports/order-bom/allocation-1/rd-expected-date'));
     fireEvent.click(await screen.findByRole('button',{name:'清空日期'}));
     fireEvent.click(screen.getByRole('button',{name:/保\s*存/}));
@@ -69,5 +70,20 @@ describe('研发中心订单BOM报表页面', () => {
     // The component's date formatter is also used by date columns carrying explicit offsets.
     expect(formatRdBomDate('2026-11-09T16:30:00.000Z')).toBe('2026-11-10');
     expect(formatRdBomDate('2026-11-10 00:00:00')).toBe('2026-11-10');
+  });
+
+  it('supports first entry from a blank stored date using the server detail as the optimistic edit baseline', async () => {
+    vi.mocked(api).mockImplementation(async (path: string) => path.endsWith('/rd-expected-date')
+      ? { allocationId:'allocation-1',rdExpectedDate:null } as never
+      : { rows:[],total:0,page:1,pageSize:100 } as never);
+    mount();
+    await screen.findByText('rd-bom-detail');
+    fireEvent.click(screen.getByRole('button',{name:'编辑'}));
+    await screen.findByRole('button',{name:'清空日期'});
+    const dateInput=screen.getByLabelText('研发预计日期');
+    fireEvent.click(dateInput);
+    fireEvent.click(await screen.findByTitle('2026-12-25'));
+    fireEvent.click(screen.getByRole('button',{name:/保\s*存/}));
+    await waitFor(()=>expect(api).toHaveBeenCalledWith('/rd/reports/order-bom/allocation-1/rd-expected-date',expect.objectContaining({method:'PATCH',body:JSON.stringify({expectedDate:null,rdExpectedDate:'2026-12-25'})})));
   });
 });

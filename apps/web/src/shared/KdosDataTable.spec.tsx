@@ -165,6 +165,35 @@ describe("KdosDataTable server pagination", () => {
     expect(screen.queryByRole("checkbox", { name: "品项" })).not.toBeInTheDocument();
   });
 
+  it.each(["rd-bom-orders", "rd-bom-divisions"])("研发BOM汇总视图 %s 默认隐藏同步状态且允许用户手动显示", async (viewKey) => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const columns = [
+      { title: "BOM完成率", dataIndex: "completionRate" },
+      { title: "同步状态", dataIndex: "sourceSyncStatus" }
+    ];
+    const view = render(<QueryClientProvider client={client}><KdosDataTable resource="rd-order-bom-report" viewKey={viewKey}
+      systemFields={false} columns={columns} dataSource={[{ id: "1", completionRate: 86.62, sourceSyncStatus: "正常" }]} /></QueryClientProvider>);
+    await screen.findByText("86.62");
+    expect(view.container.querySelector('th[data-kdos-column-key="sourceSyncStatus"]')).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /字段显示/ }));
+    const status = await screen.findByRole("checkbox", { name: "同步状态" });
+    expect(status).not.toBeChecked();
+    fireEvent.click(status);
+    await waitFor(() => expect(view.container.querySelector('th[data-kdos-column-key="sourceSyncStatus"]')).toBeInTheDocument());
+  });
+
+  it("保留用户此前显式显示同步状态的个人列配置", async () => {
+    savedPreferences.set(prefKey("rd-order-bom-report", "rd-bom-orders", "DISPLAY"), {
+      version: 1, visibleFieldKeys: ["completionRate", "sourceSyncStatus"], orderedFieldKeys: ["completionRate", "sourceSyncStatus"], columnWidths: {}, pinnedFieldKeys: []
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = render(<QueryClientProvider client={client}><KdosDataTable resource="rd-order-bom-report" viewKey="rd-bom-orders"
+      systemFields={false} columns={[{ title: "BOM完成率", dataIndex: "completionRate" }, { title: "同步状态", dataIndex: "sourceSyncStatus" }]}
+      dataSource={[{ id: "1", completionRate: 86.62, sourceSyncStatus: "正常" }]} /></QueryClientProvider>);
+    await screen.findByText("正常");
+    expect(view.container.querySelector('th[data-kdos-column-key="sourceSyncStatus"]')).toBeInTheDocument();
+  });
+
   it("个人设置加载失败时只回退到当前获权字段并显示说明", async () => {
     vi.mocked(api).mockImplementation(async (path: string) => {
       if (path.startsWith("/auth/preferences/table-config?")) throw Object.assign(new Error("无权限"), { status: 403 });
@@ -377,6 +406,20 @@ describe("KdosDataTable server pagination", () => {
     expect(headers.at(-1)).toHaveClass("ant-table-cell-fix-right");
     expect(view.container.querySelector(".ant-table-body")).toHaveStyle({ overflowX: "auto" });
     expect(view.container.querySelector(".ant-table-sticky-holder")).toHaveStyle({ top: "0px" });
+  });
+
+  it("真实渲染共享表格操作列，并按每条记录的数据范围显示标准编辑入口", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = render(<QueryClientProvider client={client}><KdosDataTable resource="rd-order-bom-report" rowKey="id"
+      columns={[{ title: "订单号", dataIndex: "orderNumber" }]}
+      dataSource={[{ id: "in-scope", orderNumber: "A-1", canEditExpectedDate: true }, { id: "out-of-scope", orderNumber: "B-2", canEditExpectedDate: false }]}
+      rowActions={row => row.canEditExpectedDate ? <button type="button">编辑</button> : null} /></QueryClientProvider>);
+    await screen.findByText("A-1");
+    expect(view.container.querySelector(".ant-table-thead")).toHaveTextContent("操作");
+    const actions = screen.getAllByRole("button", { name: "编辑" });
+    expect(actions).toHaveLength(1);
+    expect(actions[0]!.closest("tr")).toHaveTextContent("A-1");
+    expect(actions[0]!.closest("tr")).not.toHaveTextContent("B-2");
   });
 
   it("个人视图隐藏审计列后，技术操作列仍保留并位于最终可见列最右端", async () => {

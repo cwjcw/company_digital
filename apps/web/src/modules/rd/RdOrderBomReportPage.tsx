@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
-import { Alert, Button, DatePicker, Modal, Space, Tabs, Tag, message } from 'antd';
+import { Alert, Button, DatePicker, Form, Modal, Tabs, Tag, message } from 'antd';
+import { EditOutlined } from '@ant-design/icons';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import dayjs, { type Dayjs } from 'dayjs';
 import { rdOrderBomDetailColumns, rdOrderBomOrderColumns, rdOrderBomDivisionColumns, tablePermissionFieldsFor } from '@kdos/contracts';
@@ -9,7 +10,7 @@ import { blankPlatformQuery, type PlatformTablePage, type PlatformTableQuery } f
 import { rdOrderBomReportResource } from '@kdos/contracts';
 import { formatRdBomDate } from './rd-bom-report-display';
 
-type ReportRow = Record<string, unknown> & { id: string; divisionId: string | null; orderNumber: string; bomStatus?: string | null };
+type ReportRow = Record<string, unknown> & { id: string; divisionId: string | null; orderNumber: string; bomStatus?: string | null; rdExpectedDate?:string|null; canEditExpectedDate?: boolean };
 const tabs = [
   { key: 'detail', label: '订单BOM明细', preference: 'rd-bom-detail' },
   { key: 'orders', label: '订单BOM汇总', preference: 'rd-bom-orders' },
@@ -47,7 +48,7 @@ function viewUrl(query: PlatformTableQuery, view: View) {
 function ReportTable({ view }: { view: View }) {
   const [query, setQuery] = useState(blankPlatformQuery());
   const [editing, setEditing] = useState<ReportRow | null>(null);
-  const [expectedDate, setExpectedDate] = useState<Dayjs | null>(null);
+  const [form] = Form.useForm<{ expectedDate: Dayjs | null }>();
   const [saving, setSaving] = useState(false);
   const [loadingEdit, setLoadingEdit] = useState(false);
   const queryClient = useQueryClient();
@@ -60,7 +61,7 @@ function ReportTable({ view }: { view: View }) {
     setLoadingEdit(true);
     try {
       const detail=await api<{rdExpectedDate:string|null}>(`/rd/reports/order-bom/${encodeURIComponent(row.id)}/rd-expected-date`);
-      setEditing({...row,rdExpectedDate:detail.rdExpectedDate??null});setExpectedDate(detail.rdExpectedDate?dayjs(detail.rdExpectedDate):null);
+      setEditing({...row,rdExpectedDate:detail.rdExpectedDate??null});
     } catch (cause) { message.error(cause instanceof Error?cause.message:'读取研发预计日期失败'); }
     finally { setLoadingEdit(false); }
   };
@@ -68,7 +69,8 @@ function ReportTable({ view }: { view: View }) {
     if (!editing) return;
     setSaving(true);
     try {
-      await api(`/rd/reports/order-bom/${encodeURIComponent(editing.id)}/rd-expected-date`, { method:'PATCH', body:JSON.stringify({expectedDate:editing.rdExpectedDate??null,rdExpectedDate:expectedDate?.format('YYYY-MM-DD')??null}) });
+      const values=await form.validateFields();
+      await api(`/rd/reports/order-bom/${encodeURIComponent(editing.id)}/rd-expected-date`, { method:'PATCH', body:JSON.stringify({expectedDate:editing.rdExpectedDate??null,rdExpectedDate:values.expectedDate?.format('YYYY-MM-DD')??null}) });
       await queryClient.invalidateQueries({queryKey:[rdOrderBomReportResource,view]});
       message.success('研发预计日期已保存');setEditing(null);
     } catch (cause) { message.error(cause instanceof Error ? cause.message : '保存研发预计日期失败'); }
@@ -79,14 +81,16 @@ function ReportTable({ view }: { view: View }) {
     {result.data?.syncWarning && <Alert type="warning" showIcon message="BOM来源同步状态异常或过期" description={result.data.syncWarning} closable />}
     <KdosDataTable<ReportRow> resource={rdOrderBomReportResource} viewKey={tabs.find(tab=>tab.key===view)!.preference} systemFields={false} selectable={false}
       columns={columns(view)} dataSource={result.data?.rows ?? []} loading={result.isPending} printContext={{ view }} quickSearch className="rd-bom-report-table"
-      rowActions={canEditExpectedDate ? row => <Button size="small" loading={loadingEdit} onClick={()=>void openExpectedDateEditor(row as ReportRow)}>编辑日期</Button> : undefined}
+      rowActions={canEditExpectedDate ? row => (row as ReportRow).canEditExpectedDate && <Button size="small" aria-label="编辑" icon={<EditOutlined />} loading={loadingEdit} onClick={()=>void openExpectedDateEditor(row as ReportRow)}>编辑</Button> : undefined}
       searchPlaceholder={view === 'detail' ? '搜索订单号、品号或品名' : view === 'orders' ? '搜索订单号' : '搜索事业部'} filterFields={fields.filter(field=>view === 'detail' ? detailKeys.includes(field.key) : view === 'orders' ? orderKeys.includes(field.key) : divisionKeys.includes(field.key))}
       serverData={{ total:result.data?.total ?? 0, resetKey:view, onQueryChange:setQuery }} scroll={{ x:'max-content' }} />
-    <Modal title="编辑研发预计日期" open={editing!==null} onCancel={()=>setEditing(null)} onOk={()=>void saveExpectedDate()} confirmLoading={saving} okText="保存" cancelText="取消">
-      <Space direction="vertical" style={{width:'100%'}}>
-        <DatePicker aria-label="研发预计日期" format="YYYY-MM-DD" allowClear value={expectedDate} onChange={setExpectedDate} />
-        <Button type="link" onClick={()=>setExpectedDate(null)}>清空日期</Button>
-      </Space>
+    <Modal title="编辑研发预计日期" open={editing!==null} onCancel={()=>setEditing(null)} onOk={()=>void saveExpectedDate()} confirmLoading={saving} okText="保存" cancelText="取消" destroyOnHidden>
+      <Form form={form} layout="vertical" preserve={false} initialValues={{expectedDate:editing?.rdExpectedDate?dayjs(editing.rdExpectedDate):null}}>
+        <Form.Item name="expectedDate" label="研发预计日期">
+          <DatePicker aria-label="研发预计日期" format="YYYY-MM-DD" allowClear style={{width:'100%'}} />
+        </Form.Item>
+        <Button type="link" onClick={()=>form.setFieldValue('expectedDate',null)}>清空日期</Button>
+      </Form>
     </Modal>
   </>;
 }

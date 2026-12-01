@@ -5,6 +5,7 @@ import { RdTplusBomIndex1722920135000 } from '../../migrations/1722920135000-RdT
 import { RdAllocationBomTracking1722920138000 } from '../../migrations/1722920138000-RdAllocationBomTracking';
 import { RdExpectedBomDate1722920140000 } from '../../migrations/1722920140000-RdExpectedBomDate';
 import { RdAllocationBomService, allocationBomGate } from './rd-allocation-bom.service';
+import { RdOrderBomReportQueryService } from './rd-order-bom-report.query.service';
 import { UnifiedBomQueryService } from './unified-bom.query.service';
 import { allocationBomWaiting } from './rd-allocation-bom-state';
 const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
@@ -39,7 +40,7 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
     order_number text,item_code text,order_date date,order_status text,archived_at timestamptz,
     allocated_quantity numeric,expected_shipping_date date,created_at timestamptz NOT NULL DEFAULT now(),updated_at timestamptz DEFAULT now(),
     UNIQUE(tenant_id,id));
-    CREATE TABLE audit_logs(tenant_id varchar(64),resource text,record_id text,action text,before_json jsonb,after_json jsonb,created_at timestamptz DEFAULT now());`);
+    CREATE TABLE audit_logs(tenant_id varchar(64),actor_id uuid,actor_name text,resource text,record_id text,action text,before_json jsonb,after_json jsonb,request_id text,source text,created_by uuid,updated_by uuid,created_at timestamptz DEFAULT now());`);
   for(const id of [historical,unknown,late])await db.query(`INSERT INTO mps_order_allocations(id,tenant_id,division_id,order_number,item_code,order_date,order_status,created_at) VALUES($1,$2,$3,'OLD','OLD-Y','2026-11-20','已审核','2026-11-20T05:00:00Z')`,[id,tenant,division]);
   await db.query(`INSERT INTO audit_logs(tenant_id,resource,record_id,action,after_json)VALUES($1,'mps-order-allocations',$2,'mps-order-allocations.import_created',$3::jsonb)`,[tenant,historical,JSON.stringify({divisionId:division})]);
   await db.query(`INSERT INTO audit_logs(tenant_id,resource,record_id,action,before_json,after_json,created_at)VALUES($1,'mps-order-allocations',$2,'mps-order-allocations.updated','{"divisionId":null}',$3::jsonb,'2026-11-21T16:10:00Z')`,[tenant,late,JSON.stringify({divisionId:division})]);
@@ -54,6 +55,26 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
  it('migrates populated legacy rows with trustworthy creation/assignment evidence, leaves unknown date blank',async()=>{
   expect(await state(historical)).toMatchObject({initial_capture_eligible:false,initial_bom_status:null,allocation_date:'2026-11-20'});
   expect((await state(late)).allocation_date).toBe('2026-11-22');expect((await state(unknown)).allocation_date).toBeNull();
+ });
+ it('persists first entry, update, clear and re-entry by allocation identity in isolated PostgreSQL',async()=>{
+  const first=await add('SAME-ITEM'),second=await add('SAME-ITEM');
+  const reports=new RdOrderBomReportQueryService(db,{register:jest.fn()} as any,{} as any);
+  const actor:any={tenantId:tenant,userId:'22222222-2222-4222-8222-222222222222',username:'synthetic-admin',permissions:['*'],isSystemAdmin:true,moduleAdminCodes:[],tableDataScopes:[],requestId:'expected-date-test',source:'api'};
+  try{
+   expect(await reports.getExpectedDate(first,actor)).toEqual({allocationId:first,rdExpectedDate:null});
+   const firstSave=await reports.updateExpectedDate(first,{expectedDate:null,rdExpectedDate:'2026-12-20'},actor);
+   expect({firstSave,persisted:(await state(first)).rd_expected_date}).toEqual({firstSave:{allocationId:first,rdExpectedDate:'2026-12-20'},persisted:'2026-12-20'});
+   await expect(reports.updateExpectedDate(first,{expectedDate:'2026-12-20',rdExpectedDate:'2026-12-21'},actor)).resolves.toEqual({allocationId:first,rdExpectedDate:'2026-12-21'});
+   await expect(reports.updateExpectedDate(first,{expectedDate:'2026-12-21',rdExpectedDate:null},actor)).resolves.toEqual({allocationId:first,rdExpectedDate:null});
+   await expect(reports.updateExpectedDate(first,{expectedDate:null,rdExpectedDate:'2026-12-22'},actor)).resolves.toEqual({allocationId:first,rdExpectedDate:'2026-12-22'});
+   expect((await state(first)).rd_expected_date).toBe('2026-12-22');
+   expect((await state(second)).rd_expected_date).toBeNull();
+   expect(await reports.getExpectedDate(first,actor)).toEqual({allocationId:first,rdExpectedDate:'2026-12-22'});
+  }finally{
+   await db.query('DELETE FROM rd_allocation_bom_history WHERE tenant_id=$1 AND allocation_id=ANY($2::uuid[])',[tenant,[first,second]]);
+   await db.query('DELETE FROM rd_allocation_bom_state WHERE tenant_id=$1 AND allocation_id=ANY($2::uuid[])',[tenant,[first,second]]);
+   await db.query('DELETE FROM mps_order_allocations WHERE tenant_id=$1 AND id=ANY($2::uuid[])',[tenant,[first,second]]);
+  }
  });
  it('inserts before explicit activation remain historical and activation is idempotent',async()=>{
   const gap=await add('GAP');expect((await state(gap)).initial_capture_eligible).toBe(false);

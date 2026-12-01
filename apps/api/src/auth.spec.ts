@@ -72,7 +72,15 @@ describe("AuthService dynamic organization roles", () => {
     const claims = await setup(true, null, group).service.claimsForEnabledUser("user-1");
     expect(claims.permissions).toContain("rd-order-bom-report:*:read");
     expect(claims.permissions).toContain("rd-order-bom-report:*:export");
+    expect(claims.permissions).not.toContain("rd-order-bom-report:*:update");
     expect(claims.tableDataScopes).toEqual(expect.arrayContaining([expect.objectContaining({ resource: "rd-order-bom-report", scope: "ALL", actions: expect.arrayContaining(["read", "export"]) })]));
+  });
+
+  it("grants the existing RD module administrator the report update action without changing ordinary groups", async () => {
+    const claims = await setup(true, { systemAdmin: false, moduleCodes: ["rd"] }).service.claimsForEnabledUser("user-1");
+    expect(claims.moduleAdminCodes).toContain("rd");
+    expect(claims.permissions).toContain("rd-order-bom-report:*:update");
+    expect(claims.tableDataScopes).toEqual(expect.arrayContaining([expect.objectContaining({ resource: "rd-order-bom-report", scope: "ALL", actions: expect.arrayContaining(["update"]) })]));
   });
 
   it("rejects a departed or disabled user before reusing token claims", async () => {

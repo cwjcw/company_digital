@@ -5,12 +5,13 @@ const allocationId='11111111-1111-4111-8111-111111111111';
 const actor:any={tenantId:'TENANT_A',userId:'22222222-2222-4222-8222-222222222222',username:'研發',permissions:['rd-order-bom-report:*:read','rd-order-bom-report:*:update','rd-order-bom-report:rdExpectedDate:read','rd-order-bom-report:rdExpectedDate:update'],moduleAdminCodes:[],isSystemAdmin:false,tableDataScopes:[{resource:'rd-order-bom-report',scope:'ALL',actions:['read','update']}],requestId:'request-1',source:'web'};
 
 function service(currentDate:string|null='2026-12-01') {
+  let storedDate:string|null|undefined=currentDate;
   const audit=jest.fn().mockResolvedValue([]);
   const manager={query:jest.fn(async(...args:any[])=>{
     const sql=String(args[0]);
     if(sql.includes('SELECT set_config'))return [];
-    if(sql.includes('SELECT tracking.rd_expected_date'))return currentDate===undefined?[]:[{rdExpectedDate:currentDate}];
-    if(sql.includes('UPDATE rd_allocation_bom_state'))return [{rdExpectedDate:'2026-12-20'}];
+    if(sql.includes('SELECT tracking.rd_expected_date'))return storedDate===undefined?[]:[{rdExpectedDate:storedDate}];
+    if(sql.includes('UPDATE rd_allocation_bom_state')){storedDate=args[1][2];return [[{rdExpectedDate:storedDate}],1];}
     if(sql.includes('INSERT INTO audit_logs'))return audit(sql);
     throw new Error(`unexpected SQL ${sql}`);
   })};
@@ -46,6 +47,31 @@ describe('研发预计日期分配级维护',()=>{
     expect(update[0]).toContain('tenant_id=$1');expect(update[0]).toContain('allocation_id=$2::uuid');expect(update[1]).toEqual(['TENANT_A',allocationId,'2026-12-20']);
     expect(calls.find(([sql])=>sql.includes('INSERT INTO audit_logs'))?.[1]).toEqual(expect.arrayContaining(['TENANT_A',allocationId]));
     expect(audit).toHaveBeenCalledTimes(1);
+  });
+  it('accepts a null original date for first entry and clearing followed by re-entry',async()=>{
+    const {instance,manager,audit}=service(null);
+    await expect(instance.updateExpectedDate(allocationId,{expectedDate:null,rdExpectedDate:'2026-12-20'},actor))
+      .resolves.toEqual({allocationId,rdExpectedDate:'2026-12-20'});
+    expect(manager.query.mock.calls.some(([sql,args])=>String(sql).includes('UPDATE rd_allocation_bom_state')&&args?.[2]==='2026-12-20')).toBe(true);
+    expect(audit).toHaveBeenCalledTimes(1);
+    await expect(instance.updateExpectedDate(allocationId,{expectedDate:'2026-12-20',rdExpectedDate:null},actor))
+      .resolves.toEqual({allocationId,rdExpectedDate:null});
+    expect(audit).toHaveBeenCalledTimes(2);
+    await expect(instance.updateExpectedDate(allocationId,{expectedDate:null,rdExpectedDate:'2026-12-21'},actor))
+      .resolves.toEqual({allocationId,rdExpectedDate:'2026-12-21'});
+    expect(audit).toHaveBeenCalledTimes(3);
+  });
+  it('rejects missing original value and malformed allocation identity before opening a transaction',async()=>{
+    const {instance,manager}=service(null);
+    await expect(instance.updateExpectedDate(allocationId,{rdExpectedDate:'2026-12-20'},actor)).rejects.toThrow('必须提供');
+    await expect(instance.updateExpectedDate('bad-id',{expectedDate:null,rdExpectedDate:'2026-12-20'},actor)).rejects.toThrow('记录或原日期无效');
+    expect(manager.query).not.toHaveBeenCalled();
+  });
+  it('does not create audit churn when null remains null',async()=>{
+    const {instance,audit}=service(null);
+    await expect(instance.updateExpectedDate(allocationId,{expectedDate:null,rdExpectedDate:null},actor))
+      .resolves.toEqual({allocationId,rdExpectedDate:null});
+    expect(audit).not.toHaveBeenCalled();
   });
   it('rejects stale edits instead of overwriting a concurrent manual change',async()=>{
     const {instance,manager}=service('2026-12-02');
