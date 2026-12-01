@@ -253,3 +253,10 @@ Docker Compose 5.6的Bake调用遗漏network.host授权时，deploy.sh仅在Comp
 来源异常时PROCESS非0/DEFERRED并保持pending；不能为了清空队列伪造成功、初始化N或做E10 FULL。既有分钟消费者和来源成功CLI重试，同步异常检查last_error/last_attempt_at及原三源日志。跨日N仅查询计算，不逐日写库；连续Y不重锁；所有完成轮次保留历史。T+整批开始持久标两源RUNNING并持会话gate，中断保留不能确认N的证据，原每日串行对账/同CLI重跑可恢复。
 
 线上只读验收：历史initial非空=0，边界/历史数稳定，12列/权限/筛选/数字排序/Excel/打印/旧偏好、两汇总平均锁值一致，实际Chrome会话与健康/SHA分别记录。回滚旧镜像并保留Migration138和所有状态/历史，若需停止采集仅关闭本功能capture.enabled，不停原ERP调度；down禁止删表。
+
+
+## 异常费用管理 P0（Migration141）
+
+P0仅改变异常费用提报与责任判定及其基础资料，不改变ERP抽取/同步/调度。正式发布先按本runbook及`verify:release`完成已推送main检查、备份及版本祖先门禁。使用构建后的一次性迁移入口`node dist/migrate-abnormal-cost-p0.js`（仓库命令`pnpm --filter @tracker/api db:migrate:abnormal-cost-p0`），只选择`1722920141000-AbnormalCostP0`，绝不使用通用pending集合作为本次发布命令。运行前确认主单/判定表及迁移账本；结构和账本不一致时拒绝执行，不手改账本。然后按原流程部署API/Web并做健康、SHA及真实浏览器交互验收。
+
+迁移仅新增规则表、回收粉字段、新模型/快照/金额列及预设组字段继承；CUSTOM组不扩权，历史模型0/金额NULL不回填，不创建生产示例承担规则。验收只读核对历史主子ID/编号/附件、旧模型/金额空值及公司行保留；人工创建正式规则须由获权人员按批准制度维护。生产未经授权不得写测试业务数据或发送测试企业微信。回退应用时保留新结构、快照及审计，禁止down删除历史，不恢复备份覆盖发布后业务写入。代码完成、隔离库写入、Chrome合成交互、生产发布和线上交互分别报告。

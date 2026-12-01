@@ -87,3 +87,5 @@
 .abnormal-select-label { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
 .abnormal-select-more { padding: 8px 12px; color: #666; font-size: 12px; }
 .abnormal-request-info-grid .ant-select { width: 100%; }
+
+.abnormal-parent-context .ant-collapse-content-box { container-type: inline-size; }

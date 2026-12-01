@@ -11,7 +11,7 @@ export function costResource(code: string) {
 }
 export function costAdmin(actor: AbnormalActor) { return actor.isSystemAdmin===true || actor.permissions.includes('*') || actor.moduleAdminCodes?.includes('workflow')===true; }
 const JUDGMENT='abnormal-responsibility-judgments';
-const ASSIGNEE_EDIT_FIELDS=new Set(['responsibility_allocations','responsibility_reason','judgment_evidence']);
+const ASSIGNEE_EDIT_FIELDS=new Set(['responsibility_allocations','responsibility_reason','judgment_evidence','loss_type','bearing_rule_id']);
 const hasResourceGrant=(actor:AbnormalActor,code:string,action:string)=>costAdmin(actor)||actor.permissions.includes(`${code}:*:${action}`);
 const isAssignedJudge=(actor:AbnormalActor)=>Boolean(actor.userId);
 export function costCan(actor: AbnormalActor, code: string, action: string) {
@@ -37,7 +37,7 @@ export function costScope(actor: AbnormalActor, code: AbnormalCostResource, acti
     params.push(actor.userId);
     return `(${base}) AND (record.judge_user_id=$${params.length}::uuid)`;
   }
-  return `(${base}) AND (${buildDataScopeClause({resource:code,action,columns:costColumns(code),actor:{...actor,moduleAdminCodes:[]},params,numericFields:['estimated_amount','confirmed_amount','amount_min','amount_max','expense_bearing_ratio','required_quantity','abnormal_quantity']})})`;
+  return `(${base}) AND (${buildDataScopeClause({resource:code,action,columns:costColumns(code),actor:{...actor,moduleAdminCodes:[]},params,numericFields:['estimated_amount','confirmed_amount','amount_min','amount_max','expense_bearing_ratio','required_quantity','abnormal_quantity','monthly_powder_kg','monthly_output_area','powder_coverage_rate','company_bearing_ratio','personnel_bearing_ratio','judgment_loss_amount','company_bearing_amount','personnel_bearing_amount']})})`;
 }
 export function costWriteFields(actor: AbnormalActor, code: AbnormalCostResource, body: CostRow, creating: boolean) {
   const fields=tablePermissionFieldsFor(code);
@@ -50,5 +50,6 @@ export function costWriteFields(actor: AbnormalActor, code: AbnormalCostResource
 export function costCrop(actor: AbnormalActor, code: AbnormalCostResource, row: CostRow) {
   const columns=costColumns(code), out:CostRow={id:row.id,version:row.version};
   for(const field of tablePermissionFieldsFor(code))if(costField(actor,code,field.key,'read'))out[field.key]=row[columns[field.key]??field.key];
+  if(code===JUDGMENT&&Array.isArray(out.responsibility_allocations)&&!costField(actor,code,'personnel_bearing_amount','read'))out.responsibility_allocations=out.responsibility_allocations.map((allocation:CostRow)=>Object.fromEntries(Object.entries(allocation).filter(([key])=>!['responsibility_amount','adjusted_amount'].includes(key))));
   return out;
 }

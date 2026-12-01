@@ -42,8 +42,9 @@ export class AbnormalCostQueryService {
       const majorChoices=mayReference(main,'major_category'),subChoices=majorChoices&&mayReference(main,'sub_categories');
       const expenseCategories=majorChoices?await m.query(`SELECT DISTINCT major_category${subChoices?',sub_category':''} FROM abnormal_expense_categories WHERE tenant_id=$1 AND deleted_at IS NULL AND is_enabled ORDER BY major_category${subChoices?',sub_category':''}`,[actor.tenantId]):[];
       const severities=(computeLevels||levelLabels)?await m.query(`SELECT id,${computeLevels?'amount_min,amount_max,':''}severity_name FROM incident_severity_levels WHERE tenant_id=$1 AND deleted_at IS NULL ORDER BY amount_min`,[actor.tenantId]):[];
+      const bearingRules=mayReference(child,'bearing_rule_id')?await m.query(`SELECT id,rule_name,version,policy_reference${costField(actor,child,'company_bearing_ratio','read')?',company_bearing_ratio':''}${costField(actor,child,'personnel_bearing_ratio','read')?',personnel_bearing_ratio':''} FROM abnormal_cost_bearing_rules WHERE tenant_id=$1 AND deleted_at IS NULL AND is_enabled ORDER BY rule_name`,[actor.tenantId]):[];
       const [admin]=mayReference(child,'responsibility_allocations')?await m.query("SELECT u.id FROM users u JOIN administrator_grants g ON g.tenant_id=u.tenant_id AND g.user_id=u.id AND g.system_admin=true WHERE u.tenant_id=$1 AND u.username='admin' AND u.enabled=true",[actor.tenantId]):[];
-      return {users,categories,severities,expenseCategories,departments:departments?await this.organizations.listEnabled():[],systemAdminId:admin?.id??null};
+      return {users,categories,severities,expenseCategories,bearingRules,departments:departments?await this.organizations.listEnabled():[],systemAdminId:admin?.id??null};
     });
   }
 }

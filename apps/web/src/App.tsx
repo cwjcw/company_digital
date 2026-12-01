@@ -296,7 +296,7 @@ function Shell({ logout }: { logout: () => void }) {
       ] },
       { key: 'workflow-abnormal', label: '异常费用', icon: <FolderOpenOutlined/>, children: [
         { key: 'workflow-abnormal-base',label:'基础资料',icon:<FolderOpenOutlined/>,children:[
-          ...([['abnormal-categories','categories','异常类别'],['incident-severity-levels','severities','事故级别'],['abnormal-expense-categories','expense-categories','异常费用分类']] as const).filter(([code])=>hasSessionResourcePermission(user,code,'read')||hasSessionResourcePermission(user,code,'create')).map(([,kind,label])=>({key:`/workflow/abnormal-cost/${kind}`,label,icon:<DatabaseOutlined/>})),
+          ...([['abnormal-categories','categories','异常类别'],['incident-severity-levels','severities','事故级别'],['abnormal-expense-categories','expense-categories','异常费用分类'],['abnormal-cost-bearing-rules','bearing-rules','费用承担规则']] as const).filter(([code])=>hasSessionResourcePermission(user,code,'read')||hasSessionResourcePermission(user,code,'create')).map(([,kind,label])=>({key:`/workflow/abnormal-cost/${kind}`,label,icon:<DatabaseOutlined/>})),
           ...(hasSessionResourcePermission(user,'abnormal-cost-orders','read')?[{key:'/workflow/abnormal-cost/orders',label:'订单表',icon:<DatabaseOutlined/>}]:[])
         ] },
         ...(hasSessionResourcePermission(user,'abnormal-responsibility-requests','read')||hasSessionResourcePermission(user,'abnormal-responsibility-requests','create')?[{key:'/workflow/abnormal-cost/requests',label:'发起异常责任判定',icon:<FileExcelOutlined/>}]:[]),

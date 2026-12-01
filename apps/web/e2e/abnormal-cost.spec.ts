@@ -3,6 +3,58 @@ import { expect, test } from '@playwright/test';
 test.use({trace:'off',screenshot:'off',video:'off',actionTimeout:10000});
 const admin='019a0000-0000-7000-8000-000000000001',department='019a0000-0000-7000-8000-000000000002',category='019a0000-0000-7000-8000-000000000003',attachment='019a0000-0000-7000-8000-000000000004';
 const options={users:[{id:admin,name:'合成管理员',username:'fixture-admin',enabled:true,position:'课长'}],departments:[{id:department,name:'合成事业部',pathLabel:'合成事业部'}],categories:[{id:category,category_name:'合成品质'}],severities:[{id:'019a0000-0000-7000-8000-000000000005',severity_name:'一般',amount_min:'0.00',amount_max:'1000.00'}],expenseCategories:[{major_category:'粉末报废',sub_category:'回收粉'},{major_category:'粉末报废',sub_category:'呆滞废粉'},{major_category:'异常工时',sub_category:'内部原因'}],systemAdminId:admin};
+test('P0 judgment displays authorized parent information and submits a normal-loss decision without parent fields',async({page})=>{
+  const user={sub:admin,username:'fixture-admin',displayName:'合成管理员',permissions:['*'],isSystemAdmin:true,moduleAdminCodes:[],mustChangePassword:false};
+  const id='019a0000-0000-7000-8000-000000000099',commands:any[]=[];
+  const row={id,version:1,judgment_no:'SYN-JUDGMENT',category_id:category,judgment_department_id:department,judge_user_id:admin,expense_bearing_ratio:100,loss_type:null,bearing_rule_id:null,calculation_model:1,judgment_loss_amount:null,company_bearing_ratio:null,company_bearing_amount:null,personnel_bearing_ratio:null,personnel_bearing_amount:null,responsibility_reason:null,responsibility_allocations:[],judgment_evidence:[],judgment_status:'PENDING',request_context:{abnormal_no:'SYN-REQUEST',customer_code:'合成客户',major_category:'粉末报废',sub_categories:['回收粉'],powder_period:'2026-11',monthly_powder_kg:'1000.00',monthly_output_area:'4500.00',powder_coverage_rate:'4.50',confirmed_amount:'1000.00',other_attachments:[]}};
+  await page.addInitScript(u=>{localStorage.setItem('accessToken','synthetic-fixture');localStorage.setItem('sessionUser',JSON.stringify(u));},user);
+  await page.route('**/api/v1/**',async route=>{const request=route.request(),path=new URL(request.url()).pathname.replace('/api/v1','');
+    if(path==='/auth/me')return route.fulfill({json:user});if(path==='/abnormal-cost/options')return route.fulfill({json:options});
+    if(path==='/abnormal-cost/order-options')return route.fulfill({json:{options:[],hasMore:false}});
+    if(path==='/auth/preferences/table-config')return route.fulfill({json:{config:null}});
+    if(path==='/table-filters/rows')return route.fulfill({json:{rows:[row],total:1,page:1,pageSize:100}});
+    if(path===`/abnormal-cost/resources/abnormal-responsibility-judgments/${id}`)return route.fulfill({json:row});
+    if(path===`/abnormal-cost/judgments/${id}`&&request.method()==='PATCH'){commands.push(request.postDataJSON());return route.fulfill({json:{id,version:2,judgment_status:'COMPLETED'}});}
+    if(request.method()!=='GET')return route.abort();return route.fulfill({json:[]});
+  });
+  await page.goto('/workflow/abnormal-cost/judgments');await page.getByRole('button',{name:'编辑',exact:false}).first().click();
+  const dialog=page.getByRole('dialog',{name:'责任判定',exact:true});await expect(dialog.getByText('SYN-REQUEST')).toBeVisible();await expect(dialog.getByText('2026-11')).toBeVisible();
+  await dialog.getByLabel('异常费用类型',{exact:true}).click();await page.locator('.ant-select-dropdown:visible').getByText('正常损耗',{exact:true}).click();
+  await dialog.getByLabel('责任划分理由',{exact:true}).fill('合成正常损耗理由');await expect(dialog.getByText('本项费用已认定为正常损耗，由公司承担，无需进行个人责任费用分摊。')).toBeVisible();
+  await expect(dialog.getByLabel('本项损失金额',{exact:true})).toHaveValue('1,000.00 元');
+  await expect(dialog.getByLabel('公司承担金额',{exact:true})).toHaveValue('1,000.00 元');
+  await expect(dialog.getByLabel('责任人员承担金额',{exact:true})).toHaveValue('0.00 元');
+  if(process.env.KDOS_P0_SCREENSHOTS){await dialog.getByText('判定信息',{exact:true}).click();await dialog.locator('.ant-modal-body').evaluate(el=>{el.scrollTop=0;});await page.screenshot({path:`${process.env.KDOS_P0_SCREENSHOTS}/judgment.png`});await dialog.locator('.ant-modal-body').evaluate(el=>{const section=Array.from(el.querySelectorAll('section')).find(node=>node.querySelector('h5')?.textContent==='判定信息');if(section)el.scrollTop+=section.getBoundingClientRect().top-el.getBoundingClientRect().top;});await page.screenshot({path:`${process.env.KDOS_P0_SCREENSHOTS}/judgment-decision.png`});}
+  const infoGrid=dialog.locator('.abnormal-judgment-section').filter({has:page.getByText('判定信息',{exact:true})}).locator('.abnormal-judgment-info-grid');
+  const columnCount=()=>infoGrid.evaluate(el=>getComputedStyle(el).gridTemplateColumns.split(' ').length);
+  await expect.poll(columnCount).toBe(4);await page.setViewportSize({width:950,height:850});await expect.poll(columnCount).toBe(2);await page.setViewportSize({width:620,height:850});await expect.poll(columnCount).toBe(1);await page.setViewportSize({width:1280,height:720});
+  await dialog.getByRole('button',{name:'完成责任判定'}).click();await expect.poll(()=>commands.length).toBe(1);
+  expect(commands[0]).toMatchObject({complete:true,loss_type:'正常损耗',responsibility_reason:'合成正常损耗理由'});expect(commands[0].request_context).toBeUndefined();expect(commands[0].confirmed_amount).toBeUndefined();
+});
+test('P0 reclaimed-powder fields appear only for the matching classification and calculate coverage',async({page})=>{
+  page.on('pageerror',error=>process.stderr.write(`Synthetic P0 browser error: ${error.message}\n`));
+  const user={sub:admin,username:'fixture-admin',displayName:'合成管理员',permissions:['*'],isSystemAdmin:true,moduleAdminCodes:[],mustChangePassword:false};
+  await page.addInitScript(u=>{localStorage.setItem('accessToken','synthetic-fixture');localStorage.setItem('sessionUser',JSON.stringify(u));},user);
+  await page.route('**/api/v1/**',async route=>{const request=route.request(),path=new URL(request.url()).pathname.replace('/api/v1','');
+    if(path==='/auth/me')return route.fulfill({json:user});if(path==='/abnormal-cost/options')return route.fulfill({json:options});
+    if(path==='/abnormal-cost/order-options')return route.fulfill({json:{options:[],hasMore:false}});
+    if(path==='/auth/preferences/table-config')return route.fulfill({json:{config:null}});
+    if(path==='/table-filters/rows')return route.fulfill({json:{rows:[],total:0,page:1,pageSize:100}});
+    if(request.method()!=='GET')return route.abort();return route.fulfill({json:[]});
+  });
+  await page.goto('/workflow/abnormal-cost/requests');await page.getByRole('button',{name:/新增/}).click();const dialog=page.getByRole('dialog',{name:'新增',exact:true});
+  await expect(dialog.getByLabel('异常数量',{exact:true})).toHaveValue('0');
+  await expect(dialog.getByText('回收粉专项信息')).toHaveCount(0);
+  await dialog.getByLabel('异常大类',{exact:true}).click();await page.locator('.ant-select-dropdown:visible').getByText('粉末报废',{exact:true}).click();
+  await dialog.getByLabel('异常二级分类',{exact:true}).click();await page.locator('.ant-select-dropdown:visible').getByText('回收粉',{exact:true}).click();await page.keyboard.press('Escape');
+  await dialog.getByLabel('月份',{exact:true}).fill('2026-11');await dialog.getByLabel('当月领用粉末',{exact:true}).fill('1000');await dialog.getByLabel('当月产出面积',{exact:true}).fill('4500');
+  await expect(dialog.getByLabel('上粉率',{exact:true})).toHaveValue('4.50 m²/kg');
+  if(process.env.KDOS_P0_SCREENSHOTS)await page.screenshot({path:`${process.env.KDOS_P0_SCREENSHOTS}/powder.png`});
+  await dialog.getByLabel('异常大类',{exact:true}).focus();await dialog.getByLabel('异常大类',{exact:true}).press('ArrowDown');await page.locator('.ant-select-dropdown:visible').getByText('异常工时',{exact:true}).click();
+  const confirm=page.getByRole('dialog').filter({hasText:'清除回收粉专项信息？'});await expect(confirm).toBeVisible();await confirm.getByRole('button',{name:/取\s*消/}).click();
+  await expect(dialog.getByLabel('月份',{exact:true})).toHaveValue('2026-11');await expect(dialog.getByLabel('当月领用粉末',{exact:true})).toHaveValue('1,000.00');
+
+});
 test('workflow navigation and submitted request retain linked identities without requiring allocation ratios',async({page})=>{
   const user={sub:admin,username:'fixture-admin',displayName:'合成管理员',permissions:['*'],isSystemAdmin:true,moduleAdminCodes:[],mustChangePassword:false};
   const errors:string[]=[],commands:any[]=[];page.on('pageerror',error=>errors.push(error.message));
@@ -105,7 +157,7 @@ test('request and judgment rows open fresh edit forms and preserve linked child 
   const discard=page.getByRole('dialog',{name:'放弃未保存的修改？',exact:true});await discard.getByRole('button',{name:/继续编辑/}).click();await expect(reopenedRequest.locator('.abnormal-request-judgment-table input[role="spinbutton"]')).toHaveValue('70');
   await reopenedRequest.getByRole('button',{name:/取\s*消/}).click();await page.getByRole('dialog',{name:'放弃未保存的修改？',exact:true}).getByRole('button',{name:/放弃修改/}).click();await expect(reopenedRequest).toHaveCount(0);
   await page.goto('/workflow/abnormal-cost/judgments');await page.getByRole('button',{name:'编辑',exact:false}).first().click();
-  const judgmentDialog=page.getByRole('dialog',{name:'编辑',exact:true}),grid=judgmentDialog.locator('.abnormal-judgment-info-grid');
+  const judgmentDialog=page.getByRole('dialog',{name:'责任判定',exact:true}),grid=judgmentDialog.locator('.abnormal-judgment-info-grid');
   await expect(judgmentDialog.getByLabel('责任划分理由',{exact:true})).toHaveValue('原判定理由');
   const columns=async()=>grid.evaluate(el=>getComputedStyle(el).gridTemplateColumns.trim().split(/\s+/).length);
   await expect.poll(columns).toBe(4);await page.setViewportSize({width:900,height:800});await expect.poll(columns).toBe(2);await page.setViewportSize({width:640,height:700});await expect.poll(columns).toBe(1);
@@ -128,7 +180,7 @@ test('a notification detail target survives login and opens the authorized judgm
   });
   await page.goto(path);await page.getByLabel('用户名',{exact:true}).fill('fixture-admin');await page.getByLabel('密码',{exact:true}).fill('synthetic-fixture-password');await page.getByRole('button',{name:/^登\s*录$/}).click();
   await expect(page).toHaveURL(new RegExp(`/workflow/abnormal-cost/judgments/${judgmentId}$`));await expect(page.getByLabel('子表单号',{exact:true})).toHaveValue('YC261118SYN00101');
-  await expect(page.getByLabel('异常信息',{exact:true})).toHaveValue(`/workflow/abnormal-cost/requests/${admin}`);
+  await expect(page.getByRole('link',{name:'查看异常信息'})).toHaveAttribute('href',`/workflow/abnormal-cost/requests/${admin}`);
 });
 
 

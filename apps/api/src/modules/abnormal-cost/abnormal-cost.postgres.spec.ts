@@ -6,6 +6,7 @@ import { AbnormalCostOrders1722920137000 } from '../../migrations/1722920137000-
 import { AbnormalOrderSyncService } from './abnormal-order-sync.service';
 import { AbnormalCostQueryService } from './abnormal-cost.query.service';
 import { AbnormalCost1722920132000 } from '../../migrations/1722920132000-AbnormalCost';
+import { AbnormalCostP01722920141000 } from '../../migrations/1722920141000-AbnormalCostP0';
 import { NotificationInfrastructure1722920067000 } from '../../migrations/1722920067000-NotificationInfrastructure';
 import { NotificationRoutingAndRecipientDeliveries1722920068000 } from '../../migrations/1722920068000-NotificationRoutingAndRecipientDeliveries';
 import { NotificationGroupWebhookRouting1722920113000 } from '../../migrations/1722920113000-NotificationGroupWebhookRouting';
@@ -43,13 +44,14 @@ const socket=process.env.KDOS_ABNORMAL_TEST_SOCKET;
     const runner={query:(sql:string,params?:unknown[])=>db.query(sql,params)} as QueryRunner;
     await new NotificationInfrastructure1722920067000().up(runner);await new NotificationRoutingAndRecipientDeliveries1722920068000().up(runner);await db.query("ALTER TABLE notification_delivery_logs ADD COLUMN component varchar(32) NOT NULL DEFAULT 'text',ADD COLUMN attachment_id uuid");await new NotificationGroupWebhookRouting1722920113000().up(runner);await new AbnormalCost1722920132000().up(runner);await db.query(`INSERT INTO roles(permission_group_resource,permission_group_type) VALUES('abnormal-responsibility-requests','ADD_MANAGE_OWN'),('abnormal-responsibility-requests','CUSTOM');INSERT INTO permissions(role_id,resource,field_key,"read","update") SELECT id,'abnormal-responsibility-requests','order_no',true,true FROM roles`);
     await new AbnormalCostOrders1722920137000().up(runner);
-    expect((await db.query("SELECT field_key FROM permissions p JOIN roles g ON g.id=p.role_id WHERE g.permission_group_type='ADD_MANAGE_OWN'")).map((r:CostRow)=>r.field_key).sort()).toEqual(['abnormal_quantity','item_codes','major_category','order_no','sub_categories']);
+    await new AbnormalCostP01722920141000().up(runner);
+    expect((await db.query("SELECT field_key FROM permissions p JOIN roles g ON g.id=p.role_id WHERE g.permission_group_type='ADD_MANAGE_OWN'")).map((r:CostRow)=>r.field_key).sort()).toEqual(['abnormal_quantity','item_codes','major_category','monthly_output_area','monthly_powder_kg','order_no','powder_coverage_rate','powder_period','sub_categories']);
     expect(await db.query("SELECT field_key FROM permissions p JOIN roles g ON g.id=p.role_id WHERE g.permission_group_type='CUSTOM'")).toHaveLength(1);
     notifications=new NotificationService(db);app=new AbnormalCostApplicationService(db,notifications,storage as never);sheets=new AbnormalCostSpreadsheetService(app,new AbnormalCostGraphSpreadsheetService(app,{listEnabled:async()=>[{id:department,name:'合成部门',pathLabel:'合成部门'}]} as never));
   },30000);
   beforeEach(async()=>{
     await db.query('TRUNCATE abnormal_cost_import_previews,abnormal_cost_commands,abnormal_cost_counters,abnormal_responsibility_judgments,abnormal_responsibility_requests,abnormal_cost_attachments,abnormal_categories,incident_severity_levels,audit_logs,notification_outbox CASCADE');
-    await db.query('TRUNCATE abnormal_cost_order_source_changes,abnormal_cost_order_source_lines,abnormal_cost_order_sync_runs,abnormal_cost_order_items,abnormal_expense_categories CASCADE');
+    await db.query('TRUNCATE abnormal_cost_bearing_rules,abnormal_cost_order_source_changes,abnormal_cost_order_source_lines,abnormal_cost_order_sync_runs,abnormal_cost_order_items,abnormal_expense_categories CASCADE');
     await db.query(`INSERT INTO abnormal_cost_order_items(tenant_id,order_no,item_code,item_name,required_quantity,order_date,customer_due_date,source) VALUES($1,'虚拟订单','虚拟品号','虚拟品名',0,'2026-01-01','2026-01-01','SYSTEM_FIXED')`,[tenant]);
     for(const [major,sub] of abnormalExpenseCategorySeeds)await db.query('INSERT INTO abnormal_expense_categories(tenant_id,major_category,sub_category) VALUES($1,$2,$3)',[tenant,major,sub]);
     category=(await app.saveBasic('abnormal-categories',null,{category_name:'品质',remark:''},actor)).id;
@@ -60,8 +62,138 @@ const socket=process.env.KDOS_ABNORMAL_TEST_SOCKET;
   });
   afterAll(async()=>{if(db?.isInitialized)await db.destroy();if(socket){const admin=new DataSource({type:'postgres',host:socket,username:'postgres',database:'postgres',entities:[]});await admin.initialize();try{await admin.query('DROP DATABASE IF EXISTS abnormal_test WITH (FORCE)');}finally{await admin.destroy();}}});
   const body=()=>({customer_code:'SYN-CUSTOMER',order_no:'SYN-ORDER',division_id:department,initiator_id:admin,abnormal_description:'合成异常',estimated_amount:'100.00',confirmed_amount:'100.00',item_codes:['SYN-ITEM'],major_category:'粉末报废',sub_categories:['呆滞废粉'],abnormal_quantity:0,other_attachments:[],responsibility_judgments:[{category_id:category,judgment_department_id:department,judge_user_id:judge,expense_bearing_ratio:null}]});
-  const create=(key:string=randomUUID())=>app.createRequest(body(),key,actor);
+  // Existing cases exercise historical model semantics, including company rows.
+  const create=async(key:string=randomUUID())=>{const result=await app.createRequest(body(),key,actor);await db.query('UPDATE abnormal_responsibility_judgments SET calculation_model=0 WHERE request_id=$1',[result.id]);return result;};
   const allocations=(responsibility='100.0',adjusted='100.0')=>[{personnel_type:'公司',company_description:'公司',responsible_user_id:other,personnel_level:'总经理',responsibility_ratio:responsibility,adjusted_ratio:adjusted}];
+  it('completes new normal and abnormal models with persisted rule snapshot and exact amounts',async()=>{
+    const request=body();request.responsibility_judgments[0].expense_bearing_ratio=100 as never;
+    const normal=await app.createRequest(request,randomUUID(),actor);
+    await app.updateJudgment(normal.judgments[0].id,{expectedVersion:1,complete:true,loss_type:'正常损耗',responsibility_reason:'合成理由'},actor);
+    const [normalRow]=await db.query('SELECT calculation_model,company_bearing_amount,personnel_bearing_amount FROM abnormal_responsibility_judgments WHERE id=$1',[normal.judgments[0].id]);
+    expect(normalRow).toMatchObject({calculation_model:1,company_bearing_amount:'100.00',personnel_bearing_amount:'0.00'});
+    const rule=await app.saveBasic('abnormal-cost-bearing-rules',null,{rule_name:'合成规则',company_bearing_ratio:'50.0',is_enabled:true,policy_reference:'隔离测试'},actor);
+    const abnormal=await app.createRequest(request,randomUUID(),actor),child=abnormal.judgments[0];
+    await app.updateJudgment(child.id,{expectedVersion:1,complete:true,loss_type:'异常损耗',bearing_rule_id:rule.id,responsibility_reason:'合成理由',responsibility_allocations:[{personnel_type:'管理/职能岗',responsible_user_id:other,personnel_level:'经理',responsibility_ratio:'100',adjusted_ratio:'100'}]},actor);
+    const [row]=await db.query('SELECT * FROM abnormal_responsibility_judgments WHERE id=$1',[child.id]);
+    expect(row).toMatchObject({company_bearing_amount:'50.00',personnel_bearing_amount:'50.00',responsibility_allocations:[expect.objectContaining({responsibility_amount:'50.00',adjusted_amount:'50.00'})]});
+    await app.saveBasic('abnormal-cost-bearing-rules',rule.id,{expectedVersion:1,company_bearing_ratio:'80.0'},actor);
+    expect((await db.query('SELECT bearing_rule_snapshot,company_bearing_amount FROM abnormal_responsibility_judgments WHERE id=$1',[child.id]))[0]).toMatchObject({bearing_rule_snapshot:{company_bearing_ratio:'50.0'},company_bearing_amount:'50.00'});
+  });
+  it('rejects incomplete new models without writing and preserves an unknown loss amount',async()=>{
+    const parent=await app.createRequest(body(),randomUUID(),actor),child=parent.judgments[0];
+    await expect(app.updateJudgment(child.id,{expectedVersion:1,complete:true,loss_type:'正常损耗'},actor)).rejects.toThrow('责任划分理由');
+    await expect(app.updateJudgment(child.id,{expectedVersion:1,complete:true,loss_type:'异常损耗',responsibility_reason:'合成理由'},actor)).rejects.toThrow('费用承担规则');
+    await app.updateJudgment(child.id,{expectedVersion:1,complete:true,loss_type:'正常损耗',responsibility_reason:'合成理由'},actor);
+    const [row]=await db.query('SELECT judgment_loss_amount,company_bearing_amount,personnel_bearing_amount FROM abnormal_responsibility_judgments WHERE id=$1',[child.id]);
+    expect(row).toEqual({judgment_loss_amount:null,company_bearing_amount:null,personnel_bearing_amount:null});
+  });
+  it('preserves a selected rule snapshot when the rule changes, including partial drafts',async()=>{
+    const rule=await app.saveBasic('abnormal-cost-bearing-rules',null,{rule_name:'草稿规则',company_bearing_ratio:'50.0',policy_reference:'原依据'},actor);
+    const request=body();request.responsibility_judgments[0].expense_bearing_ratio=100 as never;
+    const parent=await app.createRequest(request,randomUUID(),actor),id=parent.judgments[0].id;
+    await app.updateJudgment(id,{expectedVersion:1,loss_type:'异常损耗',bearing_rule_id:rule.id,responsibility_allocations:[{personnel_type:'管理/职能岗',responsibility_ratio:'30.0'}]},actor);
+    await app.saveBasic('abnormal-cost-bearing-rules',rule.id,{expectedVersion:1,company_bearing_ratio:'70.0',policy_reference:'新依据'},actor);
+    const draft=await app.detail('abnormal-responsibility-judgments',id,actor);
+    expect(draft).toMatchObject({company_bearing_ratio:'50.0',responsibility_allocations:[expect.objectContaining({responsibility_ratio:'30.0',responsible_user_id:null})]});
+    expect(draft.bearing_rule_snapshot).toMatchObject({policy_reference:'原依据'});
+    await expect(app.updateJudgment(id,{expectedVersion:2,complete:true,responsibility_reason:'理由'},actor)).rejects.toThrow();
+  });
+  it('computes the three-layer split and adjusted amounts with independent exact totals',async()=>{
+    await app.saveBasic('incident-severity-levels',null,{amount_min:'1000.01',amount_max:'10000.00',severity_name:'重大'},actor);
+    const rule=await app.saveBasic('abnormal-cost-bearing-rules',null,{rule_name:'合成50%',company_bearing_ratio:'50.0',policy_reference:'仅隔离测试'},actor);
+    const b=body();const parent=await app.createRequest({...b,estimated_amount:'10000.00',confirmed_amount:'10000.00',responsibility_judgments:[{...b.responsibility_judgments[0],expense_bearing_ratio:60}]},randomUUID(),actor);
+    const rows=[{user:admin,ratio:'15',adjusted:'10'},{user:judge,ratio:'35',adjusted:'40'},{user:other,ratio:'50',adjusted:'50'}].map(p=>({personnel_type:'管理/职能岗',responsible_user_id:p.user,personnel_level:'经理',responsibility_ratio:p.ratio,adjusted_ratio:p.adjusted}));
+    await expect(app.updateJudgment(parent.judgments[0].id,{expectedVersion:1,complete:true,loss_type:'异常损耗',bearing_rule_id:rule.id,responsibility_reason:'理由',responsibility_allocations:rows.slice(0,2)},actor)).rejects.toThrow('责任比例合计应为100%');
+    await app.updateJudgment(parent.judgments[0].id,{expectedVersion:1,complete:true,loss_type:'异常损耗',bearing_rule_id:rule.id,responsibility_reason:'理由',responsibility_allocations:rows},actor);
+    const [saved]=await db.query('SELECT * FROM abnormal_responsibility_judgments WHERE id=$1',[parent.judgments[0].id]);
+    expect(saved).toMatchObject({judgment_loss_amount:'6000.00',company_bearing_amount:'3000.00',personnel_bearing_amount:'3000.00'});
+    expect(saved.responsibility_allocations.map((r:CostRow)=>r.responsibility_amount)).toEqual(['450.00','1050.00','1500.00']);
+    expect(saved.responsibility_allocations.map((r:CostRow)=>r.adjusted_amount)).toEqual(['300.00','1200.00','1500.00']);
+  });
+  it('keeps zero-personnel abnormal classification and snapshots when a rule is disabled',async()=>{
+    const rule=await app.saveBasic('abnormal-cost-bearing-rules',null,{rule_name:'全公司规则',company_bearing_ratio:'100.0',policy_reference:'隔离依据'},actor);
+    const b=body(),r=await app.createRequest({...b,responsibility_judgments:[{...b.responsibility_judgments[0],expense_bearing_ratio:0}]},randomUUID(),actor),id=r.judgments[0].id;
+    await app.updateJudgment(id,{expectedVersion:1,loss_type:'异常损耗',bearing_rule_id:rule.id},actor);
+    await app.saveBasic('abnormal-cost-bearing-rules',rule.id,{expectedVersion:1,is_enabled:false},actor);
+    await app.updateJudgment(id,{expectedVersion:2,complete:true,responsibility_reason:'公司承担的异常损耗'},actor);
+    expect(await app.detail('abnormal-responsibility-judgments',id,actor)).toMatchObject({loss_type:'异常损耗',company_bearing_ratio:'100.0',judgment_loss_amount:'0.00',responsibility_allocations:[]});
+    await expect(app.updateJudgment(id,{expectedVersion:3,refreshBearingRule:true},actor)).rejects.toThrow('计算依据已固定');
+  });
+  it('recalculates draft amounts without duplicate notices and preserves manual adjusted ratios',async()=>{
+    const rule=await app.saveBasic('abnormal-cost-bearing-rules',null,{rule_name:'草稿分摊',company_bearing_ratio:'50.0',policy_reference:'隔离依据'},actor);
+    const b=body(),r=await app.createRequest({...b,responsibility_judgments:[{...b.responsibility_judgments[0],expense_bearing_ratio:100}]},randomUUID(),actor),id=r.judgments[0].id;
+    await app.updateJudgment(id,{expectedVersion:1,loss_type:'异常损耗',bearing_rule_id:rule.id,responsibility_allocations:[{personnel_type:'管理/职能岗',responsibility_ratio:'30.0'}]},actor);
+    const saved=await app.detail('abnormal-responsibility-judgments',id,actor);expect(saved.responsibility_allocations[0]).toMatchObject({responsibility_amount:'15.00',adjusted_amount:'15.00',adjusted_manually:false});
+    const count=async()=>(await db.query('SELECT count(*)::int n FROM notification_outbox'))[0].n,before=await count();
+    await app.updateJudgment(id,{expectedVersion:2,responsibility_allocations:saved.responsibility_allocations},actor);expect(await count()).toBe(before);
+    await db.query('UPDATE abnormal_responsibility_requests SET confirmed_amount=200 WHERE id=$1',[r.id]);
+    await app.updateJudgment(id,{expectedVersion:3},actor);expect(await count()).toBe(before);
+    let current=await app.detail('abnormal-responsibility-judgments',id,actor);expect(current.responsibility_allocations[0].responsibility_amount).toBe('30.00');
+    await app.updateJudgment(id,{expectedVersion:4,responsibility_allocations:[{...current.responsibility_allocations[0],responsibility_ratio:'40.0',adjusted_ratio:undefined}]},actor);
+    current=await app.detail('abnormal-responsibility-judgments',id,actor);expect(current.responsibility_allocations[0].adjusted_ratio).toBe('40.0');
+    await app.updateJudgment(id,{expectedVersion:5,responsibility_allocations:[{...current.responsibility_allocations[0],adjusted_ratio:'20.0',adjusted_manually:true}]},actor);
+    current=await app.detail('abnormal-responsibility-judgments',id,actor);
+    await app.updateJudgment(id,{expectedVersion:6,responsibility_allocations:[{...current.responsibility_allocations[0],responsibility_ratio:'50.0',adjusted_ratio:undefined}]},actor);
+    expect((await app.detail('abnormal-responsibility-judgments',id,actor)).responsibility_allocations[0]).toMatchObject({responsibility_ratio:'50.0',adjusted_ratio:'20.0',adjusted_amount:'20.00'});
+  });
+  it('projects linked request fields only after child scope and removes unreadable nested money',async()=>{
+    const b=body(),r=await app.createRequest({...b,responsibility_judgments:[{...b.responsibility_judgments[0],expense_bearing_ratio:100}]},randomUUID(),actor),id=r.judgments[0].id;
+    await app.updateJudgment(id,{expectedVersion:1,loss_type:'正常损耗',responsibility_reason:'隔离理由'},actor);
+    const limited:AbnormalActor={...actor,isSystemAdmin:false,userId:judge,permissions:['abnormal-responsibility-judgments:*:read','abnormal-responsibility-judgments:responsibility_allocations:read','abnormal-responsibility-requests:abnormal_no:read'],tableDataScopes:[{resource:'abnormal-responsibility-judgments',scope:'ALL'}]};
+    const detail=await app.detail('abnormal-responsibility-judgments',id,limited);expect(detail.request_context).toEqual({abnormal_no:r.abnormal_no});expect(detail).not.toHaveProperty('company_bearing_amount');
+    await db.query(`UPDATE abnormal_responsibility_judgments SET responsibility_allocations=$2::jsonb WHERE id=$1`,[id,JSON.stringify([{id:randomUUID(),responsibility_amount:'123.00',adjusted_amount:'123.00'}])]);
+    expect((await app.detail('abnormal-responsibility-judgments',id,limited)).responsibility_allocations[0]).not.toHaveProperty('responsibility_amount');
+    const registry=new TableFilterRegistry();new AbnormalCostFilterSources(registry,db,app).onModuleInit();
+    const original=process.env.KDOS_DEFAULT_TENANT_CODE;process.env.KDOS_DEFAULT_TENANT_CODE=tenant;
+    try{const response=await new TableFilterController({} as never,registry,{} as never,db).rows({resource:'abnormal-responsibility-judgments',page:'1',pageSize:'50'},{user:{sub:judge,permissions:limited.permissions,isSystemAdmin:false,tableDataScopes:[{resource:'abnormal-responsibility-judgments',scope:'ALL'}]}} as never);expect(response.rows[0].responsibility_allocations[0]).not.toHaveProperty('responsibility_amount');}finally{if(original===undefined)delete process.env.KDOS_DEFAULT_TENANT_CODE;else process.env.KDOS_DEFAULT_TENANT_CODE=original;}
+    await expect(app.detail('abnormal-responsibility-judgments',id,{...limited,tenantId:'OTHER'})).rejects.toThrow();
+    await db.query("UPDATE abnormal_responsibility_judgments SET responsibility_allocations='[]'::jsonb WHERE id=$1",[id]);
+    await app.updateJudgment(id,{expectedVersion:2,judge_user_id:other},actor);
+    await expect(app.detail('abnormal-responsibility-judgments',id,{...limited,permissions:[]})).rejects.toThrow();
+  });
+  it('freezes completed calculation bases while allowing authorized adjusted allocations with audit and concurrency',async()=>{
+    const rule=await app.saveBasic('abnormal-cost-bearing-rules',null,{rule_name:'固定依据',company_bearing_ratio:'0.0',policy_reference:'隔离依据'},actor);
+    const b=body(),r=await app.createRequest({...b,responsibility_judgments:[{...b.responsibility_judgments[0],expense_bearing_ratio:100}]},randomUUID(),actor),id=r.judgments[0].id;
+    const people=[{personnel_type:'管理/职能岗',responsible_user_id:judge,personnel_level:'经理',responsibility_ratio:'50.0'},{personnel_type:'管理/职能岗',responsible_user_id:other,personnel_level:'经理',responsibility_ratio:'50.0'}];
+    await app.updateJudgment(id,{expectedVersion:1,complete:true,loss_type:'异常损耗',bearing_rule_id:rule.id,responsibility_reason:'固定测试',responsibility_allocations:people},actor);
+    const saved=await app.detail('abnormal-responsibility-judgments',id,actor),ids=saved.responsibility_allocations.map((p:CostRow)=>p.id);
+    await db.query('UPDATE abnormal_responsibility_requests SET confirmed_amount=200 WHERE id=$1',[r.id]);
+    await expect(app.updateJudgment(id,{expectedVersion:2,responsibility_allocations:[{...saved.responsibility_allocations[0],responsibility_ratio:'60'},saved.responsibility_allocations[1]]},actor)).rejects.toThrow();
+    const changed=saved.responsibility_allocations.map((p:CostRow,i:number)=>({...p,adjusted_ratio:i?'75.0':'25.0',adjusted_manually:true}));
+    await app.updateJudgment(id,{expectedVersion:2,responsibility_allocations:changed},actor);
+    const latest=await app.detail('abnormal-responsibility-judgments',id,actor);expect(latest.judgment_loss_amount).toBe('100.00');expect(latest.responsibility_allocations.map((p:CostRow)=>p.adjusted_amount)).toEqual(['25.00','75.00']);expect(latest.responsibility_allocations.map((p:CostRow)=>p.id)).toEqual(ids);
+    await expect(app.updateJudgment(id,{expectedVersion:2,responsibility_allocations:changed},actor)).rejects.toThrow('记录已修改');
+    expect(await db.query("SELECT id FROM audit_logs WHERE resource='abnormal-responsibility-judgments' AND record_id=$1",[id])).toHaveLength(3);
+    expect(await db.query('SELECT id FROM notification_outbox')).toHaveLength(1);
+  });
+  it('requires explicit legacy conversion and retains completed company rows and their identity',async()=>{
+    const draft=await create(),id=draft.judgments[0].id;
+    const limited:AbnormalActor={...actor,isSystemAdmin:false,permissions:['abnormal-responsibility-judgments:*:update','abnormal-responsibility-judgments:responsibility_reason:read','abnormal-responsibility-judgments:responsibility_reason:update'],tableDataScopes:[{resource:'abnormal-responsibility-judgments',scope:'ALL'}]};
+    await expect(app.updateJudgment(id,{expectedVersion:1,activateNewModel:true},limited)).rejects.toThrow('模型转换权限');
+    await app.updateJudgment(id,{expectedVersion:1,responsibility_allocations:allocations()},actor);
+    const old=await app.detail('abnormal-responsibility-judgments',id,actor);
+    await expect(app.updateJudgment(id,{expectedVersion:2,loss_type:'正常损耗'},actor)).rejects.toThrow('确认');
+    await expect(app.updateJudgment(id,{expectedVersion:2,activateNewModel:true,loss_type:'正常损耗',responsibility_allocations:[]},actor)).rejects.toThrow('公司责任行');
+    await app.updateJudgment(id,{expectedVersion:2,complete:true},actor);
+    await expect(app.updateJudgment(id,{expectedVersion:3,activateNewModel:true},actor)).rejects.toThrow('已完成的历史判定');
+    expect(await app.detail('abnormal-responsibility-judgments',id,actor)).toMatchObject({calculation_model:0,judgment_no:old.judgment_no,responsibility_allocations:[expect.objectContaining({id:old.responsibility_allocations[0].id,personnel_type:'公司',responsible_user_id:admin})]});
+    const fresh=await create();await app.updateJudgment(fresh.judgments[0].id,{expectedVersion:1,activateNewModel:true,loss_type:'正常损耗',responsibility_reason:'明确转换'},actor);
+    expect((await app.detail('abnormal-responsibility-judgments',fresh.judgments[0].id,actor)).calculation_model).toBe(1);
+  });
+  it('roundtrips powder changes and clear confirmation without forged formulas or repeated pending notices',async()=>{
+    const b=body(),r=await app.createRequest({...b,sub_categories:['回收粉'],powder_period:'2026-11',monthly_powder_kg:'1000',monthly_output_area:'4500'},randomUUID(),actor);
+    await app.updateRequest(r.id,{expectedVersion:1,monthly_output_area:'5000'},actor);
+    expect(await app.detail('abnormal-responsibility-requests',r.id,actor)).toMatchObject({powder_period:'2026-11',powder_coverage_rate:'5.00'});
+    expect(await db.query('SELECT id FROM notification_outbox')).toHaveLength(2);
+    await app.updateRequest(r.id,{expectedVersion:2,monthly_output_area:'5000.00'},actor);expect(await db.query('SELECT id FROM notification_outbox')).toHaveLength(2);
+    await expect(app.updateRequest(r.id,{expectedVersion:3,powder_coverage_rate:'100'},actor)).rejects.toThrow('不可填写字段');
+    await expect(app.updateRequest(r.id,{expectedVersion:3,sub_categories:['呆滞废粉']},actor)).rejects.toThrow('清除');
+    await app.updateRequest(r.id,{expectedVersion:3,sub_categories:['呆滞废粉'],powder_period:null,monthly_powder_kg:null,monthly_output_area:null},actor);
+    expect(await app.detail('abnormal-responsibility-requests',r.id,actor)).toMatchObject({powder_period:null,powder_coverage_rate:null});
+    const rule=await app.saveBasic('abnormal-cost-bearing-rules',null,{rule_name:'精度测试',company_bearing_ratio:'0.0',policy_reference:'隔离依据'},actor);
+    await expect(app.saveBasic('abnormal-cost-bearing-rules',null,{rule_name:'精度测试',company_bearing_ratio:'50.0',policy_reference:'隔离依据'},actor)).rejects.toThrow('已存在');
+    await expect(app.saveBasic('abnormal-cost-bearing-rules',rule.id,{expectedVersion:1,personnel_bearing_ratio:'1.0'},actor)).rejects.toThrow('不可填写字段');
+  });
   it('creates a parent and unjudged linked children atomically with stable numbers, detail data, audit and outbox',async()=>{
     const r=await create('atomic');expect(r.abnormal_no).toMatch(/^YC\d{6}SYN-CUSTOMER001$/);expect(r.judgments[0].judgment_no).toBe(`${r.abnormal_no}01`);
     const child=(await db.query('SELECT * FROM abnormal_responsibility_judgments'))[0];expect(child).toMatchObject({request_id:r.id,expense_bearing_ratio:null,judgment_status:'PENDING',responsibility_allocations:[]});
@@ -142,9 +274,9 @@ const socket=process.env.KDOS_ABNORMAL_TEST_SOCKET;
     await expect(app.detail('abnormal-responsibility-requests',r.id,assigned)).rejects.toThrow('没有此表');
     await expect(app.updateJudgment(r.judgments[0].id,{expectedVersion:1,judge_user_id:other},assigned)).rejects.toThrow('只能维护本人记录');
     await expect(app.remove('abnormal-responsibility-judgments',r.judgments[0].id,1,assigned)).rejects.toThrow('没有此表');
-    const completed=await app.updateJudgment(r.judgments[0].id,{expectedVersion:1,complete:true,responsibility_allocations:allocations()},assigned);
+    const completed=await app.updateJudgment(r.judgments[0].id,{expectedVersion:1,complete:true,loss_type:'正常损耗',responsibility_reason:'合成理由',responsibility_allocations:[]},assigned);
     expect(completed.judgment_status).toBe('COMPLETED');
-    expect((await app.detail('abnormal-responsibility-judgments',r.judgments[0].id,assigned)).responsibility_allocations).toHaveLength(1);
+    expect((await app.detail('abnormal-responsibility-judgments',r.judgments[0].id,assigned)).responsibility_allocations).toHaveLength(0);
   });
   it('blocks forged attachments and deletion of persisted allocation rows without delete permission',async()=>{
     const r=await create(),id=r.judgments[0].id;
@@ -165,7 +297,7 @@ const socket=process.env.KDOS_ABNORMAL_TEST_SOCKET;
   it('keeps child sequence gaps, updates request severity, and refuses fractional expense ratios',async()=>{
     const r=await create();
     const second=await app.addJudgment(r.id,{category_id:category,judgment_department_id:department,judge_user_id:judge,expense_bearing_ratio:'60'},'second',actor);
-    await expect(app.addJudgment(r.id,{category_id:category,judgment_department_id:department,judge_user_id:judge,expense_bearing_ratio:'60.5'},'invalid-percent',actor)).rejects.toThrow('承担费用比例');
+    await expect(app.addJudgment(r.id,{category_id:category,judgment_department_id:department,judge_user_id:judge,expense_bearing_ratio:'60.5'},'invalid-percent',actor)).rejects.toThrow('本项损失占比');
     await app.remove('abnormal-responsibility-judgments',second.id,1,actor);
     const third=await app.addJudgment(r.id,{category_id:category,judgment_department_id:department,judge_user_id:judge},'third',actor);expect(third.judgment_no).toBe(`${r.abnormal_no}03`);
     const severity=await app.saveBasic('incident-severity-levels',null,{amount_min:'1000.01',amount_max:'2000.00',severity_name:'重大'},actor);
@@ -247,8 +379,8 @@ const socket=process.env.KDOS_ABNORMAL_TEST_SOCKET;
     const parent=await create(),book=await graphBook('abnormal-responsibility-judgments');excelRow(book,{'主表异常单号':parent.abnormal_no,'异常类别':'品质','判定部门':'合成部门','判定人':'judge','承担费用比例':'60'});const preview=await sheets.preview('abnormal-responsibility-judgments',Buffer.from(await book.xlsx.writeBuffer()),actor);expect(preview.errors).toEqual([]);await sheets.confirm('abnormal-responsibility-judgments',preview.previewId,actor);
     const children=await db.query('SELECT * FROM abnormal_responsibility_judgments ORDER BY judgment_no');expect(children).toHaveLength(2);expect(children[1].judgment_no).toBe(`${parent.abnormal_no}02`);expect(children[0].id).toBe(parent.judgments[0].id);
     const update=await graphBook('abnormal-responsibility-judgments','UPDATE',{requestId:parent.id});let index=0;update.worksheets[0].eachRow((row,i)=>{if(row.getCell(1).text===children[1].id)index=i;});expect(index).toBeGreaterThan(1);
-    excelRow(update,{'责任划分':JSON.stringify([{'人员类型':'公司','公司说明':'公司','人员层级':'总经理','责任比例':'100.0','申诉后责任比例':'100.0'}])},index);const change=await sheets.preview('abnormal-responsibility-judgments',Buffer.from(await update.xlsx.writeBuffer()),actor);expect(change.errors).toEqual([]);await sheets.confirm('abnormal-responsibility-judgments',change.previewId,actor);
-    const current=await app.detail('abnormal-responsibility-judgments',children[1].id,actor);expect(current.judgment_status).toBe('PENDING');expect(current.responsibility_allocations[0].responsible_user_id).toBe(admin);
+    excelRow(update,{'责任划分':JSON.stringify([{'人员类型':'管理/职能岗','责任人员':'other','人员层级':'经理','责任比例':'100.0','申诉后责任比例':'100.0'}])},index);const change=await sheets.preview('abnormal-responsibility-judgments',Buffer.from(await update.xlsx.writeBuffer()),actor);expect(change.errors).toEqual([]);await sheets.confirm('abnormal-responsibility-judgments',change.previewId,actor);
+    const current=await app.detail('abnormal-responsibility-judgments',children[1].id,actor);expect(current.judgment_status).toBe('PENDING');expect(current.responsibility_allocations[0].responsible_user_id).toBe(other);
     const retained=await graphBook('abnormal-responsibility-judgments','UPDATE',{requestId:parent.id});const keep=await sheets.preview('abnormal-responsibility-judgments',Buffer.from(await retained.xlsx.writeBuffer()),actor);expect(keep.errors).toEqual([]);await sheets.confirm('abnormal-responsibility-judgments',keep.previewId,actor);expect((await app.detail('abnormal-responsibility-judgments',children[1].id,actor)).responsibility_allocations[0].id).toBe(current.responsibility_allocations[0].id);
   });
   it('rejects graph UUID references, missing validated files, invalid allocations and revoked import access without partial data',async()=>{
@@ -287,7 +419,7 @@ const socket=process.env.KDOS_ABNORMAL_TEST_SOCKET;
     const initial=await before();
     for(const patch of [{order_no:' SYN-ORDER '},{order_no:'虚拟订单',item_codes:['虚拟品号']},{order_no:'SYN-ORDER',item_codes:['OTHER']},{abnormal_quantity:-1},{abnormal_quantity:1.5},{abnormal_quantity:'1'},{sub_categories:['回收粉','内部原因']}])await expect(app.createRequest({...body(),...patch},randomUUID(),actor)).rejects.toThrow();
     expect(await before()).toEqual(initial);
-    const virtual=await app.createRequest({...body(),major_category:'粉末报废',sub_categories:['回收粉'],order_no:'虚拟订单',item_codes:['虚拟品号']},'virtual-valid',actor);expect((await app.detail('abnormal-responsibility-requests',virtual.id,actor)).item_codes).toEqual(['虚拟品号']);
+    const virtual=await app.createRequest({...body(),major_category:'粉末报废',sub_categories:['回收粉'],order_no:'虚拟订单',item_codes:['虚拟品号'],powder_period:'2026-11',monthly_powder_kg:'1000',monthly_output_area:'4500'},'virtual-valid',actor);expect(await app.detail('abnormal-responsibility-requests',virtual.id,actor)).toMatchObject({item_codes:['虚拟品号'],powder_coverage_rate:'4.50'});
     await expect(app.createRequest({...body(),sub_categories:['回收粉','呆滞废粉'],order_no:'虚拟订单',item_codes:['虚拟品号']},'mixed',actor)).rejects.toThrow('仅‘粉末报废-回收粉’');
   });
   it('preserves historical attachments, incomplete old facts and stable children while guiding allowed edits to valid new fields',async()=>{
@@ -326,8 +458,8 @@ const socket=process.env.KDOS_ABNORMAL_TEST_SOCKET;
 
   it('enforces forced tenant RLS with an actual non-superuser database role',async()=>{
     const role='abnormal_rls_'+Date.now(),schema=(await db.query('SELECT current_schema() name'))[0].name;
-    await db.query(`CREATE ROLE ${role};GRANT USAGE ON SCHEMA ${schema} TO ${role};GRANT SELECT ON abnormal_cost_order_items,abnormal_expense_categories,abnormal_cost_order_source_lines,abnormal_cost_order_sync_runs,abnormal_cost_order_source_changes TO ${role}`);
-    const r=db.createQueryRunner();await r.connect();try{await r.query(`SET ROLE ${role}`);await r.query("SELECT set_config('app.tenant_id','OTHER',false)");for(const table of ['abnormal_cost_order_items','abnormal_expense_categories','abnormal_cost_order_source_lines','abnormal_cost_order_sync_runs','abnormal_cost_order_source_changes'])expect(await r.query(`SELECT * FROM ${table}`)).toHaveLength(0);}finally{await r.query('RESET ROLE');await r.query('RESET app.tenant_id');await r.release();}
+    await db.query(`CREATE ROLE ${role};GRANT USAGE ON SCHEMA ${schema} TO ${role};GRANT SELECT ON abnormal_cost_order_items,abnormal_expense_categories,abnormal_cost_order_source_lines,abnormal_cost_order_sync_runs,abnormal_cost_order_source_changes,abnormal_cost_bearing_rules TO ${role}`);
+    const r=db.createQueryRunner();await r.connect();try{await r.query(`SET ROLE ${role}`);await r.query("SELECT set_config('app.tenant_id','OTHER',false)");for(const table of ['abnormal_cost_order_items','abnormal_expense_categories','abnormal_cost_order_source_lines','abnormal_cost_order_sync_runs','abnormal_cost_order_source_changes','abnormal_cost_bearing_rules'])expect(await r.query(`SELECT * FROM ${table}`)).toHaveLength(0);}finally{await r.query('RESET ROLE');await r.query('RESET app.tenant_id');await r.release();}
     await expect(new AbnormalCostOrders1722920137000().down()).rejects.toThrow('Forward-only');
   });
 

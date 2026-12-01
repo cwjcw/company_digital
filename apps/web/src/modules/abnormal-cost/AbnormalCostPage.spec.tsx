@@ -46,6 +46,16 @@ describe('Abnormal cost business forms',()=>{
     fireEvent.change(confirmed,{target:{value:'1500'}});fireEvent.blur(confirmed);await waitFor(()=>expect(screen.getByDisplayValue('重大')).toBeInTheDocument());
     fireEvent.change(estimated,{target:{value:'200'}});await waitFor(()=>expect(confirmed).toHaveValue('1,500.00'));
   },15000);
+  it('previews the generated personnel ratio and saves only writable bearing-rule fields',async()=>{
+    page('bearing-rules');fireEvent.click(screen.getByRole('button',{name:/新增/}));
+    const company=await screen.findByLabelText('公司承担比例');await waitFor(()=>expect(company).toBeEnabled());
+    fireEvent.change(screen.getByLabelText('规则名称'),{target:{value:'合成规则'}});fireEvent.change(company,{target:{value:'50.5'}});fireEvent.change(screen.getByLabelText('制度依据'),{target:{value:'隔离测试制度'}});
+    await waitFor(()=>expect(screen.getByLabelText('责任人员承担比例')).toHaveValue('49.5%'));
+    fireEvent.click(screen.getByRole('button',{name:/保\s*存/}));
+    await waitFor(()=>expect(vi.mocked(api)).toHaveBeenCalledWith('/abnormal-cost/resources/abnormal-cost-bearing-rules',expect.objectContaining({method:'POST'})));
+    const call=vi.mocked(api).mock.calls.find(([path,init])=>path==='/abnormal-cost/resources/abnormal-cost-bearing-rules'&&init?.method==='POST');
+    expect(JSON.parse(String(call![1]!.body))).toMatchObject({rule_name:'合成规则',company_bearing_ratio:'50.5',is_enabled:true,policy_reference:'隔离测试制度'});expect(JSON.parse(String(call![1]!.body))).not.toHaveProperty('personnel_bearing_ratio');
+  });
   it('does not offer create or import actions to a read-only member',async()=>{localStorage.setItem('sessionUser',JSON.stringify({permissions:['abnormal-categories:*:read']}));page('categories');expect(screen.queryByRole('button',{name:/新增/})).not.toBeInTheDocument();expect(screen.queryByText('导入')).not.toBeInTheDocument();});
   it('opens edit directly from the row action using a fresh ID lookup',async()=>{
     const stale={id:'cat-1',version:1,category_name:'列表旧值',remark:'旧备注'};
@@ -85,6 +95,11 @@ describe('Abnormal cost business forms',()=>{
     expect(screen.queryByText('没有此页面的访问权限')).not.toBeInTheDocument();
     cleanup();localStorage.setItem('sessionUser',JSON.stringify({sub:'assigned-user'}));page('judgments');
     await waitFor(()=>expect(vi.mocked(api)).toHaveBeenCalledWith(expect.stringContaining('/table-filters/rows?resource=abnormal-responsibility-judgments')));
+  });
+  it('renders exact allocation amounts and removes every monetary cell when amount access is denied',async()=>{
+    function TestForm({showAmounts}:{showAmounts:boolean}){const [form]=Form.useForm();return <Form form={form} initialValues={{responsibility_allocations:[{id:'a',personnel_type:'管理/职能岗',responsibility_ratio:'15.0',adjusted_ratio:'10.0',adjusted_manually:true},{id:'b',personnel_type:'管理/职能岗',responsibility_ratio:'35.0',adjusted_ratio:'40.0',adjusted_manually:true},{id:'c',personnel_type:'管理/职能岗',responsibility_ratio:'50.0',adjusted_ratio:'50.0'}]}}><ResponsibilityAllocationEditor form={form} options={options} canDelete={false} newModel pool="3000.00" showAmounts={showAmounts}/></Form>;}
+    render(<App><TestForm showAmounts/></App>);expect(await screen.findByText('450.00')).toBeInTheDocument();expect(screen.getByText('300.00')).toBeInTheDocument();expect(screen.getByText('1,050.00')).toBeInTheDocument();expect(screen.getByText('1,200.00')).toBeInTheDocument();expect(screen.getAllByText('1,500.00')).toHaveLength(2);
+    cleanup();render(<App><TestForm showAmounts={false}/></App>);await screen.findByText('责任比例合计：100.0%；申诉后责任比例合计：100.0%');expect(screen.queryByRole('columnheader',{name:'责任金额'})).not.toBeInTheDocument();expect(screen.queryByText('450.00')).not.toBeInTheDocument();expect(screen.queryByText(/未分配金额/)).not.toBeInTheDocument();
   });
   it('keeps the company assignee read-only and hides row deletion without delete permission',async()=>{
     function TestForm(){const [form]=Form.useForm();return <Form form={form} initialValues={{responsibility_allocations:[{id:'row-1',personnel_type:'公司',company_description:'公司',responsible_user_id:'admin',personnel_level:'经理',responsibility_ratio:'100.0',adjusted_ratio:'100.0'}]}}><ResponsibilityAllocationEditor form={form} options={options} canDelete={false}/></Form>;}
