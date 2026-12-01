@@ -106,7 +106,10 @@ export class TableFilterController {
       const fieldKeys=source.fields.filter(f=>this.canReadField(actor,source.code,f.key,source)).map(f=>f.key);
       const result=await source.listRows({actor,page,pageSize,search:String(query.search??'').trim(),filterGroup:query.filterGroup,sortField:query.sortField,sortOrder:query.sortOrder,context:this.context(query.context),fieldKeys,action:'read'});
       const readable=new Set(['id','version',...fieldKeys]);
-      return {...result,rows:result.rows.map(row=>Object.fromEntries(Object.entries(row).filter(([key])=>readable.has(key)))),page,pageSize};
+      const capabilities=new Set<string>(source.rowCapabilityKeys ?? []);
+      return {...result,rows:result.rows.map(row=>Object.fromEntries(Object.entries(row).filter(([key,value])=>
+        readable.has(key) || (capabilities.has(key) && typeof value === 'boolean')
+      ))),page,pageSize};
     }
     const params: unknown[] = [actor.tenantId];
     const clauses = [this.scopedWhere(source, await source.buildScope(actor, params)), await source.buildContext?.(this.context(query.context), params, actor) ?? "1=1"];

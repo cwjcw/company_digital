@@ -12,7 +12,7 @@ describe('Three-source existing report views',()=>{
  const actor:any={tenantId:'TEST',userId:'u',permissions:['*'],isSystemAdmin:true,tableDataScopes:[]};
  const allocations=['TPLUS-ONLY','TPLUS-ONLY','MULTI','MISSING'].map((itemCode,i)=>({id:String(i),tenantId:'TEST',divisionId:'d',divisionName:'部门',orderNumber:'ORDER',itemCode,itemName:'产品',orderDate:'2026-11-01',allocationDate:'2026-11-01',rdExpectedDate:i===0?'2026-12-15':null,trackedBomStatus:itemCode==='MISSING'?'N':'Y',lockedWaitingDays:itemCode==='TPLUS-ONLY'?1:null,initialBomStatus:null,expectedShippingDate:'2026-12-01'}));
  const sqls:string[]=[];
- const db:any={transaction:async(...args:any[])=>args.at(-1)({query:async(sql:string)=>{sqls.push(sql);return sql.includes('FROM mps_order_allocations')?allocations.map(row=>({...row,rdExpectedDate:row.rdExpectedDate??null,canEditExpectedDate:sql.includes('(1=1) AS "canEditExpectedDate"')})):[];}})};
+ const db:any={transaction:async(...args:any[])=>args.at(-1)({query:async(sql:string)=>{sqls.push(sql);return sql.includes('FROM mps_order_allocations')?allocations.map(row=>({...row,rdExpectedDate:row.rdExpectedDate??null,canEditExpectedDate:sql.includes('AND (1=1)) AS "canEditExpectedDate"')})):[];}})};
  const registry:any={register:jest.fn()};const e10:any={read:jest.fn()};
  const unified:any={read:jest.fn().mockResolvedValue({enabled:true,match:createUnifiedBomMatcher(heads,true),syncText:'E10：正常；科加智能：正常；凯南智能：正常',warning:null})};
  const service=new RdOrderBomReportQueryService(db,registry,e10,unified);service.onModuleInit();
@@ -30,7 +30,7 @@ describe('Three-source existing report views',()=>{
   const readOnly={...actor,isSystemAdmin:false,permissions:['rd-order-bom-report:*:read','rd-order-bom-report:rdExpectedDate:read'],tableDataScopes:[{resource:'rd-order-bom-report',scope:'ALL',actions:['read']}]};
   const result=await list('detail',{actor:readOnly});
   expect(result.rows[0].canEditExpectedDate).toBe(false);
-  expect(sqls.some(sql=>sql.includes('(FALSE) AS "canEditExpectedDate"'))).toBe(true);
+  expect(sqls.some(sql=>sql.includes('tracking.allocation_id IS NOT NULL AND (FALSE)'))).toBe(true);
  });
  it('deduplicates both sources and duplicate allocations consistently across all views',async()=>{
   for(const view of ['orders','divisions']){

@@ -19,6 +19,23 @@ const request = (permissions: string[]) => ({ user: { sub: "u1", permissions, is
 
 describe("平台 candidate 联动与排序权限", () => {
   beforeEach(() => runQuery.mockClear());
+  it('preserves only explicitly registered boolean row capabilities without widening business field reads', async () => {
+    registry.register({ code:'capability-report',table:'test_records',fields,
+      columns:{division:'division',customer:'customer'},buildScope:()=> '1=1',
+      rowCapabilityKeys:['canEditExpectedDate'],
+      listRows:async()=>({rows:[{id:'one',version:3,division:'allowed',customer:'secret',canEditExpectedDate:true,canDelete:true,unregistered:'secret'},
+        {id:'two',division:'allowed',canEditExpectedDate:false},{id:'three',canEditExpectedDate:'true'}],total:3}) });
+    const result=await controller.rows({resource:'capability-report',context:JSON.stringify({rowCapabilityKeys:['customer','canDelete']})},request(['capability-report:*:read','capability-report:division:read']));
+    expect(result.rows).toEqual([{id:'one',version:3,division:'allowed',canEditExpectedDate:true},{id:'two',division:'allowed',canEditExpectedDate:false},{id:'three'}]);
+    expect((await controller.registeredResources()).find(item=>item.code==='capability-report')?.filterableFields).not.toContain('canEditExpectedDate');
+  });
+
+  it('does not pass capabilities or hidden fields through other list resources',async()=>{
+    registry.register({code:'other-report',table:'test_records',fields,columns:{division:'division'},buildScope:()=> '1=1',
+      listRows:async()=>({rows:[{id:'one',division:'allowed',customer:'secret',canEditExpectedDate:true,canUpdate:true}],total:1})});
+    const result=await controller.rows({resource:'other-report',rowCapabilityKeys:'canEditExpectedDate,customer'},request(['other-report:*:read','other-report:division:read']));
+    expect(result.rows).toEqual([{id:'one',division:'allowed'}]);
+  });
   const advanced = { logic: "OR", rules: [{ field: "customer", operator: "eq", value: "甲" }, { field: "customer", operator: "eq", value: "乙" }] };
   const header = { logic: "AND", rules: [], groups: [{ logic: "OR", rules: [{ field: "division", operator: "in", values: ["二部"] }] }] };
 

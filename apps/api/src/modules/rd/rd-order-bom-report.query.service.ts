@@ -216,6 +216,7 @@ export class RdOrderBomReportQueryService {
       // listRows already resolves the department display alias. Do not send
       // these names back through the generic UUID-based department resolver.
       printResolvers: { divisionId: async rows => new Map(rows.filter(row=>row.divisionId!=null).map(row=>[String(row.id),row.divisionId])) },
+      rowCapabilityKeys: ['canEditExpectedDate'],
       listRows: query => this.listRows(query),
       candidateValues: query => this.candidateValues(query),
       printRows: query => this.listRows(query)
@@ -295,7 +296,7 @@ export class RdOrderBomReportQueryService {
         record.order_number "orderNumber",record.item_code "itemCode",record.item_name "itemName",
         record.order_date::text "orderDate",record.expected_shipping_date::text "expectedShippingDate",
         tracking.rd_expected_date::text "rdExpectedDate",
-        (${updateScope}) AS "canEditExpectedDate",
+        (tracking.allocation_id IS NOT NULL AND (${updateScope})) AS "canEditExpectedDate",
         tracking.allocation_date::text "allocationDate",tracking.initial_bom_status "initialBomStatus",
         tracking.current_bom_status "trackedBomStatus",tracking.locked_waiting_days "lockedWaitingDays"
         FROM mps_order_allocations record LEFT JOIN organization_units unit ON unit.id=record.division_id

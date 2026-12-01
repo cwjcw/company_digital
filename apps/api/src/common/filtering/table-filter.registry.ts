@@ -67,6 +67,8 @@ export type TableFilterActor = {
 };
 
 export type TableFilterSource = {
+  /** Server-computed boolean action metadata, only for list responses. Never a business/export/filter field. */
+  rowCapabilityKeys?: ReadonlyArray<'canUpdate' | 'canDelete' | 'canEditExpectedDate'>;
   /** Optional business filename; the source owns the period and naming policy. */
   exportFilename?: () => string;
   /** Server-only columns provide stable ties without exposing technical identity fields. */

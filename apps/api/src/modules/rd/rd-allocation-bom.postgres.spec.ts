@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { env as runtimeEnv } from 'node:process';
 import { DataSource } from 'typeorm';
 import { RdBomMasterIndex1722920127000 } from '../../migrations/1722920127000-RdBomMasterIndex';
 import { RdTplusBomIndex1722920135000 } from '../../migrations/1722920135000-RdTplusBomIndex';
@@ -8,6 +9,9 @@ import { RdAllocationBomService, allocationBomGate } from './rd-allocation-bom.s
 import { RdOrderBomReportQueryService } from './rd-order-bom-report.query.service';
 import { UnifiedBomQueryService } from './unified-bom.query.service';
 import { allocationBomWaiting } from './rd-allocation-bom-state';
+import { TableFilterRegistry } from '../../common/filtering/table-filter.registry';
+import { TableFilterController } from '../../common/filtering/table-filter.controller';
+import { createUnifiedBomMatcher } from './unified-bom.matcher';
 const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
 (socket?describe:describe.skip)('Allocation BOM isolated PG18 migration, observation and recovery',()=>{
  let db:DataSource,service:RdAllocationBomService,day:string;
@@ -37,10 +41,11 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
   try{await admin.query('DROP DATABASE IF EXISTS rd_allocation_bom_test WITH (FORCE)');await admin.query('CREATE DATABASE rd_allocation_bom_test');}finally{await admin.destroy();}
   db=new DataSource({...common,database:'rd_allocation_bom_test'});await db.initialize();
   await db.query(`CREATE TABLE mps_order_allocations(id uuid PRIMARY KEY DEFAULT uuidv7(),tenant_id varchar(64) NOT NULL,division_id uuid,
-    order_number text,item_code text,order_date date,order_status text,archived_at timestamptz,
+    order_number text,item_code text,item_name text,created_by uuid,order_date date,order_status text,archived_at timestamptz,
     allocated_quantity numeric,expected_shipping_date date,created_at timestamptz NOT NULL DEFAULT now(),updated_at timestamptz DEFAULT now(),
     UNIQUE(tenant_id,id));
-    CREATE TABLE audit_logs(tenant_id varchar(64),actor_id uuid,actor_name text,resource text,record_id text,action text,before_json jsonb,after_json jsonb,request_id text,source text,created_by uuid,updated_by uuid,created_at timestamptz DEFAULT now());`);
+    CREATE TABLE audit_logs(tenant_id varchar(64),actor_id uuid,actor_name text,resource text,record_id text,action text,before_json jsonb,after_json jsonb,request_id text,source text,created_by uuid,updated_by uuid,created_at timestamptz DEFAULT now());
+    CREATE TABLE organization_units(id uuid PRIMARY KEY,name text);`);
   for(const id of [historical,unknown,late])await db.query(`INSERT INTO mps_order_allocations(id,tenant_id,division_id,order_number,item_code,order_date,order_status,created_at) VALUES($1,$2,$3,'OLD','OLD-Y','2026-11-20','已审核','2026-11-20T05:00:00Z')`,[id,tenant,division]);
   await db.query(`INSERT INTO audit_logs(tenant_id,resource,record_id,action,after_json)VALUES($1,'mps-order-allocations',$2,'mps-order-allocations.import_created',$3::jsonb)`,[tenant,historical,JSON.stringify({divisionId:division})]);
   await db.query(`INSERT INTO audit_logs(tenant_id,resource,record_id,action,before_json,after_json,created_at)VALUES($1,'mps-order-allocations',$2,'mps-order-allocations.updated','{"divisionId":null}',$3::jsonb,'2026-11-21T16:10:00Z')`,[tenant,late,JSON.stringify({divisionId:division})]);
@@ -74,6 +79,42 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
    await db.query('DELETE FROM rd_allocation_bom_history WHERE tenant_id=$1 AND allocation_id=ANY($2::uuid[])',[tenant,[first,second]]);
    await db.query('DELETE FROM rd_allocation_bom_state WHERE tenant_id=$1 AND allocation_id=ANY($2::uuid[])',[tenant,[first,second]]);
    await db.query('DELETE FROM mps_order_allocations WHERE tenant_id=$1 AND id=ANY($2::uuid[])',[tenant,[first,second]]);
+  }
+ });
+ it('carries actual SQL row capabilities through the public controller with independent update scopes and missing tracking',async()=>{
+  const own=await add('CAPABILITY-OWN'),other=await add('CAPABILITY-OTHER'),missing=await add('CAPABILITY-MISSING');
+  const ids=[own,other,missing],registry=new TableFilterRegistry();
+  const reports=new RdOrderBomReportQueryService(db,registry,{} as never,{read:async()=>({enabled:true,match:createUnifiedBomMatcher([],true),syncText:'synthetic',warning:null})} as never);
+  reports.onModuleInit();
+  const controller=new TableFilterController({} as never,registry,{} as never,db);
+  const userId=randomUUID(),base:any={tenantId:tenant,userId,sub:userId,username:'synthetic',permissions:['rd-order-bom-report:*:read','rd-order-bom-report:*:update','rd-order-bom-report:rdExpectedDate:read','rd-order-bom-report:rdExpectedDate:update'],tableDataScopes:[{resource:'rd-order-bom-report',scope:'ALL',actions:['read']},{resource:'rd-order-bom-report',scope:'CUSTOM',actions:['update'],rules:[{fieldKey:'divisionId',operator:'EQ',value:division}]}]};
+  const page=async(actor:any)=>(await controller.rows({resource:'rd-order-bom-report',context:JSON.stringify({view:'detail'}),search:'CAPABILITY-'},{user:actor} as never)).rows;
+  const originalTenant=runtimeEnv.KDOS_DEFAULT_TENANT_CODE;runtimeEnv.KDOS_DEFAULT_TENANT_CODE=tenant;
+  try{
+   await db.query('UPDATE mps_order_allocations SET division_id=$2 WHERE id=$1',[other,randomUUID()]);
+   await db.query('DELETE FROM rd_allocation_bom_state WHERE tenant_id=$1 AND allocation_id=$2',[tenant,missing]);
+   for(const [index,actor] of [{...base,isSystemAdmin:true},{...base,moduleAdminCodes:['rd']},base].entries()){
+    const rows=await page(actor);
+    expect(rows.find(row=>row.id===own)).toMatchObject({canEditExpectedDate:true,rdExpectedDate:(await state(own)).rd_expected_date});
+    expect(rows.find(row=>row.id===missing)).toMatchObject({canEditExpectedDate:false});
+    expect(rows.find(row=>row.id===other)?.canEditExpectedDate).toBe(actor===base?false:true);
+    if(actor===base)expect(rows[0]).not.toHaveProperty('itemCode');
+    const nextDate=['2026-12-20','2026-12-21','2026-12-22'][index];
+    await expect(reports.updateExpectedDate(own,{expectedDate:(await state(own)).rd_expected_date,rdExpectedDate:nextDate},{...actor,requestId:'capability-write'})).resolves.toMatchObject({rdExpectedDate:nextDate});
+   }
+   const readOnly={...base,permissions:base.permissions.filter((p:string)=>!p.endsWith(':update'))};
+   expect((await page(readOnly)).every(row=>row.canEditExpectedDate===false)).toBe(true);
+   await expect(reports.updateExpectedDate(own,{expectedDate:'2026-12-20',rdExpectedDate:null},readOnly)).rejects.toThrow('编辑权限');
+   await expect(reports.updateExpectedDate(other,{expectedDate:null,rdExpectedDate:'2026-12-20'},base)).rejects.toThrow('不在当前数据范围');
+   const admin={...base,isSystemAdmin:true};
+   await expect(reports.getExpectedDate(missing,admin)).rejects.toThrow('不存在');
+   await expect(reports.updateExpectedDate(missing,{expectedDate:null,rdExpectedDate:'2026-12-20'},admin)).rejects.toThrow('不存在');
+   await expect(reports.updateExpectedDate(own,{expectedDate:null,rdExpectedDate:null},base)).rejects.toThrow('已被其他操作修改');
+  }finally{
+   if(originalTenant===undefined)delete runtimeEnv.KDOS_DEFAULT_TENANT_CODE;else runtimeEnv.KDOS_DEFAULT_TENANT_CODE=originalTenant;
+   await db.query('DELETE FROM rd_allocation_bom_history WHERE tenant_id=$1 AND allocation_id=ANY($2::uuid[])',[tenant,ids]);
+   await db.query('DELETE FROM rd_allocation_bom_state WHERE tenant_id=$1 AND allocation_id=ANY($2::uuid[])',[tenant,ids]);
+   await db.query('DELETE FROM mps_order_allocations WHERE tenant_id=$1 AND id=ANY($2::uuid[])',[tenant,ids]);
   }
  });
  it('inserts before explicit activation remain historical and activation is idempotent',async()=>{
