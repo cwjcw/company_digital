@@ -19,7 +19,11 @@ export class ReviewDueDateApplicationService {
   constructor(private readonly db:DataSource,private readonly directory:OrganizationDirectoryService) {}
 
   private rowSnapshot(row:Record<string,any>):ReviewDueDateSnapshot {
-    return reviewDueDateSnapshot(Object.fromEntries(reviewDueDateEditableKeys.map(key=>[key,key==='inboundDate'?row.date_text:row[reviewDueColumns[key]]])) as ReviewDueDateSnapshot);
+    const dateOnly=(value:unknown)=>value instanceof Date?value.toISOString().slice(0,10):value;
+    return reviewDueDateSnapshot(Object.fromEntries(reviewDueDateEditableKeys.map(key=>{
+      const value=key==='inboundDate'?row.date_text:row[reviewDueColumns[key]];
+      return [key,['orderDate','productReviewDueDate','inboundDate'].includes(key)?dateOnly(value):value];
+    })) as ReviewDueDateSnapshot);
   }
 
   private async snapshot(input:Record<string,unknown>):Promise<ReviewDueDateSnapshot> {

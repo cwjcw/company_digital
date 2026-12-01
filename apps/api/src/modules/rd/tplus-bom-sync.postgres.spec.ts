@@ -16,7 +16,7 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
   if (!socket?.startsWith('/tmp/')||!socket.includes('rd-bom')) throw Error('Isolated socket required');
   const options={type:'postgres' as const,host:socket,username:'postgres',entities:[],logging:false as const};
   const admin=new DataSource({...options,database:'postgres'});await admin.initialize();
-  try {await admin.query('CREATE DATABASE rd_tplus_bom_test');}finally{await admin.destroy();}
+  try {await admin.query('DROP DATABASE IF EXISTS rd_tplus_bom_test WITH (FORCE)');await admin.query('DROP ROLE IF EXISTS bom_rls_test');await admin.query('CREATE DATABASE rd_tplus_bom_test');}finally{await admin.destroy();}
   db=new DataSource({...options,database:'rd_tplus_bom_test'});await db.initialize();
   const r=db.createQueryRunner();await r.connect();
   try {await new RdBomMasterIndex1722920127000().up(r);await new RdTplusBomIndex1722920135000().up(r);}finally{await r.release();}
@@ -36,7 +36,7 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
   expect(await new UnifiedBomQueryService(db).read('TEST',['CODE'])).toEqual({enabled:false});
   await service.reconcile('TEST','tplus-kainan');await expect(service.activate('TEST')).resolves.toMatchObject({status:'SUCCESS'});
   const [c]=await db.query('SELECT count(DISTINCT source)::int n FROM rd_tplus_bom_heads');expect(c.n).toBe(2);
-  const read=await new UnifiedBomQueryService(db).read('TEST',['CODE']);expect(read.enabled&&read.match('CODE')).toMatchObject({status:'HAS_BOM',approvalDate:null,bomSources:'科加智能、凯南智能'});
+  const read=await new UnifiedBomQueryService(db).read('TEST',['CODE']);expect(read.enabled&&read.match('CODE')).toMatchObject({status:'HAS_BOM',approvalDate:'2026-11-02 00:00:00',bomSources:'科加智能、凯南智能'});
  });
  it('failed halfway replacement retains old generation and rows, marks source abnormal, and can retry',async()=>{
   const before=await state();process.env.TPLUS_TEST_EVENT='fail';

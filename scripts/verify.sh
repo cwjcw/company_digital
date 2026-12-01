@@ -79,8 +79,9 @@ quick() {
 run_isolated_postgres() {
   local container="${KDOS_TEST_POSTGRES_CONTAINER:-kdos-mps-due-rollup-test}"
   if ! command -v docker >/dev/null 2>&1 || ! docker inspect "$container" >/dev/null 2>&1; then
-    echo "SKIP PostgreSQL集成：找不到专用测试容器 $container；不会改用默认/生产数据库。"
-    return 0
+    echo "错误：缺少8个 network=none PostgreSQL集成套件要求的专用测试容器 $container。" >&2
+    echo "完整验证覆盖不完整；请按 docs/operations/TESTING.md 恢复隔离容器后重试。" >&2
+    return 1
   fi
 
   local network tmpfs ports mounts
@@ -96,6 +97,10 @@ run_isolated_postgres() {
 
   docker exec "$container" pg_isready -h /test/mps_sync_reliability/pg_socket -U postgres -d postgres
   docker exec "$container" pg_isready -h /test/monthly_base_generation/pg_socket -U postgres -d postgres
+  if [[ "$(docker exec "$container" psql -h /test/mps_sync_reliability/pg_socket -U postgres -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='mps_sync_1a_test'")" != "1" ]]; then
+    echo "在已验证隔离容器中初始化合成MPS测试数据库 mps_sync_1a_test。"
+    docker exec "$container" createdb -h /test/mps_sync_reliability/pg_socket -U postgres mps_sync_1a_test
+  fi
 
   local -a reliability_specs=(
     src/modules/admin/table-permission-group.postgres.spec.ts
@@ -113,9 +118,8 @@ run_isolated_postgres() {
       pnpm --filter @tracker/api exec jest --runInBand --runTestsByPath "${reliability_specs[@]}"
   fi
 
-  echo "SKIP 3个历史MPS迁移阶段套件：demand-links、demand-quantity、review-application 的夹具/断言未跟上当前schema和API；具体证据及恢复条件见 docs/operations/TESTING.md。"
-
-  echo "SKIP master-plan.monthly-base.postgres.spec.ts：缺少默认工序的历史用例仍假设会创建周计划并写入异常；当前实现的隔离结果与该旧阶段断言不一致，见 docs/operations/TESTING.md。"
+  echo "==> 启动network=none临时PostgreSQL并运行剩余17个集成套件"
+  "$ROOT/scripts/run-extended-postgres-integration.sh"
 }
 
 full() {

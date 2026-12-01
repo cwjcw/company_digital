@@ -24,7 +24,7 @@ integration("Dashboard REV2 gap/report PostgreSQL queries", () => {
     const options = original.options; if (options.type !== "postgres") throw new Error("Requires PostgreSQL");
     db = new DataSource({ ...options, entities: [], migrations: [], subscribers: [], poolSize: 1 });
     await db.initialize(); runner = db.createQueryRunner(); await runner.connect(); await runner.startTransaction();
-    for (const table of ["mps_group_plans","mps_monthly_plans","mps_shipping_plans","mps_base_plans","mps_weekly_plans","mps_weekly_process_plans","mps_process_reports","mps_technical_reports","mps_material_reports","mps_outsourcing_reports","mps_reconciliation_outbox","organization_units"]) {
+    for (const table of ["mps_group_plans","mps_monthly_plans","mps_shipping_plans","mps_base_plans","mps_weekly_plans","mps_weekly_process_plans","mps_process_reports","mps_technical_reports","mps_material_reports","mps_outsourcing_reports","mps_reconciliation_outbox","mps_division_process_configs","organization_units"]) {
       await runner.query(`CREATE TEMP TABLE ${table} AS SELECT * FROM public.${table} WITH NO DATA`);
     }
     const insert = async (table: string, values: Record<string, unknown>) => {
@@ -32,6 +32,9 @@ integration("Dashboard REV2 gap/report PostgreSQL queries", () => {
       await runner.query(`INSERT INTO ${table}(${entries.map(([key])=>key).join(",")}) VALUES(${entries.map((_,i)=>`$${i+1}`).join(",")})`,entries.map(([,value])=>value));
     };
     await runner.query("INSERT INTO organization_units(id,name) VALUES($1,'事业部甲'),($2,'事业部乙')",[division,otherDivision]);
+    await runner.query(`INSERT INTO mps_division_process_configs(tenant_id,division_id,process_code,cycle_days,sequence,default_enabled)
+      SELECT $1,$2,process_code,1,sequence,true FROM unnest(ARRAY['cutting','machining','bending','spotWelding','welding','woodworking','grinding','blank','surfaceTreatment','packaging']::varchar[])
+      WITH ORDINALITY AS routes(process_code,sequence)`,[tenant,division]);
     const common = { division_id: division, customer_code: "C-1", order_date: "2026-10-01", latest_customer_due_date: "2020-01-01", item_code: "ITEM", item_name: "产品" };
     // A: a shipping row with identical order/item but a DIFFERENT parent cannot cover A.
     for (const [n,order,inbound,pending,required] of [[10,"A",0,100,100],[11,"F",60,40,100],[12,"G",100,0,100],[13,"ZERO",0,0,0],[14,"OTHER",0,100,100],[15,"FOREIGN",0,100,100]] as const) {

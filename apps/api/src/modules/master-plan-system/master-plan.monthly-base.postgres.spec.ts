@@ -210,9 +210,11 @@ integration("monthly to base on isolated PostgreSQL (no production settings)",()
   it("does not guess a standard route when a division has no active default configuration",async()=>{
     await month("ITEM-NO-DEFAULT",{order_number:"ORDER-NO-DEFAULT",division_id:other});await run();const [base]=await bases();
     await application.update("mps-base-plans",base.id,{expectedVersion:base.version,latestReviewDueDate:"2026-11-01",productAttribute:"五金",surfaceNature:"烤漆",manufacturingMethod:"自制"},{...actor,requestId:"missing-default"});
-    await weeks();const [weekly]=await db.query("SELECT * FROM mps_weekly_plans WHERE tenant_id=$1 AND order_number='ORDER-NO-DEFAULT'",[tenant]);
-    expect(await db.query("SELECT * FROM mps_weekly_process_plans WHERE tenant_id=$1 AND weekly_plan_id=$2",[tenant,weekly.id])).toHaveLength(0);
-    expect(await db.query("SELECT * FROM mps_data_exceptions WHERE tenant_id=$1 AND record_id=$2 AND exception_type='DIVISION_DEFAULT_PROCESS_CONFIG_MISSING' AND active=true",[tenant,weekly.id])).toHaveLength(1);
+    await weeks();
+    // The active default route is a generation admission condition. Do not create
+    // a route-less weekly plan or infer a standard route from the product.
+    expect(await db.query("SELECT * FROM mps_weekly_plans WHERE tenant_id=$1 AND order_number='ORDER-NO-DEFAULT'",[tenant])).toHaveLength(0);
+    expect(await db.query("SELECT * FROM mps_weekly_process_plans WHERE tenant_id=$1",[tenant])).toHaveLength(0);
   });
   it("keeps shipping query/create/edit independent and never creates a base from a shipping-only item",async()=>{
     const ship=await application.create("mps-shipping-plans",{orderNumber:"SHIP-ONLY",itemCode:"ITEM-S",customerCode:"C1",divisionId:division,plannedQuantity:3,latestCustomerDueDate:"2026-11-10"},{...actor,requestId:"ship-create"});
@@ -319,7 +321,7 @@ integration("monthly to base on isolated PostgreSQL (no production settings)",()
     try {
       await db.query("UPDATE mps_division_process_configs SET default_enabled=false WHERE tenant_id=$1",[tenant]);
       expect((await weeks()).metrics).toMatchObject({process_snapshots_initialized:0,process_tasks_initialized:0});
-      expect(await db.query("SELECT * FROM mps_data_exceptions WHERE record_id=$1 AND exception_type='DIVISION_DEFAULT_PROCESS_CONFIG_MISSING' AND active=true",[weekly.id])).toHaveLength(1);
+      expect(await db.query("SELECT * FROM mps_weekly_process_plans WHERE tenant_id=$1 AND weekly_plan_id=$2",[tenant,weekly.id])).toHaveLength(0);
       await db.query("UPDATE mps_division_process_configs SET default_enabled=true WHERE tenant_id=$1",[tenant]);
       expect((await weeks()).metrics.process_tasks_initialized).toBe(3);
       expect(await db.query("SELECT * FROM mps_weekly_process_plans")).toHaveLength(3);

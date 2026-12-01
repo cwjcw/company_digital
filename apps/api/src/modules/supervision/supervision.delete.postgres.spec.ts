@@ -44,6 +44,10 @@ integration("supervision safe deletion (isolated PostgreSQL + HTTP)", () => {
   const employee = (resource: string, scope = "ALL"): SupervisionActor => ({ ...administrator(), permissions: [`${resource}:*:delete`], tableDataScopes: [{ resource, scope, actions: ["delete"] }] });
   beforeAll(async () => {
     if (!socket?.endsWith("/test/supervision_delete/pg_socket")) throw new Error("Only the dedicated isolated socket is permitted");
+    const admin = new DataSource({ type: "postgres", host: socket, username: "postgres", database: "postgres", entities: [] });
+    await admin.initialize();
+    try { await admin.query("DROP DATABASE IF EXISTS supervision_delete_test WITH (FORCE)"); await admin.query("CREATE DATABASE supervision_delete_test"); }
+    finally { await admin.destroy(); }
     db = new DataSource({ type: "postgres", host: socket, username: "postgres", database: "supervision_delete_test", entities: [SupervisionProject, SupervisionTask, SupervisionTaskProgress, AuditLog], poolSize: 4, extra: { options: "-c search_path=supervision_delete_fixture,public" } });
     await db.initialize();
     await db.query("DROP SCHEMA IF EXISTS supervision_delete_fixture CASCADE; CREATE SCHEMA supervision_delete_fixture");
@@ -66,7 +70,10 @@ integration("supervision safe deletion (isolated PostgreSQL + HTTP)", () => {
     app = module.createNestApplication(); app.setGlobalPrefix("api/v1"); await app.init();
   }, 30000);
   beforeEach(async () => { currentActor = administrator(); await db.query("TRUNCATE supervision_task_progress,supervision_tasks,supervision_projects,audit_logs CASCADE"); });
-  afterAll(async () => { await app?.close(); if (db?.isInitialized) await db.destroy(); });
+  afterAll(async () => {
+    await app?.close(); if (db?.isInitialized) await db.destroy();
+    if (socket) { const admin = new DataSource({ type: "postgres", host: socket, username: "postgres", database: "postgres", entities: [] }); await admin.initialize(); try { await admin.query("DROP DATABASE IF EXISTS supervision_delete_test WITH (FORCE)"); } finally { await admin.destroy(); } }
+  });
 
   it.each(["projects", "tasks"] as const)("%s: read/update cannot substitute for delete; anonymous remains 401", async kind => {
     const p = await project(), row = kind === "projects" ? p : await task(p);

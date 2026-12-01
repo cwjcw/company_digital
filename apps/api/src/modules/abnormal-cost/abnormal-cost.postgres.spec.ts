@@ -27,7 +27,9 @@ const socket=process.env.KDOS_ABNORMAL_TEST_SOCKET;
   const storage={put:jest.fn(async ({key}:{key:string})=>({key:`.private/${key}`})),delete:jest.fn(),get:jest.fn(async()=>({body:Buffer.from('fixture')}))};
   let category:string,detail:string;
   beforeAll(async()=>{
-    if(!socket?.startsWith('/tmp/kdos-abnormal-pg/'))throw new Error('Only explicitly isolated unix socket is accepted');
+    if(socket!=='/tmp/kdos-abnormal-pg'&&!socket?.startsWith('/tmp/kdos-abnormal-pg/'))throw new Error('Only explicitly isolated unix socket is accepted');
+    const adminDb=new DataSource({type:'postgres',host:socket,username:'postgres',database:'postgres',entities:[]});await adminDb.initialize();
+    try{await adminDb.query('DROP DATABASE IF EXISTS abnormal_test WITH (FORCE)');await adminDb.query('CREATE DATABASE abnormal_test');}finally{await adminDb.destroy();}
     const schema=`abnormal_${randomUUID().replace(/-/g,'')}`;
     db=new DataSource({type:'postgres',host:socket,username:'postgres',database:'abnormal_test',extra:{max:12,options:`-c search_path=${schema},public`}});await db.initialize();await db.query(`CREATE SCHEMA ${schema}`);
     await db.query(`CREATE TABLE users(id uuid PRIMARY KEY,tenant_id text,username text,display_name text,enabled boolean NOT NULL DEFAULT true,wechat_user_id text,position text);
@@ -56,7 +58,7 @@ const socket=process.env.KDOS_ABNORMAL_TEST_SOCKET;
     detail=(await db.query("INSERT INTO abnormal_cost_attachments(tenant_id,object_key,name,mime_type,size,purpose,parsed_rows,created_by) VALUES($1,'fixture','historical.xlsx','application/octet-stream',1,'DETAIL','[{}]'::jsonb,$2) RETURNING id",[tenant,admin]))[0].id;
     await db.query(`INSERT INTO abnormal_cost_order_items(tenant_id,order_no,item_code,item_name,required_quantity,order_date,customer_due_date,source) VALUES($1,'SYN-ORDER','SYN-ITEM','合成品名',10,'2026-01-01','2026-05-01','e10-main') ON CONFLICT DO NOTHING`,[tenant]);
   });
-  afterAll(async()=>{if(db?.isInitialized)await db.destroy();});
+  afterAll(async()=>{if(db?.isInitialized)await db.destroy();if(socket){const admin=new DataSource({type:'postgres',host:socket,username:'postgres',database:'postgres',entities:[]});await admin.initialize();try{await admin.query('DROP DATABASE IF EXISTS abnormal_test WITH (FORCE)');}finally{await admin.destroy();}}});
   const body=()=>({customer_code:'SYN-CUSTOMER',order_no:'SYN-ORDER',division_id:department,initiator_id:admin,abnormal_description:'合成异常',estimated_amount:'100.00',confirmed_amount:'100.00',item_codes:['SYN-ITEM'],major_category:'粉末报废',sub_categories:['呆滞废粉'],abnormal_quantity:0,other_attachments:[],responsibility_judgments:[{category_id:category,judgment_department_id:department,judge_user_id:judge,expense_bearing_ratio:null}]});
   const create=(key:string=randomUUID())=>app.createRequest(body(),key,actor);
   const allocations=(responsibility='100.0',adjusted='100.0')=>[{personnel_type:'公司',company_description:'公司',responsible_user_id:other,personnel_level:'总经理',responsibility_ratio:responsibility,adjusted_ratio:adjusted}];
@@ -188,6 +190,18 @@ const socket=process.env.KDOS_ABNORMAL_TEST_SOCKET;
     const afterStart=await app.detail('abnormal-responsibility-requests',r.id,actor);
     await expect(app.updateRequest(r.id,{expectedVersion:afterStart.version,responsibility_judgments:[{id:pristine.id,version:pristine.version,category_id:pristine.category_id,judgment_department_id:pristine.judgment_department_id,judge_user_id:pristine.judge_user_id}]},actor,undefined,'remove-started')).rejects.toThrow('已开始或已完成');
     expect((await app.detail('abnormal-responsibility-requests',r.id,actor)).responsibility_judgments[0].responsibility_reason).toBe('已开始处理');
+  });
+  it('does not re-notify unchanged assignees and notifies a reassigned judge once',async()=>{
+    const r=await create(),initial=await app.detail('abnormal-responsibility-requests',r.id,actor),child=initial.responsibility_judgments[0];
+    const unchanged={expectedVersion:initial.version,responsibility_judgments:[{id:child.id,version:child.version,category_id:child.category_id,judgment_department_id:child.judgment_department_id,judge_user_id:child.judge_user_id,expense_bearing_ratio:child.expense_bearing_ratio}]};
+    await app.updateRequest(r.id,unchanged,actor,undefined,'same-assignee-no-notice');
+    expect(await db.query("SELECT id FROM notification_outbox WHERE event_type='workflow.abnormal.judgment_assigned' AND payload->>'abnormal_no'=$1",[r.abnormal_no])).toHaveLength(1);
+    const current=await app.detail('abnormal-responsibility-requests',r.id,actor),assigned=current.responsibility_judgments[0];
+    const reassigned={expectedVersion:current.version,responsibility_judgments:[{id:assigned.id,version:assigned.version,category_id:assigned.category_id,judgment_department_id:assigned.judgment_department_id,judge_user_id:other,expense_bearing_ratio:assigned.expense_bearing_ratio}]};
+    await app.updateRequest(r.id,reassigned,actor,undefined,'reassign-notice');
+    await app.updateRequest(r.id,reassigned,actor,undefined,'reassign-notice');
+    const messages=await db.query("SELECT payload FROM notification_outbox WHERE event_type='workflow.abnormal.judgment_assigned' AND payload->>'abnormal_no'=$1 ORDER BY created_at",[r.abnormal_no]);
+    expect(messages).toHaveLength(2);expect(messages[1].payload.judgeUserId).toBe(other);
   });
   it('quarantines an undeliverable judge with an explicit recoverable failure log',async()=>{
     await create();await db.query('UPDATE users SET wechat_user_id=NULL WHERE id=$1',[judge]);

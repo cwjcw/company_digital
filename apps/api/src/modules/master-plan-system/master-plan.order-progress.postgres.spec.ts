@@ -101,20 +101,21 @@ integration("Order progress actual PostgreSQL, temporary fixture tables only",()
     await runner.query("UPDATE mps_monthly_plans SET cumulative_inbound_quantity=500 WHERE id=$1",[id(20)]);
     row=(await page("items",{orderId:id(10),itemId:id(20)})).rows[0]!;expect(Number(row.itemProductionProgress)).toBe(1);
   });
-  it("未选工序不参与综合进度，数量变更按最新需求重算",async()=>{
+  it("禁用的工序仍有历史报工时不冒报综合进度",async()=>{
     await runner.query("UPDATE mps_weekly_process_plans SET execution_enabled=false WHERE process_code='packaging'");
     await runner.query("INSERT INTO mps_weekly_process_plans(id,tenant_id,weekly_plan_id,process_code,execution_enabled) VALUES($1,$2,$3,'cutting',true)",[id(72),tenant,id(51)]);
     const row=(await page("items",{orderId:id(10),itemId:id(20)})).rows[0]!;
-    expect(Number(row.itemProductionProgress)).toBeCloseTo((.25+.51)/2,10);
+    expect(row.itemProductionProgress).toBeNull();
+    expect(row.itemProgressBasis).toContain("历史报工范围不一致");
     await runner.query("UPDATE mps_monthly_plans SET required_quantity=1000 WHERE id=$1",[id(20)]);
-    expect(Number((await page("items",{orderId:id(10),itemId:id(20)})).rows[0]!.itemProductionProgress)).toBeCloseTo((.125+.255)/2,10);
+    expect((await page("items",{orderId:id(10),itemId:id(20)})).rows[0]!.itemProductionProgress).toBeNull();
   });
-  it("纯外协只按入库，无有效工艺或无效需求不冒报进度",async()=>{
+  it("外协计划存在不匹配的历史报工时不冒报进度",async()=>{
     await runner.query("UPDATE mps_weekly_plans SET manufacturing_method='外协' WHERE id IN ($1,$2)",[id(50),id(51)]);
     let row=(await page("items",{orderId:id(10),itemId:id(20)})).rows[0]!;
-    expect(Number(row.itemProductionProgress)).toBe(.25);
+    expect(row.itemProductionProgress).toBeNull();expect(row.itemProgressBasis).toContain("历史报工范围不一致");
     await runner.query("UPDATE mps_weekly_plans SET manufacturing_method='中心外购' WHERE id IN ($1,$2)",[id(50),id(51)]);
-    expect(Number((await page("items",{orderId:id(10),itemId:id(20)})).rows[0]!.itemProductionProgress)).toBe(.25);
+    expect((await page("items",{orderId:id(10),itemId:id(20)})).rows[0]!.itemProductionProgress).toBeNull();
     await runner.query("UPDATE mps_weekly_plans SET manufacturing_method=NULL WHERE id IN ($1,$2)",[id(50),id(51)]);
     row=(await page("items",{orderId:id(10),itemId:id(20)})).rows[0]!;
     expect(row.itemProductionProgress).toBeNull(); expect(row.itemProgressBasis).toContain("待核实");
@@ -124,7 +125,7 @@ integration("Order progress actual PostgreSQL, temporary fixture tables only",()
   it("部分交期缺少有效快照时不以剩余交期工序冒充完整路线",async()=>{
     await runner.query("UPDATE mps_weekly_process_plans SET execution_enabled=false WHERE weekly_plan_id=$1",[id(51)]);
     const row=(await page("items",{orderId:id(10),itemId:id(20)})).rows[0]!;
-    expect(row.itemProductionProgress).toBeNull();expect(row.itemProgressBasis).toContain("部分周计划");
+    expect(row.itemProductionProgress).toBeNull();expect(row.itemProgressBasis).toContain("周计划工艺未确认或历史报工范围不一致");
   });
   it("订单包含已完成但被列表隐藏的品项；缺计划阻止不完整平均，品号筛选不改订单口径",async()=>{
     let row=(await page("orders",{orderId:id(10)})).rows[0]!;

@@ -43,12 +43,26 @@ integration('round2 real isolated PG quantity commands (119+121 without120, then
         finally {
             await admin.destroy();
         }
-        db = new DataSource({ ...common, database: 'mps_quantity_round2_test', migrations: discoverMigrationFiles(path.join(__dirname, '../../migrations')).filter(f => !path.basename(f).startsWith('1722920120000')) });
+        const migrationFiles = discoverMigrationFiles(path.join(__dirname, '../../migrations')).filter(f => !path.basename(f).startsWith('1722920120000'));
+        const notificationIndex = migrationFiles.findIndex(f => path.basename(f).startsWith('1722920133000'));
+        if (notificationIndex < 0) throw Error('ERP failure notification migration fixture boundary is missing');
+        db = new DataSource({ ...common, database: 'mps_quantity_round2_test', migrations: migrationFiles.slice(0, notificationIndex) });
         await db.initialize();
         await db.query('CREATE EXTENSION IF NOT EXISTS "uuid-ossp"');
         await db.runMigrations({ transaction: 'all' });
+        // The current notification migration intentionally requires one configured
+        // recipient. This fake user exists only in the disposable integration DB.
+        await db.query(`INSERT INTO users(id,tenant_id,username,display_name,password_hash,enabled,wechat_user_id)
+            VALUES('0199cc00-0000-7000-8000-000000000001','KAINAN','08134','崔玮杰','isolated-test-only',true,'isolated-test-recipient')`);
+        await db.destroy();
+        db = new DataSource({ ...common, database: 'mps_quantity_round2_test', migrations: migrationFiles.slice(notificationIndex) });
+        await db.initialize();
+        await db.runMigrations({ transaction: 'all' });
         await db.query("INSERT INTO users(id,tenant_id,username,display_name,password_hash)VALUES($1,$2,'synthetic-quantity','合成用户','invalid-synthetic-hash')", [user, tenant]);
         await db.query("INSERT INTO organization_units(id,name,level)VALUES($1,'事业三部',1)", [division]);
+        await db.query(`INSERT INTO mps_division_process_configs(tenant_id,division_id,process_code,cycle_days,sequence,default_enabled,created_by,updated_by)
+            SELECT $1,$2,process_code,1,sequence,true,$3::uuid,$3::uuid FROM unnest(ARRAY['cutting','machining','bending','spotWelding','welding','woodworking','grinding','blank','surfaceTreatment','packaging']::varchar[])
+            WITH ORDINALITY AS routes(process_code,sequence)`, [tenant, division, user]);
         for (const key of ['erp-orders', 'plan-projections', 'shipping-to-base', 'base-to-weekly', 'inbound-allocation', 'execution-rollup'])
             await db.query("INSERT INTO mps_sync_configs(tenant_id,sync_key,name,enabled,interval_minutes,created_by,updated_by)VALUES($1,$2,'合成任务',true,30,$3,$3)ON CONFLICT DO NOTHING", [tenant, key, user]);
         sync = new MasterPlanSyncService(db);

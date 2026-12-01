@@ -35,7 +35,8 @@ import { blankPlatformQuery, platformRowsKey, platformRowsUrl, type PlatformTabl
 import { SalesSummaryDashboard } from "./modules/planning/pages/OperationalPlanningPages";
 import { DevelopmentRequestsPage } from "./modules/development/DevelopmentRequestsPage";
 import { ApprovalFlowSettingsPage } from "./modules/workflow/ApprovalFlowSettingsPage";
-import { BrandLogo, ModulePortal, portalModules } from "./modules/portal/ModulePortal";
+import { BrandLogo, ModulePortal } from "./modules/portal/ModulePortal";
+import { portalModules } from "./modules/portal/portal-modules";
 import { ProfileCenterPage } from "./modules/profile/ProfileCenterPage";
 import { NotificationCenterPage } from "./modules/notifications/NotificationCenterPage";
 import { FinishedGoodsOutboundPage, SalesOrdersPage, SupplierListPage } from "./modules/data-center/DataCenterPages";

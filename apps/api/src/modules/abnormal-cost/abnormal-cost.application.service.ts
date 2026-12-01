@@ -151,8 +151,8 @@ export class AbnormalCostApplicationService {
       const changed=Object.fromEntries(Object.entries(input).filter(([k,v])=>JSON.stringify(v)!==JSON.stringify(old[k])&&!(k==='abnormal_quantity'&&String(v)===String(old[k]))));
       if(protectedChild&&Object.keys(changed).some(k=>k!=='other_attachments'))throw new ConflictException('已有已开始或已完成责任判定，不能修改判责基础信息');
       const values=protectedChild?{other_attachments:await this.attachmentIds(m,input.other_attachments??old.other_attachments,'OTHER',actor,old.other_attachments)}:await this.requestValues(m,input,actor,old),result=await this.persist(m,REQUEST,id,values,actor);
-      const childrenChanged=hasChildren?await this.syncRequestJudgments(m,result,children,actor):false;
-      if(Object.keys(changed).length||childrenChanged)await this.enqueuePendingRequestUpdate(m,result,actor);
+      const notificationIds=hasChildren?await this.syncRequestJudgments(m,result,children,actor):[];
+      if(notificationIds.length)await this.enqueuePendingRequestUpdate(m,result,actor,notificationIds);
       await this.assertTargetScope(m,REQUEST,id,'update',actor);await this.audit(m,actor,REQUEST,id,'abnormal.request.updated',old,result);return {id,version:result.version};
     };
     const command=(m:EntityManager)=>hasChildren?this.idempotent(m,actor,key,body,()=>work(m)):work(m);
@@ -166,12 +166,12 @@ export class AbnormalCostApplicationService {
     const ids=submitted.filter(row=>row?.id).map(row=>String(row.id));
     if(new Set(ids).size!==ids.length)throw new BadRequestException('责任判定记录重复');
     if(ids.some(childId=>!visibleById.has(childId)))throw new NotFoundException('责任判定记录不存在或无权操作');
-    const retained=new Set(ids);let changedAny=false;
+    const retained=new Set(ids);let changedAny=false;const notificationIds=new Set<string>();
     const configKeys=['category_id','judgment_department_id','judge_user_id','expense_bearing_ratio'];
     for(const row of submitted){
       if(!row||typeof row!=='object'||Array.isArray(row))throw new BadRequestException('责任判定记录格式无效');
       const unexpected=Object.keys(row).filter(k=>!['id','version',...configKeys].includes(k));if(unexpected.length)throw new BadRequestException(`发起阶段不能修改字段：${unexpected[0]}`);
-      if(!row.id){if(row.version!=null)throw new BadRequestException('新增责任判定记录不能指定版本');await this.createJudgmentIn(m,parent,row,actor,false);changedAny=true;continue;}
+      if(!row.id){if(row.version!=null)throw new BadRequestException('新增责任判定记录不能指定版本');const created=await this.createJudgmentIn(m,parent,row,actor,false);notificationIds.add(created.id);changedAny=true;continue;}
       const current=visibleById.get(String(row.id))!;
       const changed:CostRow={};for(const field of configKeys)if(row[field]!==undefined&&String(row[field]??'')!==String(current[field]??''))changed[field]=row[field];
       if(!Object.keys(changed).length)continue;
@@ -182,6 +182,7 @@ export class AbnormalCostApplicationService {
       if(old.judgment_status!=='PENDING'||!this.isPristineJudgment(old))throw new ConflictException(`责任判定 ${old.judgment_no} 已开始或已完成，不能修改配置`);
       const config=await this.judgmentConfig(m,{...old,...changed},actor,old),next=await this.persist(m,JUDGMENT,old.id,config,actor);
       await this.assertTargetScope(m,JUDGMENT,old.id,'update',actor);await this.audit(m,actor,JUDGMENT,old.id,'abnormal.judgment.updated',old,next);
+      if(changed.judge_user_id!==undefined&&String(changed.judge_user_id)!==String(old.judge_user_id))notificationIds.add(old.id);
     }
     for(const old of visible){
       if(retained.has(old.id))continue;
@@ -192,7 +193,7 @@ export class AbnormalCostApplicationService {
     }
     const [{count}]=await m.query('SELECT count(*)::int count FROM abnormal_responsibility_judgments WHERE tenant_id=$1 AND request_id=$2::uuid AND deleted_at IS NULL',[actor.tenantId,parent.id]);
     if(count<1)throw new ConflictException('异常单至少保留一条责任判定记录');
-    return changedAny;
+    return changedAny?[...notificationIds]:[];
   }
   private isPristineJudgment(row:CostRow){
     const allocations=Array.isArray(row.responsibility_allocations)?row.responsibility_allocations:[];
@@ -218,8 +219,9 @@ export class AbnormalCostApplicationService {
     const parent=await this.locked(m,REQUEST,requestId,'update',actor);if(!costField(actor,REQUEST,'responsibility_judgments','update'))throw new ForbiddenException('无责任划分关联编辑权限');
     const result=await this.createJudgmentIn(m,parent,input,actor);await m.query('UPDATE abnormal_responsibility_requests SET version=version+1,updated_at=now(),updated_by=$3::text WHERE tenant_id=$1 AND id=$2::uuid',[actor.tenantId,requestId,actor.userId]);return result;
   });return manager?work(manager):this.transaction(actor,work);}
-  private async enqueuePendingRequestUpdate(m:EntityManager,parent:CostRow,actor:AbnormalActor){
-    const pending:CostRow[]=await m.query("SELECT * FROM abnormal_responsibility_judgments WHERE tenant_id=$1 AND request_id=$2::uuid AND deleted_at IS NULL AND judgment_status='PENDING' ORDER BY judgment_no",[actor.tenantId,parent.id]);
+  private async enqueuePendingRequestUpdate(m:EntityManager,parent:CostRow,actor:AbnormalActor,judgmentIds:string[]){
+    if(!judgmentIds.length)return;
+    const pending:CostRow[]=await m.query("SELECT * FROM abnormal_responsibility_judgments WHERE tenant_id=$1 AND request_id=$2::uuid AND id=ANY($3::uuid[]) AND deleted_at IS NULL AND judgment_status='PENDING' ORDER BY judgment_no",[actor.tenantId,parent.id,judgmentIds]);
     for(const judgment of pending)await this.enqueue(m,judgment,actor,`abnormal-judge:${judgment.id}:request-v${parent.version}`);
   }
   private async enqueue(m:EntityManager,judgment:CostRow,actor:AbnormalActor,dedupKey=`abnormal-judge:${judgment.id}:v${judgment.version}`){

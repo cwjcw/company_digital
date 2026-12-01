@@ -36,6 +36,10 @@ integration("Allocation division transfer actual PostgreSQL, isolated fixture",(
     routeSourceDivision=randomUUID();routeTargetDivision=randomUUID();
     allocationId="0199bb00-0000-7000-8000-000000000103";contendedAllocationId="0199bb00-0000-7000-8000-000000000128";inboundAllocationId="0199bb00-0000-7000-8000-000000000105";monthlyAllocationId="0199bb00-0000-7000-8000-000000000106";monthlyPlanId="0199bb00-0000-7000-8000-000000000107";baseAllocationId="0199bb00-0000-7000-8000-000000000110";baseMonthlyId="0199bb00-0000-7000-8000-000000000111";shippingPlanId="0199bb00-0000-7000-8000-000000000112";basePlanId="0199bb00-0000-7000-8000-000000000113";weeklyAllocationId="0199bb00-0000-7000-8000-000000000115";weeklyMonthlyId="0199bb00-0000-7000-8000-000000000116";weeklyShippingId="0199bb00-0000-7000-8000-000000000117";weeklyBaseId="0199bb00-0000-7000-8000-000000000118";weeklyPlanId="0199bb00-0000-7000-8000-000000000119";safeAllocationId="0199bb00-0000-7000-8000-000000000121";safeMonthlyId="0199bb00-0000-7000-8000-000000000122";safeShippingId="0199bb00-0000-7000-8000-000000000123";safeBaseId="0199bb00-0000-7000-8000-000000000124";safeWeeklyPlanId="0199bb00-0000-7000-8000-000000000126";key="0199bb00-0000-7000-8000-000000000104";monthlyKey="0199bb00-0000-7000-8000-000000000109";baseKey="0199bb00-0000-7000-8000-000000000114";safeWeeklyKey="0199bb00-0000-7000-8000-000000000127";
     await db.query("INSERT INTO organization_units(id,name,level,enabled) VALUES($1,'隔离源事业部',1,true),($2,'隔离目标事业部',1,true),($3,'隔离工序源事业部',1,true),($4,'隔离工序目标事业部',1,true)",[sourceDivision,targetDivision,routeSourceDivision,routeTargetDivision]);
+    await db.query(`INSERT INTO mps_division_process_configs(tenant_id,division_id,process_code,cycle_days,sequence,default_enabled,created_by)
+      SELECT $1,division_id,process_code,1,sequence,true,$2::uuid FROM unnest(ARRAY[$3::uuid,$4::uuid]) divisions(division_id)
+      CROSS JOIN unnest(ARRAY['cutting','machining','bending','spotWelding','welding','woodworking','grinding','blank','surfaceTreatment','packaging']::varchar[]) WITH ORDINALITY routes(process_code,sequence)`,
+      [tenant,MASTER_PLAN_SYSTEM_USER_ID,sourceDivision,targetDivision]);
     await db.query("INSERT INTO users(id,username,display_name,password_hash,enabled,must_change_password) VALUES('0199bb00-0000-7000-8000-000000000108','transfer-test-actor','隔离测试用户','!',true,false)");
     await db.query(`INSERT INTO mps_sync_configs(tenant_id,sync_key,name,created_by,updated_by)
       VALUES($1,'shipping-to-base','隔离交期转基础计划',$2::uuid,$2::uuid),($1,'base-to-weekly','隔离基础转周计划',$2::uuid,$2::uuid)`,[tenant,MASTER_PLAN_SYSTEM_USER_ID]);
@@ -142,6 +146,7 @@ integration("Allocation division transfer actual PostgreSQL, isolated fixture",(
         await manager.query("DELETE FROM mps_sync_configs WHERE tenant_id=$1",[tenant]);
         await manager.query("DELETE FROM audit_logs WHERE tenant_id=$1",[tenant]);
         await manager.query("DELETE FROM mps_data_exceptions WHERE tenant_id=$1",[tenant]);
+        await manager.query("DELETE FROM rd_allocation_bom_state WHERE tenant_id=$1",[tenant]);
         await manager.query("DELETE FROM mps_base_plans WHERE tenant_id=$1 AND order_number='TRANSFER-LEGACY-DIRECT-ORDER'",[tenant]);
         await manager.query("DELETE FROM mps_monthly_plans WHERE tenant_id=$1 AND order_number='TRANSFER-LEGACY-DIRECT-ORDER'",[tenant]);
         await manager.query("DELETE FROM mps_order_allocations WHERE tenant_id=$1 AND order_number='TRANSFER-LEGACY-DIRECT-ORDER'",[tenant]);
@@ -271,6 +276,7 @@ integration("Allocation division transfer actual PostgreSQL, isolated fixture",(
     const multipleSources=await service.previewAllocationDivisionTransfer(monthlyAllocationId,{targetDivisionId:targetDivision,expectedVersion:1},actor());
     expect(multipleSources.canTransfer).toBe(false);
     expect(multipleSources.reasons).toContain("同订单品项存在多条有效分配来源，不能单独迁移月度计划");
+    await db.query("DELETE FROM rd_allocation_bom_state WHERE tenant_id=$1 AND allocation_id=$2::uuid",[tenant,secondSourceId]);
     await db.query("DELETE FROM mps_order_allocations WHERE tenant_id=$1 AND id=$2::uuid",[tenant,secondSourceId]);
     const stalePreview=await service.previewAllocationDivisionTransfer(monthlyAllocationId,{targetDivisionId:targetDivision,expectedVersion:1},actor());
     expect(stalePreview).toMatchObject({canTransfer:true,monthlyPlanCount:1,basePlanCount:0,weeklyPlanCount:0,hasInbound:false});
@@ -340,6 +346,7 @@ integration("Allocation division transfer actual PostgreSQL, isolated fixture",(
     expect(await db.query("SELECT 1 FROM mps_shipping_plans WHERE tenant_id=$1 AND monthly_plan_id=$2::uuid",[tenant,monthly])).toHaveLength(0);
     await db.transaction(async manager=>{
       await manager.query("SET LOCAL session_replication_role='replica'");
+      await manager.query("DELETE FROM rd_allocation_bom_state WHERE tenant_id=$1 AND allocation_id=$2::uuid",[tenant,allocation]);
       await manager.query("DELETE FROM audit_logs WHERE tenant_id=$1 AND record_id=ANY($2::text[])",[tenant,[allocation,monthly,base]]);
       await manager.query("DELETE FROM mps_reconciliation_outbox WHERE tenant_id=$1 AND record_id=$2::uuid",[tenant,allocation]);
       await manager.query("DELETE FROM mps_base_plans WHERE tenant_id=$1 AND id=$2::uuid",[tenant,base]);
