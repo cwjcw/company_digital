@@ -16,6 +16,10 @@ Use this skill when implementing or reviewing a KDOS business form, table, field
 5. For database behavior, use existing isolated test databases/transactions and migration tooling. Do not write synthetic rows to production. A production read-only check is not evidence of production write behavior.
 6. Review the diff for scope, secrets, generated artifacts, unintended business-code changes, and accurate report status. Follow user authorization and the repository's Git/deployment rules; commit, push, and deploy are distinct actions.
 
+For new or changed table editing, verify the complete chain: server permission calculation → actual public table API response → shared table → action button → fresh detail → edit modal → save API → persistence. Cover the actual public API contract, including registered capabilities surviving filtering and unauthorized business fields remaining filtered; a mocked row and separate unit tests alone do not prove the chain. Verify authorized, unauthorized and out-of-scope records, backend rejection, empty-to-filled, update and, where allowed, clear and refill, readback, audit and concurrency protection.
+
+Report code completion, automated tests, isolated database verification, production deployment and real browser interaction acceptance separately; automated tests cannot substitute for browser acceptance. Prefer the existing authorized Chrome/Playwright workflow, and do not write production test business data without authorization. Never put credentials or access tokens in code, Skills, AGENTS.md, GitHub or acceptance reports.
+
 ## Invariants
 
 - Verify field identity, label, order, type, requiredness, editability, null/zero handling, save and reload behavior only where affected. Preserve stable field keys when labels change.
