@@ -2,7 +2,7 @@ import { RdOrderBomReportQueryService } from './rd-order-bom-report.query.servic
 import { createUnifiedBomMatcher, type UnifiedBomHead } from './unified-bom.matcher';
 import { TablePrintService } from '../../common/printing/table-print.service';
 import ExcelJS from 'exceljs';
-import { rdOrderBomDetailColumns, rdOrderBomDivisionColumns, rdOrderBomOrderColumns } from '@kdos/contracts';
+import { rdOrderBomDetailColumns, rdOrderBomDivisionColumns, rdOrderBomOrderColumns, rdOrderBomReportFields } from '@kdos/contracts';
 
 describe('Three-source existing report views',()=>{
  const heads:UnifiedBomHead[]=[
@@ -10,17 +10,18 @@ describe('Three-source existing report views',()=>{
   {source:'tplus-kainan',bomId:'2',itemCode:'MULTI',version:'A',approved:true,disabled:false,modifiedAt:'2026-11-04',auditedAt:'2026-11-05'},
   {source:'e10-main',bomId:'3',itemCode:'MULTI',version:'B',approved:true,disabled:false,modifiedAt:'2026-11-01',auditedAt:'2026-11-02'}];
  const actor:any={tenantId:'TEST',userId:'u',permissions:['*'],isSystemAdmin:true,tableDataScopes:[]};
- const allocations=['TPLUS-ONLY','TPLUS-ONLY','MULTI','MISSING'].map((itemCode,i)=>({id:String(i),tenantId:'TEST',divisionId:'d',divisionName:'部门',orderNumber:'ORDER',itemCode,itemName:'产品',orderDate:'2026-11-01',allocationDate:'2026-11-01',trackedBomStatus:itemCode==='MISSING'?'N':'Y',lockedWaitingDays:itemCode==='TPLUS-ONLY'?1:null,initialBomStatus:null,expectedShippingDate:'2026-12-01'}));
+ const allocations=['TPLUS-ONLY','TPLUS-ONLY','MULTI','MISSING'].map((itemCode,i)=>({id:String(i),tenantId:'TEST',divisionId:'d',divisionName:'部门',orderNumber:'ORDER',itemCode,itemName:'产品',orderDate:'2026-11-01',allocationDate:'2026-11-01',rdExpectedDate:i===0?'2026-12-15':null,trackedBomStatus:itemCode==='MISSING'?'N':'Y',lockedWaitingDays:itemCode==='TPLUS-ONLY'?1:null,initialBomStatus:null,expectedShippingDate:'2026-12-01'}));
  const sqls:string[]=[];
- const db:any={transaction:async(...args:any[])=>args.at(-1)({query:async(sql:string)=>{sqls.push(sql);return sql.includes('FROM mps_order_allocations')?allocations:[];}})};
+ const db:any={transaction:async(...args:any[])=>args.at(-1)({query:async(sql:string)=>{sqls.push(sql);return sql.includes('FROM mps_order_allocations')?allocations.map(row=>({...row,rdExpectedDate:row.rdExpectedDate??null})):[];}})};
  const registry:any={register:jest.fn()};const e10:any={read:jest.fn()};
  const unified:any={read:jest.fn().mockResolvedValue({enabled:true,match:createUnifiedBomMatcher(heads,true),syncText:'E10：正常；科加智能：正常；凯南智能：正常',warning:null})};
  const service=new RdOrderBomReportQueryService(db,registry,e10,unified);service.onModuleInit();
  const source=registry.register.mock.calls[0][0];
- const list=(view:string,extra:any={})=>source.listRows({actor,page:1,pageSize:100,search:'',filterGroup:null,context:{view},fieldKeys:['allocationDate','initialBomStatus','itemCode','bomStatus','bomSources','bomApprovalDate','bomWaitingDays','currentWaitingDays','bomSourceNote','sourceSyncStatus','itemCount','existingBomItemCount','missingBomItemCount','completionRate'],action:'read',...extra});
+ const list=(view:string,extra:any={})=>source.listRows({actor,page:1,pageSize:100,search:'',filterGroup:null,context:{view},fieldKeys:['allocationDate','rdExpectedDate','initialBomStatus','itemCode','bomStatus','bomSources','bomApprovalDate','bomWaitingDays','currentWaitingDays','bomSourceNote','sourceSyncStatus','itemCount','existingBomItemCount','missingBomItemCount','completionRate'],action:'read',...extra});
  it('uses local exact-code snapshots for T+ only, with Y/N and no live E10 prerequisite',async()=>{
   const result=await list('detail');expect(result.total).toBe(4);
   expect(result.rows[0]).toMatchObject({itemCode:'TPLUS-ONLY',bomStatus:'Y',bomSources:'科加智能',bomWaitingDays:1});
+  expect(result.rows.find((row:any)=>row.id==='0')?.rdExpectedDate).toBe('2026-12-15');expect(result.rows.find((row:any)=>row.id==='1')?.rdExpectedDate).toBeNull();
   expect(result.rows[2]).toMatchObject({itemCode:'MULTI',bomStatus:'Y',bomSources:'E10、凯南智能',bomApprovalDate:'2026-11-05 00:00:00',bomWaitingDays:null});
   expect(result.rows[3]).toMatchObject({bomStatus:'N'});expect(e10.read).not.toHaveBeenCalled();
  });
@@ -35,6 +36,10 @@ describe('Three-source existing report views',()=>{
   expect(result.total).toBe(2);
   const exported=await list('detail',{action:'export',filterGroup:{logic:'AND',rules:[{field:'bomStatus',operator:'eq',value:'N'}]}});
   expect(exported.rows).toHaveLength(1);expect(exported.rows[0].bomStatus).toBe('N');
+ });
+ it('filters and sorts the manual expected date by calendar date',async()=>{
+  const result=await list('detail',{filterGroup:{logic:'AND',rules:[{field:'rdExpectedDate',operator:'eq',value:'2026-12-15'}]},sortField:'rdExpectedDate',sortOrder:'asc'});
+  expect(result.rows).toHaveLength(1);expect(result.rows[0]).toMatchObject({id:'0',rdExpectedDate:'2026-12-15'});
  });
  it('does not return hidden fields or allow hidden-field filter/sort; applies read and export scopes',async()=>{
   const restricted={...actor,hasFieldPermission:(_r:string,key:string)=>key==='bomStatus'};
@@ -82,7 +87,21 @@ describe('Three-source existing report views',()=>{
    const workbook=new ExcelJS.Workbook();await workbook.xlsx.load(buffer as never);
    const headers=workbook.worksheets[0]!.getRow(1).values as unknown[];
    expect(headers.slice(1)).toEqual(contract.map(([,label])=>label));
+   if(view!=='detail'){
+    const percentCol=contract.findIndex(([key])=>key==='completionRate')+1;
+    expect(Number(workbook.worksheets[0]!.getCell(2,percentCol).value)).toBeCloseTo(0.6667,8);
+    expect(workbook.worksheets[0]!.getColumn(percentCol).numFmt).toBe('0.00%');
+   }
   }
+ });
+ it('exports opted-in percent cells as numeric ratios and preserves zero, 100%, and blank',async()=>{
+  const fields=rdOrderBomReportFields.filter(field=>field.key==='completionRate');
+  const percentSource={...source,exportVariant:()=>({fields,columns:{completionRate:'completion_rate'}}),printRows:async({page}:any)=>page===1?{rows:[{id:'p0',completionRate:0},{id:'p100',completionRate:100},{id:'pnull',completionRate:null}],total:3}: {rows:[],total:3}};
+  const exports=new TablePrintService({has:()=>true,get:()=>percentSource} as never,db);
+  const workbook=new ExcelJS.Workbook();await workbook.xlsx.load(await exports.exportXlsx('rd-order-bom-report',{context:{view:'detail'},columnKeys:['completionRate']},actor) as never);
+  const sheet=workbook.worksheets[0]!;
+  expect([sheet.getCell('A2').value,sheet.getCell('A3').value,sheet.getCell('A4').value]).toEqual([0,1,'']);
+  expect(sheet.getColumn(1).numFmt).toBe('0.00%');
  });
  it('returns typed candidates from all authorized computed rows with current filters and stable department ids',async()=>{
   expect(await source.candidateValues({actor,context:{view:'detail'},tableSearch:'',search:'科加',limit:50,fieldKey:'bomSources',filterGroup:{logic:'AND',rules:[{field:'bomStatus',operator:'eq',value:'Y'}]}})).toEqual({options:[{value:'科加智能',label:'科加智能'}],hasMore:false});

@@ -1,9 +1,10 @@
-import { Body, Controller, Get, Headers, Param, Post, Query, Req, UnauthorizedException, UseGuards } from "@nestjs/common";
+import { Body, Controller, Get, Headers, Param, Patch, Post, Query, Req, UnauthorizedException, UseGuards } from "@nestjs/common";
 import { ApiBearerAuth, ApiTags } from "@nestjs/swagger";
 import type { Request } from "express";
 import { AuthGuard } from "../../auth";
 import { RdApplicationService } from "./rd.application.service";
 import { RdQueryService } from "./rd.query.service";
+import { RdOrderBomReportQueryService } from "./rd-order-bom-report.query.service";
 import type { RdActor } from "./rd.types";
 
 type RdRequest = Request & { user: any; requestId: string };
@@ -13,11 +14,17 @@ type RdRequest = Request & { user: any; requestId: string };
 @UseGuards(AuthGuard)
 @Controller("rd")
 export class RdController {
-  constructor(private readonly application: RdApplicationService, private readonly queries: RdQueryService) {}
+  constructor(private readonly application: RdApplicationService, private readonly queries: RdQueryService, private readonly bomReport: RdOrderBomReportQueryService) {}
 
   @Get("items") listItems(@Query() query: Record<string, unknown>, @Req() request: RdRequest) { return this.queries.listItems(query, this.actor(request)); }
   @Get("items/status") status(@Req() request: RdRequest) { return this.queries.status(this.actor(request)); }
   @Post("items/sync") sync(@Body() body: { mode?: "FULL" | "INCREMENTAL" }, @Req() request: RdRequest) { return this.application.sync(body.mode === "FULL" ? "FULL" : "INCREMENTAL", this.actor(request)); }
+  @Get("reports/order-bom/:allocationId/rd-expected-date") getBomExpectedDate(@Param("allocationId") allocationId: string, @Req() request: RdRequest) {
+    return this.bomReport.getExpectedDate(allocationId,this.actor(request));
+  }
+  @Patch("reports/order-bom/:allocationId/rd-expected-date") updateBomExpectedDate(@Param("allocationId") allocationId: string, @Body() body: { expectedDate?: unknown; rdExpectedDate?: unknown }, @Req() request: RdRequest) {
+    return this.bomReport.updateExpectedDate(allocationId, body, this.actor(request));
+  }
   @Get("material-duplicates/scans/latest") latestScan(@Req() request: RdRequest) { return this.queries.latestScan(this.actor(request)); }
   @Post("material-duplicates/check") async check(@Body() body: { itemName?: string; specification?: string; limit?: number }, @Req() request: RdRequest) {
     const abort = new AbortController(); const onAbort = () => abort.abort();

@@ -1,6 +1,6 @@
 # KDOS engineering rules
 
-- KDOS 正式开发工作区固定为 `/data/automation/code/work/PMC/knweb`，直接在 `main` 分支开发；未经用户明确授权，不创建或切换到新的开发分支或 Worktree。工作区整合、GitHub 同步及保全要求遵守 `.agents/skills/kdos-form-platform/SKILL.md` 第 1.1 节；该规则适用于所有 KDOS 开发任务。
+- KDOS 正式开发工作区固定为 `/data/automation/code/work/PMC/knweb`。日常功能开发、Bug 修复和小范围优化默认直接在 `main` 开发；只有大规模重构、高风险变更或确有并行隔离需要时才使用临时功能分支。未经用户明确授权，不新建分支或 Worktree。分支整合、GitHub 同步及保全要求遵守 `.agents/skills/kdos-form-platform/SKILL.md` 第 1.1 节；该规则适用于所有 KDOS 开发任务。
 - 新建或调整 KDOS 业务表单页面布局时，读取 `.agents/skills/form-layout-design/SKILL.md`；目录即项目 Skill 入口，按其 description 自动识别适用任务。字段、权限和业务规则仍遵守 `kdos-form-platform` 与业务 `docskill`。
 - 新建或修改业务表格行级编辑、新增/查看/编辑弹窗及主子表回填保存时，读取 `.agents/skills/form-modal-edit/SKILL.md`；目录即项目 Skill 入口，按其 description 自动识别适用任务。业务权限、状态和数据生命周期仍遵守 `kdos-form-platform` 与业务 `docskill`。
 - 涉及订单分配、集团/月度/基础/周计划、主计划生命周期、计划生成/同步、工序任务、报工系统（含待报工）或相关故障排查时，读取 `.agents/skills/kdos-master-plan-system/SKILL.md` 及其中链接的主计划业务规范；目录即项目 Skill 入口，按其 description 自动识别适用任务。主计划业务准入、来源关系、自动同步和验收遵守该 Skill 与对应 `docskill`；基础计划是周计划直接来源，历史来源核实不是生成准入条件，未经用户确认不得恢复已取消的限制；通用权限/审计继续遵守 `kdos-form-platform`，涉及调度时同时遵守 `kdos-task-orchestration` 和任务台账。
@@ -64,3 +64,4 @@ See `ARCHITECTURE.md`, `SECURITY.md`, `docs/runbook.md`, and `docs/integration-g
 - 新增或修改业务可维护表格时也应读取上述 Skill 核对适用范围；支持用户显式调用 `$table-delete-standard`。加载 Skill 不自动授权全项目改造、真实删除、用户授权变更或无关测试。
 - 与现有 Skill 协同：标准业务表遵守 `kdos-form-platform` 的“勾选行＋顶部工具栏删除”规则，表内不另设删除入口；验证按 `kdos-form-validation` 的实际影响分级执行，不默认运行全部测试层级。现有归档、不可删除资源和历史留存规则继续有效。
 - KDOS 日常、全量及发布前测试统一使用 `scripts/verify.sh`（`pnpm verify:quick|verify:full|verify:release`）；测试范围、隔离 PostgreSQL 前提、skip 原因及发布门禁见 `docs/operations/TESTING.md`。测试必须遵守当前业务合同和字段权限；失败需按真实根因分类，不得为绿灯降低权限、删除断言或改成 skip。
+- 正式发布遵循 `docs/runbook.md` 和 `scripts/deploy.sh` 现有门禁。验证通过后正常提交并同步 GitHub `main`，再按门禁备份、迁移、部署和线上验收；不得绕过门禁、force push、覆盖其他任务修改或提交未完成代码。若经授权使用临时功能分支且任务包含生产部署，测试通过后必须合并到 `main` 并完成正式部署与验收，不能只交付分支。分支/发布检查须确认部署目标不会回退生产已有提交。`outputs/`、`outpus/` 和顶层 `test/` 中不需要同步的本地产物应保留在本地，不纳入 Git 推送。

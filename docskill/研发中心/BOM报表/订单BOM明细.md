@@ -1,6 +1,6 @@
 # 订单BOM明细：分配日等待与不可变初始状态（2026-11-25）
 
-本合同替代旧明细展示/等待口径；三ERP匹配、有效条件、审核日期、多来源候选分析及另外两表布局保留。资源仍为rd-order-bom-report，仅read/export/print；无人工新增/编辑/导入/删除，内部追踪/历史为系统技术表，不适用业务删除标准。
+本合同替代旧明细展示/等待口径；三ERP匹配、有效条件、审核日期、多来源候选分析及另外两表布局保留。资源仍为rd-order-bom-report，支持read/export/print；仅`rdExpectedDate`开放获权人工编辑，无人工新增/导入/删除，内部追踪/历史为系统技术表，不适用业务删除标准。
 
 ## 数据关系与采集
 
@@ -37,6 +37,18 @@ Application Command消费pending：复用MasterPlanSyncService现有60秒检查�
 |---|---|---|---|
 |下单时BOM完成率 initialBomCompletionRate|订单BOM汇总视图；按既有事业部+订单号分组，组内品项按品号去重；来源为各明细initialBomStatus，无独立持久化或刷新触发|数字百分比，只读，精度2位小数；`初始Y去重品项数 / (初始Y去重品项数 + 初始N去重品项数) × 100`；只统计状态严格为Y/N的记录，NULL/空值不参与，避免将历史无可靠初始状态当作N；分母为0时返回NULL而非0%|read字段权限；仅订单BOM汇总可见，放在现有BOM完成率之后；服务端筛选/排序、Excel导出和打印沿用该视图字段权限；若旧个人DISPLAY配置从未记录过此字段，则默认显示；已明确记录为隐藏时保留用户选择；无人工编辑、默认值、脱敏、必填、唯一或跨表写入；NULL显示为横线/空白|
 
+## 研发预计日期与完成率 Excel 格式（2026-12-01）
+
+明细表支持的唯一人工维护字段为研发预计日期。字段顺序紧跟下单日期，后接分配日期、客户交期；三个报表视图继续复用同一资源和表格。既有 `rd_allocation_bom_state` 作为存储表，使用其 `(tenant_id, allocation_id)` 主键及对 `mps_order_allocations(tenant_id,id)` 的复合外键；不得按订单号或品号关联。新字段仅由获权用户经研发预计日期编辑命令写入，自动分配事件、BOM观察、E10/T+索引同步及服务重启不得生成、回填或覆盖它。历史值为空，不运行回填。日期可空，采用 `YYYY-MM-DD`，默认NULL；清空通过明确提交空值完成。
+
+|中文/英文key|所属表及关联/触发|类型/默认/格式/校验|权限/显隐/联动/提示|
+|---|---|---|---|
+|研发预计日期 rdExpectedDate|`rd_allocation_bom_state.rd_expected_date` → `(tenant_id,allocation_id)` → `mps_order_allocations(tenant_id,id)`；仅获权人工编辑命令维护，审计记录同事务写入；不从客户交期、评审交期、BOM审核日期或品号推导|日期 `YYYY-MM-DD`；可空，默认NULL；允许填写、修改、清空；拒绝非法日历日期；历史记录不回填|明细表 read 字段权限控制可见，update 字段权限和资源 update/记录数据范围同时控制编辑；无权人员只读；隐藏不清空；不脱敏、不参与公式、无附件/字典/选项/主子表/跨表联动；无值显示空白|
+
+明细字段局部顺序：下单日期 `orderDate` → 研发预计日期 `rdExpectedDate` → 分配日期 `allocationDate` → 客户交期 `customerDueDate`。高级筛选按日期比较，服务端排序使用日期原值，显示/打印/Excel 日期格式为 `YYYY-MM-DD`。订单分配ID保持为详情唯一身份，不对外暴露为业务字段；同品号的不同分配记录分别保存。
+
+订单BOM汇总及事业部BOM统计的 `completionRate` 仍使用既有0–100 API/计算值。公共 XLSX 导出仅对显式声明 Excel 百分比的字段写入比例数值并设置 `0.00%`；空值写为空白。该格式不改变API合同、计算公式、其他数值字段或报表筛选/排序口径。
+
 ## 状态机与历史
 
 新单首次有效Y：initial=Y，锁0，记录真实检查完成时间/上海完成日期；首次N：initial=N，等待动态增长。初始采集异常保持空、pending起点与last_attempt/原因，恢复时记录真实检查时间和delay秒，不伪造分配时状态。initial一旦写入数据库守卫禁止覆盖。
@@ -45,7 +57,7 @@ N→Y锁上海确认日期-原始分配日，保存first_completed_at/date/days�
 
 ## 公共表格与统计
 
-复用KdosDataTable、现有高级筛选/候选服务、字段排序/个人列宽/显示/PRINT偏好、服务端全匹配Excel。明细、订单汇总、事业部统计三个view均使用同一后端白名单resource的独立表内导出，导出上下文必须带view，并继承当前搜索、高级筛选、列筛选、排序、tenant、数据范围及字段read权限；授权判定为同resource的read∩export，后端再次校验。只读VIEW_ALL/ADD_VIEW_ALL预置组对本报表允许export，不改变其它resource的预置权限；无export仍隐藏按钮且API返回403。initial支持Y/N/is_empty；allocationDate日期筛选排序；日期和表头/数据全部居中。明细精确12业务列；保留系统列规范，无新管理页。来源异常保留原机制但无新增消息。
+复用KdosDataTable、现有高级筛选/候选服务、字段排序/个人列宽/显示/PRINT偏好、服务端全匹配Excel。明细、订单汇总、事业部统计三个view均使用同一后端白名单resource的独立表内导出，导出上下文必须带view，并继承当前搜索、高级筛选、列筛选、排序、tenant、数据范围及字段read权限；授权判定为同resource的read∩export，后端再次校验。只读VIEW_ALL/ADD_VIEW_ALL预置组对本报表允许export，不改变其它resource的预置权限；无export仍隐藏按钮且API返回403。initial支持Y/N/is_empty；allocationDate、rdExpectedDate均支持日期筛选排序；日期和表头/数据全部居中。明细13业务列；保留系统列规范，无新管理页。来源异常保留原机制但无新增消息。
 
 两汇总字段布局不变，去重仍按原订单/品号/事业部。平均仅当前Y且bomWaitingDays非NULL参与，禁止NULL→0，使用同一detail状态/锁值，不重复ERP计数。
 

@@ -44,7 +44,7 @@ export const tableResourcePermissionActionLabels: Partial<Record<string, Partial
   ...Object.fromEntries([...mpsLifecycleCapabilities, mpsDemandLinkCapability].map(c=>[c.code,{read:`查看${c.label}预览`,update:c.label}])),
   "finance-e10-lines": { update: "刷新E10数据" },
   "pmc-rd-progress": { read: "查看研发进度报表" },
-  "rd-order-bom-report": { read: "查看订单 BOM 报表" },
+  "rd-order-bom-report": { read: "查看订单 BOM 报表", update: "编辑研发预计日期" },
   "rd-material-duplicates": {
     read: "一物多码查询",
     update: "一物多码全量计算"
@@ -262,6 +262,8 @@ export interface TablePermissionFieldDefinition {
    * - `percent`：存储 0..100，界面原样输入（例：80 → 80）。
    */
   percentageScale?: "ratio" | "percent";
+  /** Opt-in Excel cell format; percentage exports remain numeric with a real XLSX percent style. */
+  excelFormat?: "percentage";
   /** KN-PRINT-001：是否允许进入打印投影。默认按类型判断（敏感字段、审计字段、structured/attachment 默认 false）。 */
   printable?: boolean;
   /** KN-PRINT-001：打印列标题（缺省使用 label）。 */
@@ -1080,7 +1082,7 @@ const excelNotApplicableReasons: Record<string, string> = {
   "finance-e10-dashboard": "财务大屏是聚合统计视图，不存在可更新业务行。",
   "finance-e10-ranking": "客户年度金额排名是财务聚合只读视图，不存在可更新业务行。",
   "pmc-rd-progress": "研发进度由T+来源数据同步投影生成，不允许人工Excel覆盖来源值。",
-  "rd-order-bom-report": "订单BOM报表为订单分配和E10 BOM构成的只读查询视图；支持共享服务端导出，不支持Excel写入。",
+  "rd-order-bom-report": "订单BOM报表为订单分配和BOM构成的查询视图；研发预计日期仅可由获权人员编辑，支持共享服务端导出。",
   "rd-material-duplicates": "一物多码检测结果由全量计算产生，resource update 用于重新计算而非维护行字段。",
   "finished-goods-inbound": "入库事实由正式入库流程产生，不允许通过Excel覆盖库存事实。",
   "finished-goods-outbound": "出库事实由正式出库流程产生，不允许通过Excel覆盖库存事实。",

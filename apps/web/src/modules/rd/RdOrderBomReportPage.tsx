@@ -1,9 +1,10 @@
 import { useMemo, useState } from 'react';
-import { Alert, Tabs, Tag } from 'antd';
-import { useQuery } from '@tanstack/react-query';
+import { Alert, Button, DatePicker, Modal, Space, Tabs, Tag, message } from 'antd';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import dayjs, { type Dayjs } from 'dayjs';
 import { rdOrderBomDetailColumns, rdOrderBomOrderColumns, rdOrderBomDivisionColumns, tablePermissionFieldsFor } from '@kdos/contracts';
 import { api, ApiError } from '../../api';
-import { hasResourcePermission, KdosDataTable, type KdosDataColumn } from '../../shared/KdosDataTable';
+import { hasFieldPermission, hasResourcePermission, KdosDataTable, type KdosDataColumn } from '../../shared/KdosDataTable';
 import { blankPlatformQuery, type PlatformTablePage, type PlatformTableQuery } from '../../shared/platform-table';
 import { rdOrderBomReportResource } from '@kdos/contracts';
 import { formatRdBomDate } from './rd-bom-report-display';
@@ -19,7 +20,7 @@ const detailKeys: string[] = rdOrderBomDetailColumns.map(([key])=>key);
 const orderKeys: string[] = rdOrderBomOrderColumns.map(([key])=>key);
 const divisionKeys: string[] = rdOrderBomDivisionColumns.map(([key])=>key);
 const labels: Record<string,string> = { ...Object.fromEntries([...rdOrderBomDetailColumns,...rdOrderBomOrderColumns,...rdOrderBomDivisionColumns]), divisionId:'承接事业部',orderNumber:'订单号',itemCode:'品号',itemName:'品名',orderDate:'下单日期',customerDueDate:'客户交期',bomStatus:'BOM状态',bomApprovalDate:'BOM审核日期',bomWaitingDays:'BOM等待天数',currentWaitingDays:'当前等待天数',itemCount:'品号总数',existingBomItemCount:'有BOM品号数',missingBomItemCount:'无BOM品号数',unmatchedBomItemCount:'未核验品号数',completionRate:'BOM完成率',orderBomStatus:'订单BOM完成情况',orderCount:'订单数量',averageBomWaitingDays:'平均BOM等待天数' };
-const dateKeys = new Set(['allocationDate','orderDate','customerDueDate','bomApprovalDate']);
+const dateKeys = new Set(['allocationDate','orderDate','rdExpectedDate','customerDueDate','bomApprovalDate']);
 const numberKeys = new Set(['bomWaitingDays','currentWaitingDays','itemCount','unmatchedBomItemCount','existingBomItemCount','missingBomItemCount','completionRate','initialBomCompletionRate','orderCount','averageBomWaitingDays']);
 const percentKeys = new Set(['completionRate','initialBomCompletionRate']);
 function columns(view: View): KdosDataColumn<ReportRow>[] {
@@ -45,17 +46,48 @@ function viewUrl(query: PlatformTableQuery, view: View) {
 }
 function ReportTable({ view }: { view: View }) {
   const [query, setQuery] = useState(blankPlatformQuery());
+  const [editing, setEditing] = useState<ReportRow | null>(null);
+  const [expectedDate, setExpectedDate] = useState<Dayjs | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [loadingEdit, setLoadingEdit] = useState(false);
+  const queryClient = useQueryClient();
   const url = viewUrl(query, view);
   const result = useQuery({ queryKey: [rdOrderBomReportResource, view, url], queryFn: ({ signal }) => api<PlatformTablePage<ReportRow> & { syncWarning?: string | null }>(url,{signal}), staleTime:30_000, retry:1 });
   const fields = useMemo(() => tablePermissionFieldsFor(rdOrderBomReportResource), []);
   const error = result.error instanceof ApiError ? result.error.message : result.error instanceof Error ? result.error.message : '请检查服务连接后重试';
+  const canEditExpectedDate = view === 'detail' && hasResourcePermission(rdOrderBomReportResource,'update') && hasFieldPermission(rdOrderBomReportResource,'rdExpectedDate','update');
+  const openExpectedDateEditor = async (row:ReportRow) => {
+    setLoadingEdit(true);
+    try {
+      const detail=await api<{rdExpectedDate:string|null}>(`/rd/reports/order-bom/${encodeURIComponent(row.id)}/rd-expected-date`);
+      setEditing({...row,rdExpectedDate:detail.rdExpectedDate??null});setExpectedDate(detail.rdExpectedDate?dayjs(detail.rdExpectedDate):null);
+    } catch (cause) { message.error(cause instanceof Error?cause.message:'读取研发预计日期失败'); }
+    finally { setLoadingEdit(false); }
+  };
+  const saveExpectedDate = async () => {
+    if (!editing) return;
+    setSaving(true);
+    try {
+      await api(`/rd/reports/order-bom/${encodeURIComponent(editing.id)}/rd-expected-date`, { method:'PATCH', body:JSON.stringify({expectedDate:editing.rdExpectedDate??null,rdExpectedDate:expectedDate?.format('YYYY-MM-DD')??null}) });
+      await queryClient.invalidateQueries({queryKey:[rdOrderBomReportResource,view]});
+      message.success('研发预计日期已保存');setEditing(null);
+    } catch (cause) { message.error(cause instanceof Error ? cause.message : '保存研发预计日期失败'); }
+    finally { setSaving(false); }
+  };
   return <>
     {result.error && <Alert type="error" showIcon message="订单BOM报表加载失败" description={error} closable />}
     {result.data?.syncWarning && <Alert type="warning" showIcon message="BOM来源同步状态异常或过期" description={result.data.syncWarning} closable />}
     <KdosDataTable<ReportRow> resource={rdOrderBomReportResource} viewKey={tabs.find(tab=>tab.key===view)!.preference} systemFields={false} selectable={false}
       columns={columns(view)} dataSource={result.data?.rows ?? []} loading={result.isPending} printContext={{ view }} quickSearch className="rd-bom-report-table"
+      rowActions={canEditExpectedDate ? row => <Button size="small" loading={loadingEdit} onClick={()=>void openExpectedDateEditor(row as ReportRow)}>编辑日期</Button> : undefined}
       searchPlaceholder={view === 'detail' ? '搜索订单号、品号或品名' : view === 'orders' ? '搜索订单号' : '搜索事业部'} filterFields={fields.filter(field=>view === 'detail' ? detailKeys.includes(field.key) : view === 'orders' ? orderKeys.includes(field.key) : divisionKeys.includes(field.key))}
       serverData={{ total:result.data?.total ?? 0, resetKey:view, onQueryChange:setQuery }} scroll={{ x:'max-content' }} />
+    <Modal title="编辑研发预计日期" open={editing!==null} onCancel={()=>setEditing(null)} onOk={()=>void saveExpectedDate()} confirmLoading={saving} okText="保存" cancelText="取消">
+      <Space direction="vertical" style={{width:'100%'}}>
+        <DatePicker aria-label="研发预计日期" format="YYYY-MM-DD" allowClear value={expectedDate} onChange={setExpectedDate} />
+        <Button type="link" onClick={()=>setExpectedDate(null)}>清空日期</Button>
+      </Space>
+    </Modal>
   </>;
 }
 export function RdOrderBomReportPage() {
