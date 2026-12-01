@@ -9,12 +9,14 @@ import { formatRdBomDate } from './rd-bom-report-display';
 vi.mock('../../api', () => ({ api: vi.fn(), ApiError: class ApiError extends Error {} }));
 vi.mock('../../shared/KdosDataTable', () => ({
   hasResourcePermission: () => true,
+  hasFieldPermission: () => true,
   KdosDataTable: (props: any) => <div data-testid="report-table">
     <span>{props.viewKey}</span>
     <span data-testid="column-titles">{props.columns.map((column: any) => column.title).join('|')}</span>
     <span data-testid="column-alignments">{props.columns.map((column: any) => column.align).join('|')}</span>
     <span data-testid="date-render">{props.columns.find((column: any) => column.key === 'orderDate')?.render?.('2026-11-10 14:52:36')}</span>
     <span data-testid="empty-date-render">{JSON.stringify(props.columns.find((column: any) => column.key === 'customerDueDate')?.render?.(null))}</span>
+    {props.rowActions?.({id:'allocation-1',rdExpectedDate:null})}
   </div>
 }));
 
@@ -35,7 +37,7 @@ describe('研发中心订单BOM报表页面', () => {
     expect(screen.getByRole('tab', { name: '订单BOM汇总' })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: '事业部BOM统计' })).toBeInTheDocument();
     expect(await screen.findByText('rd-bom-detail')).toBeInTheDocument();
-    expect(screen.getByTestId('column-titles')).toHaveTextContent('承接事业部|订单号|品号|品名|下单日期|分配日期|客户交期|下单时BOM状态|BOM状态|BOM来源系统|BOM审核日期|BOM等待天数');
+    expect(screen.getByTestId('column-titles')).toHaveTextContent('承接事业部|订单号|品号|品名|下单日期|研发预计日期|分配日期|客户交期|下单时BOM状态|BOM状态|BOM来源系统|BOM审核日期|BOM等待天数');
     expect(screen.getByTestId('column-alignments')).toHaveTextContent(/^center(\|center)*$/);
     expect(screen.getByTestId('date-render')).toHaveTextContent('2026-11-10');
     expect(screen.getByTestId('empty-date-render')).toHaveTextContent('""');
@@ -49,6 +51,15 @@ describe('研发中心订单BOM报表页面', () => {
     expect(await screen.findByText('rd-bom-divisions')).toBeInTheDocument();
     expect(screen.getByTestId('column-alignments').textContent?.split('|').every(value => value === 'center')).toBe(true);
     await waitFor(() => expect(api).toHaveBeenCalledWith(expect.stringContaining('context=%7B%22view%22%3A%22divisions%22%7D'), expect.anything()));
+  });
+
+  it('allows a permitted user to clear and save the allocation-specific expected date', async () => {
+    mount();
+    fireEvent.click(await screen.findByRole('button',{name:'编辑日期'}));
+    await waitFor(()=>expect(api).toHaveBeenCalledWith('/rd/reports/order-bom/allocation-1/rd-expected-date'));
+    fireEvent.click(await screen.findByRole('button',{name:'清空日期'}));
+    fireEvent.click(screen.getByRole('button',{name:/保\s*存/}));
+    await waitFor(()=>expect(api).toHaveBeenCalledWith('/rd/reports/order-bom/allocation-1/rd-expected-date',expect.objectContaining({method:'PATCH',body:JSON.stringify({expectedDate:null,rdExpectedDate:null})})));
   });
 
   it('converts timezone-bearing instants to the Shanghai calendar day without shifting local calendar values', async () => {

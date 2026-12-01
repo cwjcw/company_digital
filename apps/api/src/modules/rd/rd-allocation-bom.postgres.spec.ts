@@ -3,6 +3,7 @@ import { DataSource } from 'typeorm';
 import { RdBomMasterIndex1722920127000 } from '../../migrations/1722920127000-RdBomMasterIndex';
 import { RdTplusBomIndex1722920135000 } from '../../migrations/1722920135000-RdTplusBomIndex';
 import { RdAllocationBomTracking1722920138000 } from '../../migrations/1722920138000-RdAllocationBomTracking';
+import { RdExpectedBomDate1722920140000 } from '../../migrations/1722920140000-RdExpectedBomDate';
 import { RdAllocationBomService, allocationBomGate } from './rd-allocation-bom.service';
 import { UnifiedBomQueryService } from './unified-bom.query.service';
 import { allocationBomWaiting } from './rd-allocation-bom-state';
@@ -10,7 +11,7 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
 (socket?describe:describe.skip)('Allocation BOM isolated PG18 migration, observation and recovery',()=>{
  let db:DataSource,service:RdAllocationBomService,day:string;
  const tenant='TEST',division=randomUUID(),gen=randomUUID(),historical=randomUUID(),unknown=randomUUID(),late=randomUUID();
- const state=async(id:string)=>(await db.query('SELECT *,allocation_date::text allocation_date,latest_completed_date::text latest_completed_date FROM rd_allocation_bom_state WHERE tenant_id=$1 AND allocation_id=$2',[tenant,id]))[0];
+ const state=async(id:string)=>(await db.query('SELECT *,allocation_date::text allocation_date,rd_expected_date::text rd_expected_date,latest_completed_date::text latest_completed_date FROM rd_allocation_bom_state WHERE tenant_id=$1 AND allocation_id=$2',[tenant,id]))[0];
  const history=async(id:string)=>db.query('SELECT * FROM rd_allocation_bom_history WHERE tenant_id=$1 AND allocation_id=$2 ORDER BY state_version',[tenant,id]);
  const ready=async()=>{await db.query("UPDATE rd_allocation_bom_state SET last_attempt_at=NULL WHERE tenant_id=$1",[tenant]);};
  const process=async()=>{await ready();return service.drain(tenant);};
@@ -43,7 +44,7 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
   await db.query(`INSERT INTO audit_logs(tenant_id,resource,record_id,action,after_json)VALUES($1,'mps-order-allocations',$2,'mps-order-allocations.import_created',$3::jsonb)`,[tenant,historical,JSON.stringify({divisionId:division})]);
   await db.query(`INSERT INTO audit_logs(tenant_id,resource,record_id,action,before_json,after_json,created_at)VALUES($1,'mps-order-allocations',$2,'mps-order-allocations.updated','{"divisionId":null}',$3::jsonb,'2026-11-21T16:10:00Z')`,[tenant,late,JSON.stringify({divisionId:division})]);
   const r=db.createQueryRunner();await r.connect();await r.startTransaction();
-  try{await new RdBomMasterIndex1722920127000().up(r);await new RdTplusBomIndex1722920135000().up(r);await new RdAllocationBomTracking1722920138000().up(r);await r.commitTransaction();}catch(e){await r.rollbackTransaction();throw e;}finally{await r.release();}
+  try{await new RdBomMasterIndex1722920127000().up(r);await new RdTplusBomIndex1722920135000().up(r);await new RdAllocationBomTracking1722920138000().up(r);await new RdExpectedBomDate1722920140000().up(r);await r.commitTransaction();}catch(e){await r.rollbackTransaction();throw e;}finally{await r.release();}
   await db.query(`INSERT INTO rd_bom_sync_state(tenant_id,active_generation,last_status,last_success_at)VALUES($1,$2,'SUCCESS',now())`,[tenant,gen]);
   for(const source of ['tplus-kejia','tplus-kainan'])await db.query(`INSERT INTO rd_tplus_bom_sync_state(tenant_id,source,source_database,active_generation,report_enabled,last_status,last_success_at)VALUES($1,$2,'synthetic',$3,true,'SUCCESS',now())`,[tenant,source,gen]);
   service=new RdAllocationBomService(db,new UnifiedBomQueryService(db));
@@ -74,6 +75,14 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
   await db.query('UPDATE mps_order_allocations SET division_id=$2 WHERE id=$1',[cycle,division]);
   await process();expect((await state(cycle)).initial_bom_status).toBe('N');
   expect(allocationBomWaiting(await state(cycle),day)).toBe(5);expect(allocationBomWaiting(await state(another),day)).toBe(0);
+ });
+ it('keeps each allocation expected date independent through allocation updates, BOM refresh, and service recreation',async()=>{
+  const another=(await db.query("SELECT id FROM mps_order_allocations WHERE tenant_id=$1 AND item_code='CYCLE' AND id<>$2 ORDER BY id LIMIT 1",[tenant,cycle]))[0].id;
+  await db.query("UPDATE rd_allocation_bom_state SET rd_expected_date='2026-12-20' WHERE tenant_id=$1 AND allocation_id=$2",[tenant,cycle]);
+  await db.query("UPDATE rd_allocation_bom_state SET rd_expected_date='2027-01-05' WHERE tenant_id=$1 AND allocation_id=$2",[tenant,another]);
+  await db.query("UPDATE mps_order_allocations SET expected_shipping_date='2027-02-01',allocated_quantity=allocated_quantity+1 WHERE tenant_id=$1 AND id=$2",[tenant,cycle]);
+  service=new RdAllocationBomService(db,new UnifiedBomQueryService(db));await process();
+  expect((await state(cycle)).rd_expected_date).toBe('2026-12-20');expect((await state(another)).rd_expected_date).toBe('2027-01-05');
  });
  it('N to Y locks confirmation date and records source evidence',async()=>{
   await valid('tplus-kejia','CYCLE');await process();const s=await state(cycle);firstAt=s.first_completed_at;firstWait=s.first_completed_waiting_days;
@@ -145,7 +154,7 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
    await r.query('CREATE SCHEMA empty_migration');await r.query('SET LOCAL search_path=empty_migration,public');
    await r.query('CREATE TABLE empty_migration.mps_order_allocations (LIKE public.mps_order_allocations INCLUDING ALL)');
    await r.query('CREATE TABLE empty_migration.audit_logs (LIKE public.audit_logs INCLUDING ALL)');
-   await new RdBomMasterIndex1722920127000().up(r);await new RdTplusBomIndex1722920135000().up(r);await new RdAllocationBomTracking1722920138000().up(r);
+   await new RdBomMasterIndex1722920127000().up(r);await new RdTplusBomIndex1722920135000().up(r);await new RdAllocationBomTracking1722920138000().up(r);await new RdExpectedBomDate1722920140000().up(r);
    expect((await r.query('SELECT count(*)::int n FROM empty_migration.rd_allocation_bom_state'))[0].n).toBe(0);
   } finally {await r.rollbackTransaction();await r.release();}
  });

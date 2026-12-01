@@ -1,5 +1,5 @@
 import { allocationBomWaiting } from './rd-allocation-bom-state';
-import { BadRequestException, ForbiddenException, Injectable, Logger, Optional, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { DataSource } from 'typeorm';
 import { rdOrderBomDetailColumns, rdOrderBomDivisionColumns, rdOrderBomOrderColumns, rdOrderBomReportFields, rdOrderBomReportResource } from '@kdos/contracts';
@@ -11,11 +11,11 @@ import { RdOrderBomReader } from '../../integrations/e10/rd-order-bom.reader';
 import { UnifiedBomQueryService } from './unified-bom.query.service';
 import { createBomMatcher, orderBomStatus, waitingDays, type E10BomBundle, type LocalBomHead } from './rd-order-bom-report.calculator';
 
-type Allocation = { id: string; tenantId: string; divisionId: string | null; divisionName: string | null; orderNumber: string; itemCode: string; itemName: string | null; orderDate: string | null; expectedShippingDate: string | null; allocationDate?:string|null; initialBomStatus?:string|null; trackedBomStatus?:'Y'|'N'|null; lockedWaitingDays?:number|null };
+type Allocation = { id: string; tenantId: string; divisionId: string | null; divisionName: string | null; orderNumber: string; itemCode: string; itemName: string | null; orderDate: string | null; expectedShippingDate: string | null; rdExpectedDate?:string|null; allocationDate?:string|null; initialBomStatus?:string|null; trackedBomStatus?:'Y'|'N'|null; lockedWaitingDays?:number|null };
 type ReportRow = Record<string, unknown> & { id: string; tenantId?: string; divisionId: string | null; orderNumber?: string; itemCode?: string; bomStatus?: string | null; bomVerified?: boolean; bomWaitingDays?: number | null; currentWaitingDays?: number | null };
 const viewColumns = { detail: rdOrderBomDetailColumns, orders: rdOrderBomOrderColumns, divisions: rdOrderBomDivisionColumns } as const;
-const allocationColumns = { id: 'id', createdBy: 'created_by', divisionId: 'division_id', orderNumber: 'order_number', itemCode: 'item_code', itemName: 'item_name', orderDate: 'order_date', customerDueDate: 'expected_shipping_date' };
-const dateKeys = new Set(['allocationDate','orderDate', 'customerDueDate', 'bomApprovalDate']);
+const allocationColumns = { id: 'id', createdBy: 'created_by', divisionId: 'division_id', orderNumber: 'order_number', itemCode: 'item_code', itemName: 'item_name', orderDate: 'order_date', rdExpectedDate: 'rd_expected_date', customerDueDate: 'expected_shipping_date' };
+const dateKeys = new Set(['allocationDate','orderDate','rdExpectedDate','customerDueDate','bomApprovalDate']);
 const shanghaiToday = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 const shanghaiDateFormatter = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' });
 const formatShanghaiDate = (date: Date) => {
@@ -88,6 +88,62 @@ function readable(actor: TableFilterActor, key: string) {
 export class RdOrderBomReportQueryService {
   private readonly logger = new Logger(RdOrderBomReportQueryService.name);
   constructor(private readonly dataSource: DataSource, private readonly registry: TableFilterRegistry, private readonly e10: RdOrderBomReader, @Optional() private readonly unified?: UnifiedBomQueryService) {}
+
+  async getExpectedDate(allocationId: string, actor: TableFilterActor) {
+    const trusted = actor.isSystemAdmin || actor.permissions.includes('*') || actor.moduleAdminCodes?.includes('rd');
+    if (!trusted && (!actor.permissions.includes(`${rdOrderBomReportResource}:*:read`) || !actor.permissions.includes(`${rdOrderBomReportResource}:rdExpectedDate:read`))) {
+      throw new ForbiddenException('当前用户没有研发预计日期查看权限');
+    }
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(allocationId)) throw new BadRequestException('订单分配记录无效');
+    const params: unknown[] = [actor.tenantId,allocationId], scope = this.scope(actor,params,'read');
+    const [row] = await this.dataSource.transaction(async manager => {
+      await manager.query("SELECT set_config('app.tenant_id',$1,true)",[actor.tenantId]);
+      return manager.query(`SELECT tracking.rd_expected_date::text "rdExpectedDate" FROM rd_allocation_bom_state tracking
+        JOIN mps_order_allocations record ON record.tenant_id=tracking.tenant_id AND record.id=tracking.allocation_id
+        WHERE tracking.tenant_id=$1 AND tracking.allocation_id=$2::uuid AND record.archived_at IS NULL
+          AND record.order_status='已审核' AND (${scope})`,params);
+    });
+    if (!row) throw new NotFoundException('订单分配记录不存在或不在当前数据范围');
+    return {allocationId,rdExpectedDate:row.rdExpectedDate??null};
+  }
+
+  async updateExpectedDate(allocationId: string, body: { expectedDate?: unknown; rdExpectedDate?: unknown }, actor: TableFilterActor) {
+    const trusted = actor.isSystemAdmin || actor.permissions.includes('*') || actor.moduleAdminCodes?.includes('rd');
+    const resourceRead = trusted || actor.permissions.includes(`${rdOrderBomReportResource}:*:read`);
+    const resourceUpdate = trusted || actor.permissions.includes(`${rdOrderBomReportResource}:*:update`);
+    const fieldRead = trusted || actor.permissions.includes(`${rdOrderBomReportResource}:rdExpectedDate:read`);
+    const fieldUpdate = trusted || actor.permissions.includes(`${rdOrderBomReportResource}:rdExpectedDate:update`);
+    if (!resourceRead || !resourceUpdate || !fieldRead || !fieldUpdate) throw new ForbiddenException('当前用户没有研发预计日期编辑权限');
+    if (typeof body.expectedDate !== 'string' && body.expectedDate !== null) throw new BadRequestException('expectedDate 必须为 YYYY-MM-DD 或 null');
+    if (typeof body.rdExpectedDate !== 'string' && body.rdExpectedDate !== null) throw new BadRequestException('rdExpectedDate 必须为 YYYY-MM-DD 或 null');
+    const validDate = (value: unknown) => value === null || (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)
+      && !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().slice(0,10) === value);
+    if (!validDate(body.expectedDate) || !validDate(body.rdExpectedDate)) throw new BadRequestException('日期必须为有效的 YYYY-MM-DD 日历日期');
+    if (typeof body.expectedDate !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(allocationId)) throw new BadRequestException('订单分配记录或原日期无效');
+    const params: unknown[] = [actor.tenantId, allocationId];
+    const readScope = this.scope(actor, params, 'read');
+    const updateScope = this.scope(actor, params, 'update');
+    const nextDate = body.rdExpectedDate as string | null;
+    const result = await this.dataSource.transaction(async manager => {
+      await manager.query("SELECT set_config('app.tenant_id',$1,true)", [actor.tenantId]);
+      const [current] = await manager.query(`SELECT tracking.rd_expected_date::text "rdExpectedDate"
+        FROM rd_allocation_bom_state tracking JOIN mps_order_allocations record
+          ON record.tenant_id=tracking.tenant_id AND record.id=tracking.allocation_id
+        WHERE tracking.tenant_id=$1 AND tracking.allocation_id=$2::uuid AND record.archived_at IS NULL
+          AND record.order_status='已审核' AND (${readScope}) AND (${updateScope}) FOR UPDATE OF tracking`, params);
+      if (!current) throw new NotFoundException('订单分配记录不存在或不在当前数据范围');
+      if ((current.rdExpectedDate ?? null) !== body.expectedDate) throw new ConflictException('研发预计日期已被其他操作修改，请刷新后重试');
+      if ((current.rdExpectedDate ?? null) === nextDate) return { rdExpectedDate: current.rdExpectedDate ?? null };
+      const [updated] = await manager.query(`UPDATE rd_allocation_bom_state tracking SET rd_expected_date=$3::date,
+        updated_at=now() WHERE tracking.tenant_id=$1 AND tracking.allocation_id=$2::uuid RETURNING rd_expected_date::text "rdExpectedDate"`,
+      [actor.tenantId, allocationId, nextDate]);
+      await manager.query(`INSERT INTO audit_logs(tenant_id,actor_id,actor_name,resource,record_id,action,before_json,after_json,request_id,source,created_by,updated_by)
+        VALUES($1,$2::uuid,$3,$4,$5,'rd.order-bom.expected-date.updated',$6::jsonb,$7::jsonb,$8,$9,$2::uuid,$2::uuid)`,
+      [actor.tenantId,actor.userId,actor.username,rdOrderBomReportResource,allocationId,JSON.stringify({rdExpectedDate:current.rdExpectedDate??null}),JSON.stringify({rdExpectedDate:updated.rdExpectedDate}),actor.requestId,(actor as TableFilterActor & {source?:string}).source === 'api' ? 'api' : 'web']);
+      return updated;
+    });
+    return { allocationId, rdExpectedDate: result.rdExpectedDate ?? null };
+  }
 
   /** Current order-progress rule: exact E10 ITEM code plus any approved E10 BOM head. */
   async resolveBomStatuses(itemCodes: string[], tenantId: string): Promise<{ statuses: Map<string, "HAS_BOM" | "NO_BOM">; warning: string | null }> {
@@ -164,7 +220,8 @@ export class RdOrderBomReportQueryService {
 
   private scope(actor: TableFilterActor, params: unknown[], action: string) {
     if (actor.isSystemAdmin || actor.permissions.includes('*') || actor.moduleAdminCodes?.includes('rd')) return '1=1';
-    return buildDataScopeClause({ resource: rdOrderBomReportResource, action, columns: allocationColumns, actor, params });
+    return buildDataScopeClause({ resource: rdOrderBomReportResource, action, columns: allocationColumns, actor, params,
+      expression: column => column === 'rd_expected_date' ? `tracking.${column}` : `record.${column}` });
   }
   private view(value: unknown): keyof typeof viewColumns {
     const view = String(value ?? 'detail');
@@ -225,6 +282,7 @@ export class RdOrderBomReportQueryService {
       return manager.query(`SELECT record.id::text id,record.tenant_id "tenantId",record.division_id::text "divisionId",unit.name "divisionName",
         record.order_number "orderNumber",record.item_code "itemCode",record.item_name "itemName",
         record.order_date::text "orderDate",record.expected_shipping_date::text "expectedShippingDate",
+        tracking.rd_expected_date::text "rdExpectedDate",
         tracking.allocation_date::text "allocationDate",tracking.initial_bom_status "initialBomStatus",
         tracking.current_bom_status "trackedBomStatus",tracking.locked_waiting_days "lockedWaitingDays"
         FROM mps_order_allocations record LEFT JOIN organization_units unit ON unit.id=record.division_id
@@ -263,7 +321,7 @@ export class RdOrderBomReportQueryService {
       if ('bomVerified' in matched && !matched.bomVerified && matched.status==='NO_BOM') waits.current=null;
       const orderDay = row.orderDate?.slice(0,10) ?? null;
       return { id: row.id, divisionId: row.divisionId, divisionName: row.divisionName ?? '待匹配', orderNumber: row.orderNumber,
-        itemCode: row.itemCode, itemName: row.itemName, allocationDate:row.allocationDate??null,initialBomStatus:row.initialBomStatus??null,orderDate: textDateTime(orderDay), customerDueDate: textDateTime(row.expectedShippingDate?.slice(0,10) ?? null),
+        itemCode: row.itemCode, itemName: row.itemName, allocationDate:row.allocationDate??null,initialBomStatus:row.initialBomStatus??null,orderDate: textDateTime(orderDay), rdExpectedDate: row.rdExpectedDate ?? null, customerDueDate: textDateTime(row.expectedShippingDate?.slice(0,10) ?? null),
         ...(unified.enabled ? { ...matched, sourceSyncStatus:unified.syncText } : {}),
         bomStatus: row.trackedBomStatus ?? (unified.enabled ? (matched.status==='HAS_BOM'?'Y':'N') : matched.status), bomApprovalDate: matched.approvalDate, bomWaitingDays: allocationBomWaiting({current_bom_status:row.trackedBomStatus??null,allocation_date:row.allocationDate??null,locked_waiting_days:row.lockedWaitingDays??null},today),
         currentWaitingDays: waits.current };

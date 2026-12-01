@@ -12,7 +12,7 @@
 |有BOM数量 existingBomItemCount|组合统一Y数量|普通数字0位，默认0|
 |无BOM数量 missingBomItemCount|组合统一N数量，含暂未核验|普通数字0位，默认0|
 |未核验数量 unmatchedBomItemCount|N且来源存在失败/未初始化/过期，为N子集|普通数字0位，默认0，独立辅助量|
-|BOM完成率 completionRate|Y/全部组合×100，空组null|百分比2位|
+|BOM完成率 completionRate|Y/全部组合×100，空组null|百分比2位；Excel以真实比例数值和`0.00%`格式导出，空值留白|
 |平均BOM等待天数 averageBomWaitingDays|仅唯一可靠审核日的Y组合等待天数平均|普通数字2位，可空；多来源/多版本不参与|
 |同步状态 sourceSyncStatus|三来源独立最后成功日期/正常异常过期|文本必有，不推送消息|
 

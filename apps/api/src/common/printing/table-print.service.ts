@@ -229,11 +229,23 @@ export class TablePrintService {
       ...fields.map((field) => ({ header: field.label, key: field.key, width: Math.max(12, this.widthFor(field) * 1.5) })),
       ...(includeDataId ? [{ header: "data_id", key: "data_id", width: 38 }, { header: "版本", key: "version", width: 12, hidden: true }] : [])
     ];
+    for (const field of fields) {
+      if (field.excelFormat === "percentage") sheet.getColumn(field.key).numFmt = "0.00%";
+    }
     for (const row of rows) {
-      const output: Record<string, string> = {};
+      const output: Record<string, string | number> = {};
       for (const field of fields) {
         const value = resolved.get(String(row[keyField] ?? ""))?.[field.key] ?? row[field.key];
-        output[field.key] = source.exportDisplayValue?.(field, value, row) ?? (source.exportNullAsBlank && value == null ? "" : source.exportExactNumbers && field.type === "number" && value != null ? String(value) : this.formatValue(field, value));
+        if (field.excelFormat === "percentage") {
+          if (value == null || value === "") output[field.key] = "";
+          else {
+            const numeric = Number(value);
+            if (!Number.isFinite(numeric)) throw new BadRequestException(`字段 ${field.label} 不是有效百分比数值`);
+            output[field.key] = field.percentageScale === "percent" ? Number((numeric / 100).toFixed(10)) : numeric;
+          }
+        } else {
+          output[field.key] = source.exportDisplayValue?.(field, value, row) ?? (source.exportNullAsBlank && value == null ? "" : source.exportExactNumbers && field.type === "number" && value != null ? String(value) : this.formatValue(field, value));
+        }
       }
       if (includeDataId) {
         const dataId = String(row[keyField] ?? "");

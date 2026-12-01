@@ -13,7 +13,7 @@
 |有BOM品号数 existingBomItemCount|不同品号统一状态Y数量|数字0位，默认0|
 |无BOM品号数 missingBomItemCount|不同品号统一状态N数量，含暂未核验|数字0位，默认0；需结合同步状态|
 |未核验品号数 unmatchedBomItemCount|N且任一来源无成功代次/失败/过期的品号数（N子集）|数字0位，默认0，不作为第三种BOM状态|
-|BOM完成率 completionRate|Y/全部不同品号×100，空组null|数字百分比2位|
+|BOM完成率 completionRate|Y/全部不同品号×100，空组null|数字百分比2位；Excel以真实比例数值和`0.00%`格式导出，空值留白|
 |订单BOM完成情况 orderBomStatus|全部Y为全部完成，其余未全部完成|文本只读，不提供第三状态|
 |同步状态 sourceSyncStatus|三来源独立最后成功日期/正常异常过期说明|文本必有，不推送消息|
 

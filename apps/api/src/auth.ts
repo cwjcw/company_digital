@@ -118,9 +118,9 @@ export class AuthService {
           ...(matrix.update && operation.update && field.editable ? [`${resource}:${field.key}:update`] : [])
       ]);
     });
-    // The BOM report is read-only and follows the platform's shared export flow.
-    // Existing preset groups predate this capability, so derive its narrow
-    // resource-specific export grant while preserving their stored read grant.
+    // BOM source data remains read-only; the explicitly editable allocation date
+    // receives field-scoped update grants through the normal preset/custom rules.
+    // Existing preset groups predate shared export, so retain its narrow grant.
     const presetResourceOperationPermissions = effectivePermissionGroups.flatMap((role) => {
       const resource = role.permissionGroupResource;
       const groupType = role.permissionGroupType;

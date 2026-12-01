@@ -8,7 +8,7 @@ export type RdOrderBomView = typeof rdOrderBomViews[number];
 
 export const rdOrderBomDetailColumns = [
   ["divisionId", "承接事业部"], ["orderNumber", "订单号"], ["itemCode", "品号"], ["itemName", "品名"],
-  ["orderDate", "下单日期"], ["allocationDate", "分配日期"], ["customerDueDate", "客户交期"],
+  ["orderDate", "下单日期"], ["rdExpectedDate", "研发预计日期"], ["allocationDate", "分配日期"], ["customerDueDate", "客户交期"],
   ["initialBomStatus", "下单时BOM状态"], ["bomStatus", "BOM状态"], ["bomSources", "BOM来源系统"],
   ["bomApprovalDate", "BOM审核日期"], ["bomWaitingDays", "BOM等待天数"]
 ] as const;
@@ -33,6 +33,7 @@ export const rdOrderBomReportFields: TablePermissionFieldDefinition[] = [
   { key: "itemCode", label: "品号", type: "text", editable: false },
   { key: "itemName", label: "品名", type: "text", editable: false },
   { key: "orderDate", label: "下单日期", type: "date", editable: false },
+  { key: "rdExpectedDate", label: "研发预计日期", type: "date", editable: true },
   { key: "allocationDate", label: "分配日期", type: "date", editable: false },
   { key: "customerDueDate", label: "客户交期", type: "date", editable: false },
   { key: "initialBomStatus", label: "下单时BOM状态", type: "dictionary", editable: false, options: [{ value: "Y", label: "Y" }, { value: "N", label: "N" }] },
@@ -50,8 +51,8 @@ export const rdOrderBomReportFields: TablePermissionFieldDefinition[] = [
   { key: "existingBomItemCount", label: "已有BOM品号数量", type: "number", editable: false },
   { key: "missingBomItemCount", label: "无BOM品号数量", type: "number", editable: false },
   { key: "unmatchedBomItemCount", label: "未核验数量", type: "number", editable: false },
-  { key: "completionRate", label: "BOM完成率", type: "number", editable: false },
-  { key: "initialBomCompletionRate", label: "下单时BOM完成率", type: "number", editable: false, format: "percentage", percentageScale: "percent" },
+  { key: "completionRate", label: "BOM完成率", type: "number", editable: false, format: "percentage", percentageScale: "percent", excelFormat: "percentage" },
+  { key: "initialBomCompletionRate", label: "下单时BOM完成率", type: "number", editable: false, format: "percentage", percentageScale: "percent", excelFormat: "percentage" },
   { key: "orderBomStatus", label: "订单BOM状态", type: "text", editable: false },
   { key: "orderCount", label: "订单数量", type: "number", editable: false },
   { key: "averageBomWaitingDays", label: "平均BOM等待天数", type: "number", editable: false }
