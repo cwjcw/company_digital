@@ -26,6 +26,7 @@
     "db:migrate:rd-bom-report": "pnpm build && node dist/migrate-rd-bom-report.js",
     "db:migrate:abnormal-cost-p0": "pnpm build && node dist/migrate-abnormal-cost-p0.js",
     "db:migrate:rd-expected-bom-date": "pnpm build && node dist/migrate-rd-expected-bom-date.js",
+    "db:migrate:rd-bom-bulk-maintenance": "pnpm build && node dist/migrate-rd-expected-bom-bulk-maintenance.js",
     "db:migrate:rd-bom-index": "pnpm build && node dist/migrate-rd-bom-master-index.js",
     "db:migrate:mps-demand-identity-transfer:preflight": "pnpm build && node dist/migrate-mps-audited-demand-identity-transfer.js --preflight",
     "db:migrate:mps-demand-identity-transfer": "pnpm build && node dist/migrate-mps-audited-demand-identity-transfer.js --execute",

@@ -371,6 +371,8 @@ export type KdosDataTableProps<RecordType extends DataRecord> = Omit<TableProps<
   selectable?: boolean;
   /** Optional actions that consume the table's stable, cross-page selection. */
   selectionActions?: (selection: KdosTableSelection<RecordType>) => ReactNode;
+  /** Actions that need the current filter/view snapshot and may be available with no selection. */
+  toolbarActions?: (selection: KdosTableSelection<RecordType>) => ReactNode;
   /** Optional per-row business actions; callers must gate visibility by permission and APIs must recheck authorization. */
   rowActions?: (record: RecordType) => ReactNode;
   /** Standard destructive action: select records, use the top toolbar, confirm, then call formal application APIs. */
@@ -410,6 +412,7 @@ export type KdosTableSelection<RecordType extends DataRecord> = {
   canEdit: boolean;
   clearSelection: () => void;
   replaceSelection: (rows: RecordType[]) => void;
+  query: { search: string; filterGroup: AdvancedFilterGroup; sortField?: string; sortOrder?: "asc" | "desc"; context?: Record<string, unknown> };
 };
 
 export type KdosTableDeleteFailure = { key: Key; reason: string };
@@ -463,7 +466,7 @@ function recordKey<RecordType extends DataRecord>(row: RecordType, rowKey: Table
 export function KdosDataTable<RecordType extends DataRecord>({
   resource, columns, dataSource, systemFields = true, toolbar, permissionButtonLabel, searchPlaceholder = "搜索当前表格", searchValue, onSearchValueChange, shellClassName, className, density = "compact", editable = false, simple = false, viewKey, exportFilename, exportWorkflow = "STANDARD",
   advancedFilterFields, initialSort,
-  filterFields, onFilterGroupChange, printContext, quickSearch = true, advancedFilterSection, contextFilterGroup, selectable, selectionActions, deleteAction, rowActions, onRecordDoubleClick,
+  filterFields, onFilterGroupChange, printContext, quickSearch = true, advancedFilterSection, contextFilterGroup, selectable, selectionActions, toolbarActions, deleteAction, rowActions, onRecordDoubleClick,
   internalVerticalScroll = false,
   pagination, scroll, serverData, ...tableProps
 }: KdosDataTableProps<RecordType>) {
@@ -919,7 +922,8 @@ export function KdosDataTable<RecordType extends DataRecord>({
     editing: editing && canEdit,
     canEdit,
     clearSelection,
-    replaceSelection
+    replaceSelection,
+    query: { search, filterGroup: effectiveFilterGroup, ...(sortField ? { sortField } : {}), ...(sortOrder ? { sortOrder: sortOrder === "descend" ? "desc" as const : "asc" as const } : {}), ...(printContext ? { context: printContext } : {}) }
   };
   const selectedRows = selectionState.selectedRows;
   const selectedRowsResolved = selectedRows.length === selectedRowKeys.length;
@@ -1090,6 +1094,7 @@ export function KdosDataTable<RecordType extends DataRecord>({
         </Tooltip>}
         {editing && canEdit && <Tag color="processing" title="文本、数字字段在失焦/回车/Tab 时保存；选择类字段选择后保存">编辑模式 · 修改后自动保存</Tag>}
         {toolbar}
+        {toolbarActions?.(selectionState)}
       </Space>
       <Space wrap>
         {quickSearch && <KdosTableQuickSearch search={search} onSearchChange={setSearch} searchPlaceholder={searchPlaceholder} />}

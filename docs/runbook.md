@@ -265,3 +265,7 @@ P0仅改变异常费用提报与责任判定及其基础资料，不改变ERP抽
 ## 订单BOM明细二级视图（2026-12-02）
 
 仍使用`rd-order-bom-report`和明细个人配置`rd-bom-detail`。`context.view=detail`配合`detailView=all|completed|in-hand`，服务端按最终生效状态限制全部查询/候选/Excel/打印；缺省all，非明细不使用其他detailView。此次BOM本身无Migration、权限资源或同步变更；回退应用不重置个人配置和研发预计日期。与已获用户明确授权的异常费用P0合并发布时，仅P0使用上节独立Migration141入口，不能运行其他pending迁移。生产验证以真实Chrome三视图数量关系、Y/N、编辑读取取消、共享配置恢复及实际Excel回读为准，汇总百分比回归仍须通过。
+
+## 订单BOM明细批量维护及Excel更新（Migration 1796180752904）
+
+此发布仅为`rd_allocation_bom_state`增加研发预计日期专属乐观锁版本，并增加租户隔离的模板/导入预览暂存表；不改BOM来源、订单分配、ERP同步、状态字段、既有权限组授权或标准工序。执行前按本runbook备份并通过`verify:release`的main祖先门禁。使用唯一入口`pnpm --filter @tracker/api db:migrate:rd-bom-bulk-maintenance`（部署镜像内为`node dist/migrate-rd-expected-bom-bulk-maintenance.js`），只运行`1796180752904-RdExpectedBomBulkMaintenance`；不得使用通用pending迁移。入口会拒绝前置表/列缺失及迁移账本与结构不一致，异常时停止核对，不手改账本。迁移完成后部署API/Web，验证健康状态、版本SHA、三个明细视图、权限隐藏/403、模板下载和导入预览/取消；生产浏览器验收只读，不确认导入、不执行批量或单条日期写入。回退应用时保留版本列、预览暂存、日期和审计，不执行down或恢复备份覆盖发布后的业务数据。

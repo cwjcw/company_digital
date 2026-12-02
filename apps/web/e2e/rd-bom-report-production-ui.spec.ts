@@ -67,6 +67,31 @@ test('production administrator receives row capability and opens/cancels the sta
  console.log(JSON.stringify(evidence));
 });
 
+test('production selected-row update template previews then cancels without any business write',async({page})=>{
+ test.skip(!password,'Requires runtime KNP_E2E_PASSWORD');test.setTimeout(120000);
+ let dateWrites=0,confirmWrites=0;page.on('request',request=>{
+  if(request.url().includes('/rd-expected-date')&&request.method()!=='GET')dateWrites++;
+  if(request.url().includes('/maintenance/import-confirm')&&request.method()==='POST')confirmWrites++;
+ });
+ await login(page);await page.goto('/rd/bom-report');
+ const table=page.locator('.ant-table').first();await expect(table.locator('tbody tr.ant-table-row').first()).toBeVisible();
+ await table.locator('tbody tr.ant-table-row').first().locator('input[type="checkbox"]').check();
+ const [download]=await Promise.all([page.waitForEvent('download'),page.getByRole('button',{name:'下载导入模板',exact:true}).click()]);
+ const downloadPath=await download.path();expect(downloadPath).not.toBeNull();
+ const book=new ExcelJS.Workbook();await book.xlsx.readFile(downloadPath!);const sheet=book.worksheets[0]!;
+ expect(sheet.getRow(1).values).toEqual([undefined,'记录ID','版本','研发预计日期']);expect(sheet.rowCount).toBe(2);
+ const allocationId=String(sheet.getCell('A2').text),version=Number(sheet.getCell('B2').text);
+ expect(allocationId).toMatch(/^[0-9a-f-]{36}$/i);expect(version).toBeGreaterThan(0);
+ const before=await readAuthenticated(page,`/api/v1/rd/reports/order-bom/${encodeURIComponent(allocationId)}/rd-expected-date`);
+ const fileInput=page.locator('input[type="file"]').last();await fileInput.setInputFiles({name:'selected-row-update.xlsx',mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',buffer:readFileSync(downloadPath!)});
+ const preview=page.getByRole('dialog',{name:'导入预览'});await expect(preview).toBeVisible();await expect(preview.getByText(/上传记录数\s*1，成功匹配\s*1/)).toBeVisible();
+ await preview.getByRole('button',{name:/取消/}).click();await expect(preview).not.toBeVisible();
+ const after=await readAuthenticated(page,`/api/v1/rd/reports/order-bom/${encodeURIComponent(allocationId)}/rd-expected-date`);
+ expect(after).toMatchObject({allocationId,rdExpectedDate:before.rdExpectedDate,version:before.version});expect(dateWrites).toBe(0);expect(confirmWrites).toBe(0);
+ const evidence={selectedTemplateRows:1,validIdentityMetadata:true,previewOpened:true,cancelPreservedDate:true,dateWrites,confirmWrites};
+ mkdirSync(evidenceDir,{recursive:true,mode:0o700});writeFileSync(resolve(evidenceDir,'bulk-template-preview.json'),JSON.stringify(evidence,null,2),{mode:0o600});console.log(JSON.stringify(evidence));
+});
+
 test('production summary downloads retain numeric percentage cells and source-status display preferences',async({page})=>{
  test.skip(!password,'Requires runtime KNP_E2E_PASSWORD');test.setTimeout(120000);
  await login(page);await page.goto('/rd/bom-report');

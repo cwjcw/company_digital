@@ -5,6 +5,7 @@ import { RdBomMasterIndex1722920127000 } from '../../migrations/1722920127000-Rd
 import { RdTplusBomIndex1722920135000 } from '../../migrations/1722920135000-RdTplusBomIndex';
 import { RdAllocationBomTracking1722920138000 } from '../../migrations/1722920138000-RdAllocationBomTracking';
 import { RdExpectedBomDate1722920140000 } from '../../migrations/1722920140000-RdExpectedBomDate';
+import { RdExpectedBomBulkMaintenance1796180752904 } from '../../migrations/1796180752904-RdExpectedBomBulkMaintenance';
 import { RdAllocationBomService, allocationBomGate } from './rd-allocation-bom.service';
 import { RdOrderBomReportQueryService } from './rd-order-bom-report.query.service';
 import { UnifiedBomQueryService } from './unified-bom.query.service';
@@ -49,12 +50,14 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
     allocated_quantity numeric,expected_shipping_date date,created_at timestamptz NOT NULL DEFAULT now(),updated_at timestamptz DEFAULT now(),
     UNIQUE(tenant_id,id));
     CREATE TABLE audit_logs(tenant_id varchar(64),actor_id uuid,actor_name text,resource text,record_id text,action text,before_json jsonb,after_json jsonb,request_id text,source text,created_by uuid,updated_by uuid,created_at timestamptz DEFAULT now());
+    CREATE TABLE users(id uuid PRIMARY KEY);
+    CREATE TABLE idempotency_keys(key varchar PRIMARY KEY,request_hash varchar NOT NULL,response_json jsonb NOT NULL);
     CREATE TABLE organization_units(id uuid PRIMARY KEY,name text);`);
   for(const id of [historical,unknown,late])await db.query(`INSERT INTO mps_order_allocations(id,tenant_id,division_id,order_number,item_code,order_date,order_status,created_at) VALUES($1,$2,$3,'OLD','OLD-Y','2026-11-20','已审核','2026-11-20T05:00:00Z')`,[id,tenant,division]);
   await db.query(`INSERT INTO audit_logs(tenant_id,resource,record_id,action,after_json)VALUES($1,'mps-order-allocations',$2,'mps-order-allocations.import_created',$3::jsonb)`,[tenant,historical,JSON.stringify({divisionId:division})]);
   await db.query(`INSERT INTO audit_logs(tenant_id,resource,record_id,action,before_json,after_json,created_at)VALUES($1,'mps-order-allocations',$2,'mps-order-allocations.updated','{"divisionId":null}',$3::jsonb,'2026-11-21T16:10:00Z')`,[tenant,late,JSON.stringify({divisionId:division})]);
   const r=db.createQueryRunner();await r.connect();await r.startTransaction();
-  try{await new RdBomMasterIndex1722920127000().up(r);await new RdTplusBomIndex1722920135000().up(r);await new RdAllocationBomTracking1722920138000().up(r);await new RdExpectedBomDate1722920140000().up(r);await r.commitTransaction();}catch(e){await r.rollbackTransaction();throw e;}finally{await r.release();}
+  try{await new RdBomMasterIndex1722920127000().up(r);await new RdTplusBomIndex1722920135000().up(r);await new RdAllocationBomTracking1722920138000().up(r);await new RdExpectedBomDate1722920140000().up(r);await new RdExpectedBomBulkMaintenance1796180752904().up(r);await r.commitTransaction();}catch(e){await r.rollbackTransaction();throw e;}finally{await r.release();}
   await db.query(`INSERT INTO rd_bom_sync_state(tenant_id,active_generation,last_status,last_success_at)VALUES($1,$2,'SUCCESS',now())`,[tenant,gen]);
   for(const source of ['tplus-kejia','tplus-kainan'])await db.query(`INSERT INTO rd_tplus_bom_sync_state(tenant_id,source,source_database,active_generation,report_enabled,last_status,last_success_at)VALUES($1,$2,'synthetic',$3,true,'SUCCESS',now())`,[tenant,source,gen]);
   service=new RdAllocationBomService(db,new UnifiedBomQueryService(db));
@@ -70,16 +73,69 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
   const reports=new RdOrderBomReportQueryService(db,{register:jest.fn()} as any,{} as any);
   const actor:any={tenantId:tenant,userId:'22222222-2222-4222-8222-222222222222',username:'synthetic-admin',permissions:['*'],isSystemAdmin:true,moduleAdminCodes:[],tableDataScopes:[],requestId:'expected-date-test',source:'api'};
   try{
-   expect(await reports.getExpectedDate(first,actor)).toEqual({allocationId:first,rdExpectedDate:null});
-   const firstSave=await reports.updateExpectedDate(first,{expectedDate:null,rdExpectedDate:'2026-12-20'},actor);
-   expect({firstSave,persisted:(await state(first)).rd_expected_date}).toEqual({firstSave:{allocationId:first,rdExpectedDate:'2026-12-20'},persisted:'2026-12-20'});
-   await expect(reports.updateExpectedDate(first,{expectedDate:'2026-12-20',rdExpectedDate:'2026-12-21'},actor)).resolves.toEqual({allocationId:first,rdExpectedDate:'2026-12-21'});
-   await expect(reports.updateExpectedDate(first,{expectedDate:'2026-12-21',rdExpectedDate:null},actor)).resolves.toEqual({allocationId:first,rdExpectedDate:null});
-   await expect(reports.updateExpectedDate(first,{expectedDate:null,rdExpectedDate:'2026-12-22'},actor)).resolves.toEqual({allocationId:first,rdExpectedDate:'2026-12-22'});
+   await db.query('INSERT INTO users(id) VALUES($1) ON CONFLICT DO NOTHING',[actor.userId]);
+   expect(await reports.getExpectedDate(first,actor)).toEqual({allocationId:first,rdExpectedDate:null,version:1});
+   const firstSave=await reports.updateExpectedDate(first,{expectedVersion:Number((await state(first)).rd_expected_date_version),rdExpectedDate:'2026-12-20'},actor);
+   expect({firstSave,persisted:(await state(first)).rd_expected_date}).toEqual({firstSave:{allocationId:first,rdExpectedDate:'2026-12-20',version:2},persisted:'2026-12-20'});
+   await expect(reports.updateExpectedDate(first,{expectedVersion:Number((await state(first)).rd_expected_date_version),rdExpectedDate:'2026-12-21'},actor)).resolves.toMatchObject({allocationId:first,rdExpectedDate:'2026-12-21'});
+   await expect(reports.updateExpectedDate(first,{expectedVersion:Number((await state(first)).rd_expected_date_version),rdExpectedDate:null},actor)).resolves.toMatchObject({allocationId:first,rdExpectedDate:null});
+   await expect(reports.updateExpectedDate(first,{expectedVersion:Number((await state(first)).rd_expected_date_version),rdExpectedDate:'2026-12-22'},actor)).resolves.toMatchObject({allocationId:first,rdExpectedDate:'2026-12-22'});
    expect((await state(first)).rd_expected_date).toBe('2026-12-22');
    expect((await state(second)).rd_expected_date).toBeNull();
-   expect(await reports.getExpectedDate(first,actor)).toEqual({allocationId:first,rdExpectedDate:'2026-12-22'});
+   expect(await reports.getExpectedDate(first,actor)).toEqual({allocationId:first,rdExpectedDate:'2026-12-22',version:5});
   }finally{
+   await db.query('DELETE FROM rd_allocation_bom_history WHERE tenant_id=$1 AND allocation_id=ANY($2::uuid[])',[tenant,[first,second]]);
+   await db.query('DELETE FROM rd_allocation_bom_state WHERE tenant_id=$1 AND allocation_id=ANY($2::uuid[])',[tenant,[first,second]]);
+   await db.query('DELETE FROM mps_order_allocations WHERE tenant_id=$1 AND id=ANY($2::uuid[])',[tenant,[first,second]]);
+  }
+ });
+ it('generates an existing-record template and previews/confirms date, blank and explicit-clear semantics idempotently',async()=>{
+  const update=await add('BULK-UPDATE'),clear=await add('BULK-CLEAR'),blank=await add('BULK-BLANK');
+  const userId='22222222-2222-4222-8222-222222222222';await db.query('INSERT INTO users(id) VALUES($1) ON CONFLICT DO NOTHING',[userId]);
+  await db.query("UPDATE rd_allocation_bom_state SET rd_expected_date='2026-12-22' WHERE tenant_id=$1 AND allocation_id=$2",[tenant,clear]);
+  await db.query("UPDATE rd_allocation_bom_state SET rd_expected_date='2026-12-23' WHERE tenant_id=$1 AND allocation_id=$2",[tenant,blank]);
+  const reports=new RdOrderBomReportQueryService(db,{register:jest.fn()} as any,{} as any,{read:async()=>({enabled:true,match:()=>({status:'HAS_BOM',approvalDate:null,bomVerified:true}),syncText:'synthetic',warning:null})} as any);
+  const actor:any={tenantId:tenant,userId,username:'synthetic-admin',permissions:['*'],isSystemAdmin:true,moduleAdminCodes:[],tableDataScopes:[],requestId:'bulk-maintenance-test',source:'api'};
+  const exportBook=async(search:string,selectedIds?:string[])=>{const bytes=await reports.updateTemplate({context:{view:'detail',detailView:'all'},search,...(selectedIds?{selectedIds}:{})},actor);const book=new ExcelJS.Workbook();await book.xlsx.load(bytes as never);return book;};
+  const upload=async(book:ExcelJS.Workbook,search:string)=>reports.previewUpdateImport(Buffer.from(await book.xlsx.writeBuffer()),{context:{view:'detail',detailView:'all'},search},actor);
+  try{
+   await expect(reports.previewUpdateImport(Buffer.from([0x88,0x7d,0x1c,0xe4]),{context:{view:'detail',detailView:'all'}},actor)).rejects.toThrow('该文件被加密,请解密后再导入.');
+   const updateBook=await exportBook('BULK-UPDATE');expect(updateBook.worksheets[0]!.getRow(1).values).toEqual([undefined,'记录ID','版本','研发预计日期']);
+   const tamperedId=await exportBook('BULK-UPDATE');tamperedId.worksheets[0]!.getCell('A2').value=randomUUID();
+   const tamperedIdPreview=await upload(tamperedId,'BULK-UPDATE');expect(tamperedIdPreview.previewId).toBeNull();expect(tamperedIdPreview.errors.some((row:any)=>row.reason.includes('身份列'))).toBe(true);
+   const tamperedVersion=await exportBook('BULK-UPDATE');tamperedVersion.worksheets[0]!.getCell('B2').value=99;
+   const tamperedVersionPreview=await upload(tamperedVersion,'BULK-UPDATE');expect(tamperedVersionPreview.previewId).toBeNull();expect(tamperedVersionPreview.errors.some((row:any)=>row.reason.includes('身份列'))).toBe(true);
+   updateBook.worksheets[0]!.getCell('C2').value='2026-12-25';const preview=await upload(updateBook,'BULK-UPDATE');
+   expect(preview).toMatchObject({matchedCount:1,counts:{updated:1,unchanged:0,errors:0,conflicts:0}});expect((await state(update)).rd_expected_date).toBeNull();
+   await expect(reports.confirmUpdateImport(preview.previewId!,actor)).resolves.toMatchObject({created:0,updated:1,unchanged:0,total:1});expect(await state(update)).toMatchObject({rd_expected_date:'2026-12-25',rd_expected_date_version:2});
+   await expect(reports.confirmUpdateImport(preview.previewId!,actor)).resolves.toMatchObject({updated:1,repeated:true});
+   const clearBook=await exportBook('BULK-CLEAR',[clear]);clearBook.worksheets[0]!.getCell('C2').value='【清空】';const clearPreview=await upload(clearBook,'BULK-CLEAR');
+   expect(clearPreview.counts).toMatchObject({updated:1,errors:0});await reports.confirmUpdateImport(clearPreview.previewId!,actor);expect(await state(clear)).toMatchObject({rd_expected_date:null,rd_expected_date_version:2});
+   const blankBook=await exportBook('BULK-BLANK');blankBook.worksheets[0]!.getCell('C2').value=null;const blankPreview=await upload(blankBook,'BULK-BLANK');
+   expect(blankPreview.counts).toMatchObject({updated:0,unchanged:1,errors:0});await reports.confirmUpdateImport(blankPreview.previewId!,actor);expect(await state(blank)).toMatchObject({rd_expected_date:'2026-12-23',rd_expected_date_version:1});
+  }finally{
+   await db.query('DELETE FROM rd_bom_expected_date_import_previews WHERE tenant_id=$1 AND user_id=$2',[tenant,userId]);
+   await db.query('DELETE FROM audit_logs WHERE tenant_id=$1 AND record_id=ANY($2::text[])',[tenant,[update,clear,blank]]);
+   await db.query('DELETE FROM rd_allocation_bom_history WHERE tenant_id=$1 AND allocation_id=ANY($2::uuid[])',[tenant,[update,clear,blank]]);
+   await db.query('DELETE FROM rd_allocation_bom_state WHERE tenant_id=$1 AND allocation_id=ANY($2::uuid[])',[tenant,[update,clear,blank]]);
+   await db.query('DELETE FROM mps_order_allocations WHERE tenant_id=$1 AND id=ANY($2::uuid[])',[tenant,[update,clear,blank]]);
+  }
+ });
+ it('batch-updates selected stable IDs with per-record versions, partial failures, audit and retry idempotency',async()=>{
+  const first=await add('BATCH-ONE'),second=await add('BATCH-TWO'),userId='22222222-2222-4222-8222-222222222222',key=randomUUID();
+  await db.query('INSERT INTO users(id) VALUES($1) ON CONFLICT DO NOTHING',[userId]);
+  const reports=new RdOrderBomReportQueryService(db,{register:jest.fn()} as any,{} as any),actor:any={tenantId:tenant,userId,username:'synthetic-admin',permissions:['*'],isSystemAdmin:true,moduleAdminCodes:[],tableDataScopes:[],requestId:'batch-test',source:'web'};
+  try{
+   const result=await reports.batchUpdateExpectedDates({records:[{id:first,expectedVersion:1},{id:second,expectedVersion:99}],rdExpectedDate:'2026-12-26',idempotencyKey:key},actor);
+   expect(result).toMatchObject({succeeded:1,unchanged:0,failed:1});expect(result.items.find((item:any)=>item.id===second)).toMatchObject({success:false,reason:expect.stringContaining('版本')});
+   expect(await state(first)).toMatchObject({rd_expected_date:'2026-12-26',rd_expected_date_version:2});expect((await state(second)).rd_expected_date).toBeNull();
+   await expect(reports.batchUpdateExpectedDates({records:[{id:first,expectedVersion:1},{id:second,expectedVersion:99}],rdExpectedDate:'2026-12-26',idempotencyKey:key},actor)).resolves.toMatchObject({succeeded:1,failed:1,repeated:true});
+   await expect(reports.batchUpdateExpectedDates({records:[{id:first,expectedVersion:1}],rdExpectedDate:null,idempotencyKey:key},actor)).rejects.toThrow('幂等键');
+   expect((await db.query("SELECT count(*)::int count FROM audit_logs WHERE tenant_id=$1 AND action='rd.order-bom.expected-date.batch-updated'",[tenant]))[0].count).toBe(1);
+  }finally{
+   await db.query("DELETE FROM audit_logs WHERE tenant_id=$1 AND action='rd.order-bom.expected-date.batch-updated' AND after_json->>'batchId'=$2",[tenant,key]);
+   await db.query("DELETE FROM idempotency_keys WHERE key=$1",[JSON.stringify(['rd-bom-date-batch',tenant,userId,key])]);
+   await db.query('DELETE FROM audit_logs WHERE tenant_id=$1 AND record_id=ANY($2::text[])',[tenant,[first,second]]);
    await db.query('DELETE FROM rd_allocation_bom_history WHERE tenant_id=$1 AND allocation_id=ANY($2::uuid[])',[tenant,[first,second]]);
    await db.query('DELETE FROM rd_allocation_bom_state WHERE tenant_id=$1 AND allocation_id=ANY($2::uuid[])',[tenant,[first,second]]);
    await db.query('DELETE FROM mps_order_allocations WHERE tenant_id=$1 AND id=ANY($2::uuid[])',[tenant,[first,second]]);
@@ -92,7 +148,7 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
   reports.onModuleInit();
   const controller=new TableFilterController({} as never,registry,{} as never,db);
   const userId=randomUUID(),base:any={tenantId:tenant,userId,sub:userId,username:'synthetic',permissions:['rd-order-bom-report:*:read','rd-order-bom-report:*:update','rd-order-bom-report:rdExpectedDate:read','rd-order-bom-report:rdExpectedDate:update'],tableDataScopes:[{resource:'rd-order-bom-report',scope:'ALL',actions:['read']},{resource:'rd-order-bom-report',scope:'CUSTOM',actions:['update'],rules:[{fieldKey:'divisionId',operator:'EQ',value:division}]}]};
-  const page=async(actor:any)=>(await controller.rows({resource:'rd-order-bom-report',context:JSON.stringify({view:'detail'}),search:'CAPABILITY-'},{user:actor} as never)).rows;
+  const page=async(actor:any)=>(await controller.rows({resource:'rd-order-bom-report',context:JSON.stringify({view:'detail'})},{user:actor} as never)).rows;
   const originalTenant=runtimeEnv.KDOS_DEFAULT_TENANT_CODE;runtimeEnv.KDOS_DEFAULT_TENANT_CODE=tenant;
   try{
    await db.query('UPDATE mps_order_allocations SET division_id=$2 WHERE id=$1',[other,randomUUID()]);
@@ -104,16 +160,16 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
     expect(rows.find(row=>row.id===other)?.canEditExpectedDate).toBe(actor===base?false:true);
     if(actor===base)expect(rows[0]).not.toHaveProperty('itemCode');
     const nextDate=['2026-12-20','2026-12-21','2026-12-22'][index];
-    await expect(reports.updateExpectedDate(own,{expectedDate:(await state(own)).rd_expected_date,rdExpectedDate:nextDate},{...actor,requestId:'capability-write'})).resolves.toMatchObject({rdExpectedDate:nextDate});
+    await expect(reports.updateExpectedDate(own,{expectedVersion:Number((await state(own)).rd_expected_date_version),rdExpectedDate:nextDate},{...actor,requestId:'capability-write'})).resolves.toMatchObject({rdExpectedDate:nextDate});
    }
    const readOnly={...base,permissions:base.permissions.filter((p:string)=>!p.endsWith(':update'))};
    expect((await page(readOnly)).every(row=>row.canEditExpectedDate===false)).toBe(true);
-   await expect(reports.updateExpectedDate(own,{expectedDate:'2026-12-20',rdExpectedDate:null},readOnly)).rejects.toThrow('编辑权限');
-   await expect(reports.updateExpectedDate(other,{expectedDate:null,rdExpectedDate:'2026-12-20'},base)).rejects.toThrow('不在当前数据范围');
+   await expect(reports.updateExpectedDate(own,{expectedVersion:1,rdExpectedDate:null},readOnly)).rejects.toThrow('维护权限');
+   await expect(reports.updateExpectedDate(other,{expectedVersion:1,rdExpectedDate:'2026-12-20'},base)).rejects.toThrow('不在当前数据范围');
    const admin={...base,isSystemAdmin:true};
    await expect(reports.getExpectedDate(missing,admin)).rejects.toThrow('不存在');
-   await expect(reports.updateExpectedDate(missing,{expectedDate:null,rdExpectedDate:'2026-12-20'},admin)).rejects.toThrow('不存在');
-   await expect(reports.updateExpectedDate(own,{expectedDate:null,rdExpectedDate:null},base)).rejects.toThrow('已被其他操作修改');
+   await expect(reports.updateExpectedDate(missing,{expectedVersion:1,rdExpectedDate:'2026-12-20'},admin)).rejects.toThrow('不存在');
+   await expect(reports.updateExpectedDate(own,{expectedVersion:999,rdExpectedDate:null},base)).rejects.toThrow('版本已变化');
   }finally{
    if(originalTenant===undefined)delete runtimeEnv.KDOS_DEFAULT_TENANT_CODE;else runtimeEnv.KDOS_DEFAULT_TENANT_CODE=originalTenant;
    await db.query('DELETE FROM rd_allocation_bom_history WHERE tenant_id=$1 AND allocation_id=ANY($2::uuid[])',[tenant,ids]);
@@ -142,8 +198,10 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
     const sheet=book.worksheets[0];expect(sheet.rowCount).toBeGreaterThan(1);for(let n=2;n<=sheet.rowCount;n++)expect(sheet.getCell(n,1).text).toBe(status);
     const print=await printing.render('rd-order-bom-report',{context,rangeType:'FILTERED',search:'VIEW-',columnKeys:['bomStatus']},actor);expect(print.rows).toHaveLength(1);expect(print.rows.every(row=>row.bomStatus===status)).toBe(true);
    }
+   const selectedBook=new ExcelJS.Workbook(),selectedBytes=await printing.exportXlsx('rd-order-bom-report',{context:{view:'detail',detailView:'all'},rangeType:'SELECTED',selectedIds:[no],columnKeys:['itemCode']},actor);
+   await selectedBook.xlsx.load(selectedBytes as never);expect(selectedBook.worksheets[0]!.rowCount).toBe(2);expect(selectedBook.worksheets[0]!.getCell('A2').text).toBe('VIEW-N');
    await expect(printing.exportXlsx('rd-order-bom-report',{context:{view:'detail',detailView:'completed'},rangeType:'SELECTED',selectedIds:[no],columnKeys:['bomStatus']},actor)).rejects.toThrow('超出当前可导出范围');
-   await reports.updateExpectedDate(no,{expectedDate:null,rdExpectedDate:'2026-12-20'},actor);
+   await reports.updateExpectedDate(no,{expectedVersion:Number((await state(no)).rd_expected_date_version),rdExpectedDate:'2026-12-20'},actor);
    expect((await controller.rows(query('all'),request)).rows.find(row=>row.id===no)?.rdExpectedDate).toBe('2026-12-20');
    await db.query("UPDATE rd_allocation_bom_state SET current_bom_status='Y' WHERE tenant_id=$1 AND allocation_id=$2",[tenant,no]);
    expect((await controller.rows(query('in-hand'),request)).total).toBe(0);expect((await controller.rows(query('completed'),request)).total).toBe(2);
@@ -252,7 +310,7 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
    await r.query('CREATE SCHEMA empty_migration');await r.query('SET LOCAL search_path=empty_migration,public');
    await r.query('CREATE TABLE empty_migration.mps_order_allocations (LIKE public.mps_order_allocations INCLUDING ALL)');
    await r.query('CREATE TABLE empty_migration.audit_logs (LIKE public.audit_logs INCLUDING ALL)');
-   await new RdBomMasterIndex1722920127000().up(r);await new RdTplusBomIndex1722920135000().up(r);await new RdAllocationBomTracking1722920138000().up(r);await new RdExpectedBomDate1722920140000().up(r);
+   await new RdBomMasterIndex1722920127000().up(r);await new RdTplusBomIndex1722920135000().up(r);await new RdAllocationBomTracking1722920138000().up(r);await new RdExpectedBomDate1722920140000().up(r);await new RdExpectedBomBulkMaintenance1796180752904().up(r);
    expect((await r.query('SELECT count(*)::int n FROM empty_migration.rd_allocation_bom_state'))[0].n).toBe(0);
   } finally {await r.rollbackTransaction();await r.release();}
  });

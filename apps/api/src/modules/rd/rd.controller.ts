@@ -1,6 +1,7 @@
-import { Body, Controller, Get, Headers, Param, Patch, Post, Query, Req, UnauthorizedException, UseGuards } from "@nestjs/common";
+import { Body, Controller, Get, Headers, Param, Patch, Post, Query, Req, Res, UnauthorizedException, UploadedFile, UseGuards, UseInterceptors } from "@nestjs/common";
+import { FileInterceptor } from "@nestjs/platform-express";
 import { ApiBearerAuth, ApiTags } from "@nestjs/swagger";
-import type { Request } from "express";
+import type { Request, Response } from "express";
 import { AuthGuard } from "../../auth";
 import { RdApplicationService } from "./rd.application.service";
 import { RdQueryService } from "./rd.query.service";
@@ -22,8 +23,21 @@ export class RdController {
   @Get("reports/order-bom/:allocationId/rd-expected-date") getBomExpectedDate(@Param("allocationId") allocationId: string, @Req() request: RdRequest) {
     return this.bomReport.getExpectedDate(allocationId,this.actor(request));
   }
-  @Patch("reports/order-bom/:allocationId/rd-expected-date") updateBomExpectedDate(@Param("allocationId") allocationId: string, @Body() body: { expectedDate?: unknown; rdExpectedDate?: unknown }, @Req() request: RdRequest) {
+  @Patch("reports/order-bom/:allocationId/rd-expected-date") updateBomExpectedDate(@Param("allocationId") allocationId: string, @Body() body: { expectedVersion?: unknown; rdExpectedDate?: unknown }, @Req() request: RdRequest) {
     return this.bomReport.updateExpectedDate(allocationId, body, this.actor(request));
+  }
+  @Patch("reports/order-bom/maintenance/batch") batchUpdateBomExpectedDate(@Body() body: { records?: unknown; rdExpectedDate?: unknown; idempotencyKey?: unknown }, @Req() request: RdRequest) {
+    return this.bomReport.batchUpdateExpectedDates(body,this.actor(request));
+  }
+  @Post("reports/order-bom/maintenance/template") async bomExpectedDateTemplate(@Body() body: Record<string,unknown>, @Req() request: RdRequest, @Res() response: Response) {
+    const file=await this.bomReport.updateTemplate(body,this.actor(request));response.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    response.setHeader('X-Content-Type-Options','nosniff');response.setHeader('Content-Disposition','attachment; filename="rd-order-bom-update-template.xlsx"');response.send(file);
+  }
+  @Post("reports/order-bom/maintenance/import-preview") @UseInterceptors(FileInterceptor("file",{limits:{fileSize:10*1024*1024}})) previewBomExpectedDateImport(@UploadedFile() file:Express.Multer.File|undefined,@Body() body:Record<string,unknown>,@Req() request:RdRequest) {
+    return this.bomReport.previewUpdateImport(file?.buffer??Buffer.alloc(0),body,this.actor(request));
+  }
+  @Post("reports/order-bom/maintenance/import-confirm") confirmBomExpectedDateImport(@Body() body:{previewId?:string},@Req() request:RdRequest) {
+    return this.bomReport.confirmUpdateImport(String(body.previewId??''),this.actor(request));
   }
   @Get("material-duplicates/scans/latest") latestScan(@Req() request: RdRequest) { return this.queries.latestScan(this.actor(request)); }
   @Post("material-duplicates/check") async check(@Body() body: { itemName?: string; specification?: string; limit?: number }, @Req() request: RdRequest) {

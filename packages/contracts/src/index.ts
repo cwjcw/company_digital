@@ -44,7 +44,7 @@ export const tableResourcePermissionActionLabels: Partial<Record<string, Partial
   ...Object.fromEntries([...mpsLifecycleCapabilities, mpsDemandLinkCapability].map(c=>[c.code,{read:`查看${c.label}预览`,update:c.label}])),
   "finance-e10-lines": { update: "刷新E10数据" },
   "pmc-rd-progress": { read: "查看研发进度报表" },
-  "rd-order-bom-report": { read: "查看订单 BOM 报表", update: "编辑研发预计日期" },
+  "rd-order-bom-report": { read: "查看订单 BOM 报表", update: "编辑研发预计日期", batch_update: "批量修改研发预计日期", import: "导入更新研发预计日期" },
   "rd-material-duplicates": {
     read: "一物多码查询",
     update: "一物多码全量计算"
