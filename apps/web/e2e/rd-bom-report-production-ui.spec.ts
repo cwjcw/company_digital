@@ -9,7 +9,7 @@ const username=process.env.KNP_E2E_USERNAME??'admin',password=process.env.KNP_E2
 const require=createRequire(import.meta.url);
 const { rdOrderBomDetailColumns }=require('@kdos/contracts');
 const ExcelJS=require('../../api/node_modules/exceljs');
-const evidenceDir=resolve('../../outputs/rd-bom-capability');
+const evidenceDir=resolve(process.env.KDOS_RD_BOM_EVIDENCE_DIR??'../../outputs/rd-bom-capability');
 async function readAuthenticated(page:Page,path:string){
  return page.evaluate(async path=>{const response=await fetch(path,{headers:{Authorization:`Bearer ${localStorage.getItem('accessToken')}`}});if(!response.ok)throw Error(`Read failed: ${response.status}`);return response.json();},path);
 }
@@ -118,4 +118,47 @@ test('production summary downloads retain numeric percentage cells and source-st
   evidence.push({view,downloaded:true,rows:sheet.rowCount-1,numericCells,blankCells,format:'0.00%',ratiosMatchProductionApi:true,sourceStatusInitiallyVisible:statusVisible,manualShowAvailable:true});
  }
  writeFileSync(resolve(evidenceDir,'excel.json'),JSON.stringify(evidence,null,2),{mode:0o600});console.log(JSON.stringify(evidence));
+});
+
+test('production detail presets share layout/editing and export only the current final BOM status',async({page})=>{
+ test.skip(!password,'Requires runtime KNP_E2E_PASSWORD');test.setTimeout(240000);
+ let pageErrors=0,dateWrites=0;page.on('pageerror',()=>pageErrors++);page.on('request',r=>{if(r.url().includes('/rd-expected-date')&&r.method()!=='GET')dateWrites++;});
+ await login(page);await page.goto('/rd/bom-report');
+ await expect(page.getByRole('radio',{name:'全部',exact:true})).toBeChecked();
+ const prefPath='/api/v1/auth/preferences/table-config',prefQuery='?resource=rd-order-bom-report&viewKey=rd-bom-detail&configType=DISPLAY';
+ await expect(page.getByRole('button',{name:/字段显示/})).toBeEnabled();
+ const original=await readAuthenticated(page,prefPath+prefQuery);
+ const readRows=async(preset:string)=>{const params=new URLSearchParams({resource:'rd-order-bom-report',context:JSON.stringify({view:'detail',detailView:preset}),page:'1',pageSize:'1000'});const rows:Record<string,unknown>[]=[];let total=0;for(let n=1;;n++){params.set('page',String(n));const r=await readAuthenticated(page,`/api/v1/table-filters/rows?${params}`);total=r.total;rows.push(...r.rows);if(rows.length>=total)break;}return {total,rows};};
+ const results:Record<string,{total:number;rows:Record<string,unknown>[]}>= {};
+ const exported=[];
+ try{
+  for(const [label,preset,status] of [['全部','all',null],['已完成','completed','Y'],['在手','in-hand','N']] as const){
+   await page.getByRole('radio',{name:label,exact:true}).locator('..').click();
+   await expect(page.locator('.rd-bom-report-table')).toBeVisible();
+   const data=await readRows(preset);results[preset]=data;
+   if(status)expect(data.rows.every(row=>row.bomStatus===status),'preset final BOM status').toBe(true);
+   expect(data.rows.every(row=>typeof row.canEditExpectedDate==='boolean')).toBe(true);
+   const edit=page.getByRole('button',{name:'编辑',exact:true});
+   if(data.total){await expect(page.locator('.ant-table tbody tr.ant-table-row').first()).toBeVisible();await expect(edit.first()).toBeVisible();const latest=page.waitForResponse(r=>r.url().includes('/rd-expected-date')&&r.request().method()==='GET');await edit.first().click();const detail=await (await latest).json();const modal=page.getByRole('dialog',{name:'编辑研发预计日期'});await expect(modal).toBeVisible();await expect(modal.getByLabel('研发预计日期',{exact:true})).toHaveValue(detail.rdExpectedDate??'');await modal.getByRole('button',{name:/取\s*消/}).click();await expect(modal).not.toBeVisible();}
+   const dl=page.waitForEvent('download'),res=page.waitForResponse(r=>r.url().includes('/table-exports/rd-order-bom-report'));
+   await page.getByRole('button',{name:/导出当前视图/}).click();expect((await res).status()).toBe(200);
+   const file=resolve(evidenceDir,`detail-${preset}.xlsx`);mkdirSync(evidenceDir,{recursive:true,mode:0o700});await (await dl).saveAs(file);chmodSync(file,0o600);const book=new ExcelJS.Workbook();await book.xlsx.load(readFileSync(file));const sheet=book.worksheets[0],head=sheet.getRow(1).values as unknown[];
+   expect(sheet.rowCount-1).toBe(data.total);const statusColumn=head.indexOf('BOM状态');expect(statusColumn).toBeGreaterThan(0);if(status)for(let n=2;n<=sheet.rowCount;n++)expect(sheet.getCell(n,statusColumn).text).toBe(status);
+   expect(head.includes('canEditExpectedDate')).toBe(false);exported.push({preset,rows:sheet.rowCount-1,statusVerified:true});
+  }
+  expect(results.all.total).toBe(results.completed.total+results['in-hand'].total);
+  const done=new Set(results.completed.rows.map(row=>row.id));expect(results['in-hand'].rows.some(row=>done.has(row.id))).toBe(false);
+  // Change only the authorized user's DISPLAY layout; never change order dates.
+  const resizer=page.getByTestId('kdos-column-resizer-orderNumber');await resizer.scrollIntoViewIfNeeded();const box=await resizer.boundingBox();expect(Boolean(box)).toBe(true);const beforeWidth=Number(await page.locator('th[data-kdos-column-key="orderNumber"]').getAttribute('data-kdos-column-width'));await page.mouse.move(box!.x+box!.width/2,box!.y+box!.height/2);await page.mouse.down();await page.mouse.move(box!.x+box!.width/2+31,box!.y+box!.height/2,{steps:5});await page.mouse.up();
+  await page.getByRole('button',{name:/字段显示/}).click();const drawer=page.getByRole('dialog',{name:'字段显示与个人视图'});const up=drawer.getByRole('button',{name:'订单号上移',exact:true});if(await up.isEnabled())await up.click();else await drawer.getByRole('button',{name:'订单号下移',exact:true}).click();const itemName=drawer.getByRole('checkbox',{name:'品名',exact:true}),wasVisible=await itemName.isChecked();await itemName.setChecked(!wasVisible);
+  const saved=page.waitForResponse(r=>r.url().endsWith(prefPath)&&r.request().method()==='PUT');await drawer.getByRole('button',{name:'保存我的设置',exact:true}).click();expect((await saved).status()).toBe(200);await page.keyboard.press('Escape');
+  const changed=await readAuthenticated(page,prefPath+prefQuery);expect(Boolean(changed.config.visibleFieldKeys.includes('itemName'))).toBe(!wasVisible);expect(changed.config.columnWidths.orderNumber).toBeGreaterThan(beforeWidth);
+  for(const label of ['全部','已完成','在手']){await page.getByRole('radio',{name:label,exact:true}).locator('..').click();await expect(page.locator('th[data-kdos-column-key="itemName"]')).toHaveCount(wasVisible?0:1);await expect(page.locator('th[data-kdos-column-key="orderNumber"]')).toHaveAttribute('data-kdos-column-width',String(changed.config.columnWidths.orderNumber));const visibleOrder=await page.locator('th[data-kdos-column-key]').evaluateAll(nodes=>nodes.map(node=>node.getAttribute('data-kdos-column-key')).filter(key=>key&&!key.startsWith('__')));expect(JSON.stringify(visibleOrder)).toBe(JSON.stringify(changed.config.orderedFieldKeys.filter((key:string)=>changed.config.visibleFieldKeys.includes(key))));const config=await readAuthenticated(page,prefPath+prefQuery);expect(JSON.stringify(config.config)).toBe(JSON.stringify(changed.config));}
+  expect(dateWrites).toBe(0);expect(pageErrors).toBe(0);
+  const evidence={counts:{all:results.all.total,completed:results.completed.total,inHand:results['in-hand'].total},countIdentity:true,disjoint:true,finalStatusVerified:true,sharedResource:'rd-order-bom-report',sharedPreference:'rd-bom-detail',layoutShared:true,widthShared:true,orderShared:true,editDialogsOpened:true,dateWrites,pageErrors,exported};
+  writeFileSync(resolve(evidenceDir,'multiview.json'),JSON.stringify(evidence,null,2),{mode:0o600});console.log(JSON.stringify(evidence));
+ }finally{
+  const restored=await page.evaluate(async({path,config})=>{const r=await fetch(path,{method:'PUT',headers:{Authorization:`Bearer ${localStorage.getItem('accessToken')}`,'Content-Type':'application/json'},body:JSON.stringify({resource:'rd-order-bom-report',viewKey:'rd-bom-detail',configType:'DISPLAY',config})});return r.status;},{path:prefPath,config:original.config??null});expect(restored).toBe(200);
+  const actual=await readAuthenticated(page,prefPath+prefQuery);expect(JSON.stringify(actual.config)).toBe(JSON.stringify(original.config??null));
+ }
 });

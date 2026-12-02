@@ -234,6 +234,11 @@ export class RdOrderBomReportQueryService {
     if (view !== 'detail' && view !== 'orders' && view !== 'divisions') throw new BadRequestException('BOM报表视图无效');
     return view;
   }
+  private detailView(context: Record<string, unknown>, view: keyof typeof viewColumns) {
+    const value = context.detailView ?? 'all';
+    if (typeof value !== 'string' || !['all','completed','in-hand'].includes(value) || view !== 'detail' && value !== 'all') throw new BadRequestException('BOM明细二级视图无效');
+    return String(value);
+  }
   private async candidateValues(query: TableFilterCandidateQuery) {
     const fields=viewFields(this.view(query.context.view));
     if (!fields.some(f=>f.key===query.fieldKey)) throw new BadRequestException('字段不属于当前BOM报表视图');
@@ -251,6 +256,7 @@ export class RdOrderBomReportQueryService {
   }
   private async listRows(query: TablePrintRowQuery, candidateField?: string) {
     const view = this.view(query.context.view), fields = viewFields(view);
+    const detailView = this.detailView(query.context, view);
     const invalidFilter = (group: ParsedFilterGroup) => {
       for (const rule of group.rules) {
         const key = String(rule.field ?? '');
@@ -343,6 +349,9 @@ export class RdOrderBomReportQueryService {
     const rows = view === 'detail' ? details : view === 'orders' ? this.aggregateOrders(details) : this.aggregateDivisions(details);
     const requestedIds = query.ids ? new Set(query.ids) : null;
     const authorizedRows = rows.filter(row => {
+      // Preset scope is separate from the user FilterGroup; OR/clear cannot remove it.
+      if (detailView === 'completed' && !['Y','HAS_BOM'].includes(String(row.bomStatus))) return false;
+      if (detailView === 'in-hand' && !['N','NO_BOM'].includes(String(row.bomStatus))) return false;
       if (requestedIds && !requestedIds.has(row.id)) return false;
       const searchKeys = view === 'detail' ? ['orderNumber','itemCode','itemName'] : view === 'orders' ? ['orderNumber'] : ['divisionName'];
       if (query.search && !searchKeys.some(key => readable(query.actor, key === 'divisionName' ? 'divisionId' : key) && String(row[key] ?? '').toLowerCase().includes(query.search.toLowerCase()))) return false;

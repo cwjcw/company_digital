@@ -33,6 +33,21 @@ describe('R&D order BOM report query source', () => {
     expect(result).not.toHaveProperty('matchIssue');
   });
 
+  it('ANDs detail presets after effective status resolution before totals, candidates, exports and pagination',async()=>{
+    const fixture=[{...allocations[0],trackedBomStatus:'Y',initialBomStatus:'N',rdExpectedDate:null,canEditExpectedDate:true},{...allocations[1],trackedBomStatus:'N',initialBomStatus:'Y',rdExpectedDate:'2026-12-20',canEditExpectedDate:false}];
+    const db:any={transaction:async(...args:any[])=>args.at(-1)({query:async(sql:string)=>sql.includes('FROM mps_order_allocations')?fixture:[]})};
+    const reg={register:jest.fn()},sourceService=new RdOrderBomReportQueryService(db,reg as any,{} as any,{read:async()=>({enabled:true,match:()=>({status:'HAS_BOM',approvalDate:null,bomVerified:true}),syncText:'synthetic',warning:null})} as any);sourceService.onModuleInit();const source=reg.register.mock.calls[0][0];
+    const query:any={actor,page:1,pageSize:1,search:'',context:{view:'detail'},fieldKeys:['bomStatus','initialBomStatus','rdExpectedDate'],action:'read'};
+    const all=await source.listRows(query),done=await source.listRows({...query,context:{view:'detail',detailView:'completed'}}),hand=await source.listRows({...query,context:{view:'detail',detailView:'in-hand'}});
+    expect(all.total).toBe(done.total+hand.total);expect(done.rows[0]).toMatchObject({id:'allocation-1',bomStatus:'Y',canEditExpectedDate:true});expect(hand.rows[0]).toMatchObject({id:'allocation-2',bomStatus:'N',canEditExpectedDate:false});
+    const or={logic:'OR',rules:[{field:'bomStatus',operator:'eq',value:'N'},{field:'initialBomStatus',operator:'eq',value:'N'}]};
+    expect((await source.listRows({...query,context:{view:'detail',detailView:'completed'},filterGroup:or})).rows[0].id).toBe('allocation-1');
+    const candidates=await source.candidateValues({actor,context:{view:'detail',detailView:'in-hand'},fieldKey:'bomStatus',search:'',tableSearch:'',limit:50});expect(candidates.options).toEqual([{value:'N',label:'N'}]);
+    expect((await source.printRows({...query,context:{view:'detail',detailView:'in-hand'},action:'export'})).rows[0].id).toBe('allocation-2');
+    fixture[1].trackedBomStatus='Y';expect((await source.listRows({...query,context:{view:'detail',detailView:'in-hand'}})).total).toBe(0);expect((await source.listRows({...query,context:{view:'detail',detailView:'completed'}})).total).toBe(2);
+    await expect(source.listRows({...query,context:{view:'detail',detailView:'invalid'}})).rejects.toThrow('二级视图无效');
+    await expect(source.listRows({...query,context:{view:'orders',detailView:'completed'}})).rejects.toThrow('二级视图无效');
+  });
   it('deduplicates summary item counts and excludes null statuses from the completion denominator',async()=>{
     const source=registry.register.mock.calls[0][0];
     const result=await source.listRows({actor,page:1,pageSize:20,search:'',filterGroup:null,context:{view:'orders'},fieldKeys:['orderNumber','itemCount','existingBomItemCount','missingBomItemCount','unmatchedBomItemCount','completionRate','orderBomStatus'],action:'read'});

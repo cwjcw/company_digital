@@ -42,7 +42,7 @@ describe('研发中心订单BOM报表页面', () => {
     expect(screen.getByTestId('date-render')).toHaveTextContent('2026-11-10');
     expect(screen.getByTestId('empty-date-render')).toHaveTextContent('""');
     expect(screen.queryByText('订单BOM报表')).not.toBeInTheDocument();
-    await waitFor(() => expect(api).toHaveBeenCalledWith(expect.stringContaining('context=%7B%22view%22%3A%22detail%22%7D'), expect.anything()));
+    await waitFor(() => expect(api).toHaveBeenCalledWith(expect.stringContaining('context=%7B%22view%22%3A%22detail%22%2C%22detailView%22%3A%22all%22%7D'), expect.anything()));
     fireEvent.click(screen.getByRole('tab', { name: '订单BOM汇总' }));
     expect(await screen.findByText('rd-bom-orders')).toBeInTheDocument();
     expect(screen.getByTestId('column-alignments').textContent?.split('|').every(value => value === 'center')).toBe(true);
@@ -53,6 +53,15 @@ describe('研发中心订单BOM报表页面', () => {
     await waitFor(() => expect(api).toHaveBeenCalledWith(expect.stringContaining('context=%7B%22view%22%3A%22divisions%22%7D'), expect.anything()));
   });
 
+  it('keeps all detail presets on one permission resource, field layout and editor',async()=>{
+    mount();await screen.findByText('rd-bom-detail');
+    for(const [label,key] of [['已完成','completed'],['在手','in-hand'],['全部','all']] as const){
+      fireEvent.click(screen.getByText(label,{exact:true}));
+      await waitFor(()=>expect(api).toHaveBeenCalledWith(expect.stringContaining(encodeURIComponent(JSON.stringify({view:'detail',detailView:key}))),expect.anything()));
+      expect(screen.getByText('rd-bom-detail')).toBeInTheDocument();expect(screen.getByRole('button',{name:'编辑'})).toBeInTheDocument();
+    }
+    fireEvent.click(screen.getByRole('tab',{name:'订单BOM汇总'}));expect(screen.queryByLabelText('订单BOM明细视图')).not.toBeInTheDocument();
+  });
   it('uses the standard row-level edit action and allows a permitted user to clear and save the allocation-specific expected date', async () => {
     mount();
     await screen.findByText('rd-bom-detail');

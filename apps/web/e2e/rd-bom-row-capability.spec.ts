@@ -24,7 +24,7 @@ for(const kind of ['system-admin','rd-admin','scoped-editor','read-only']){
    tableDataScopes:[{resource,scope:'ALL',actions:['read']},{resource,scope:'CUSTOM',actions:['update'],rules:[{fieldKey:'divisionId',operator:'EQ',value:'in'}]}]};
   const db={transaction:async(callback:any)=>callback({query:async(sql:string,params:unknown[]=[])=>{
    if(sql.includes('FROM mps_order_allocations'))return records.map(r=>({...r,itemCode:'SYNTHETIC',itemName:'hidden-name',orderDate:'2026-12-01',rdExpectedDate:null,
-    canEditExpectedDate:r.tracking&&!sql.includes('AND (FALSE)')&&(!params.includes('in')||r.divisionId==='in')}));
+    trackedBomStatus:r===records[0]?'Y':'N',canEditExpectedDate:r.tracking&&!sql.includes('AND (FALSE)')&&(!params.includes('in')||r.divisionId==='in')}));
    if(sql.includes('SELECT tracking.rd_expected_date'))return [{rdExpectedDate:'2026-12-15'}];
    return [];
   }})};
@@ -59,6 +59,14 @@ for(const kind of ['system-admin','rd-admin','scoped-editor','read-only']){
    await expect(page.getByLabel('研发预计日期',{exact:true})).toHaveValue('2026-12-15');
    await page.getByRole('button',{name:/取\s*消/}).click();
    expect(detailReads).toBe(1);
+  }
+  for(const [label,preset,status,total] of [['已完成','completed','Y',1],['在手','in-hand','N',2],['全部','all',null,3]] as const){
+   const response=page.waitForResponse(r=>{if(!r.url().includes('/table-filters/rows?'))return false;return JSON.parse(new URL(r.url()).searchParams.get('context')??'{}').detailView===preset;});
+   await page.getByRole('radio',{name:label,exact:true}).locator('..').click();const result=await (await response).json();
+   expect(result.total).toBe(total);if(status)expect(result.rows.every((row:any)=>row.bomStatus===status)).toBe(true);
+   expect(result.rows.every((row:any)=>typeof row.canEditExpectedDate==='boolean')).toBe(true);
+   const expectedButtons=kind==='read-only'?0:preset==='completed'?1:preset==='in-hand'?(kind==='scoped-editor'?0:1):expected;
+   await expect(page.getByRole('button',{name:'编辑',exact:true})).toHaveCount(expectedButtons);
   }
   expect(writes).toBe(0);
  });

@@ -11,6 +11,10 @@ import { UnifiedBomQueryService } from './unified-bom.query.service';
 import { allocationBomWaiting } from './rd-allocation-bom-state';
 import { TableFilterRegistry } from '../../common/filtering/table-filter.registry';
 import { TableFilterController } from '../../common/filtering/table-filter.controller';
+import ExcelJS from 'exceljs';
+import {tablePermissionFieldsFor} from '@kdos/contracts';
+import {FieldCandidateService} from '../../common/filtering/field-candidate.service';
+import {TablePrintService} from '../../common/printing/table-print.service';
 import { createUnifiedBomMatcher } from './unified-bom.matcher';
 const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
 (socket?describe:describe.skip)('Allocation BOM isolated PG18 migration, observation and recovery',()=>{
@@ -115,6 +119,38 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
    await db.query('DELETE FROM rd_allocation_bom_history WHERE tenant_id=$1 AND allocation_id=ANY($2::uuid[])',[tenant,ids]);
    await db.query('DELETE FROM rd_allocation_bom_state WHERE tenant_id=$1 AND allocation_id=ANY($2::uuid[])',[tenant,ids]);
    await db.query('DELETE FROM mps_order_allocations WHERE tenant_id=$1 AND id=ANY($2::uuid[])',[tenant,ids]);
+  }
+ });
+ it('uses actual public rows/candidates/export/print with one detail preset and shared data scopes',async()=>{
+  const yes=await add('VIEW-Y'),no=await add('VIEW-N'),hidden=await add('VIEW-HIDDEN'),ids=[yes,no,hidden];
+  const registry=new TableFilterRegistry(),reports=new RdOrderBomReportQueryService(db,registry,{} as never,{read:async()=>({enabled:true,match:createUnifiedBomMatcher([],true),syncText:'synthetic',warning:null})} as never);reports.onModuleInit();
+  const controller=new TableFilterController(new FieldCandidateService(db),registry,{} as never,db),printing=new TablePrintService(registry,db);
+  const permissions=['read','update','export','batch_print'].map(action=>`rd-order-bom-report:*:${action}`).concat(tablePermissionFieldsFor('rd-order-bom-report').map(f=>`rd-order-bom-report:${f.key}:read`),['rd-order-bom-report:rdExpectedDate:update']);
+  const actor:any={tenantId:tenant,userId:randomUUID(),permissions,tableDataScopes:[{resource:'rd-order-bom-report',scope:'CUSTOM',rules:[{fieldKey:'divisionId',operator:'EQ',value:division}]}]},request:any={user:{...actor,sub:actor.userId}};
+  const previous=runtimeEnv.KDOS_DEFAULT_TENANT_CODE;runtimeEnv.KDOS_DEFAULT_TENANT_CODE=tenant;
+  const query=(preset:string)=>({resource:'rd-order-bom-report',search:'VIEW-',context:JSON.stringify({view:'detail',detailView:preset}),page:'1',pageSize:'50'});
+  try{
+   await db.query('UPDATE mps_order_allocations SET division_id=$2 WHERE id=$1',[hidden,randomUUID()]);
+   await db.query("UPDATE rd_allocation_bom_state SET current_bom_status=CASE WHEN allocation_id=$2 THEN 'Y' ELSE 'N' END WHERE tenant_id=$1 AND allocation_id=ANY($3::uuid[])",[tenant,yes,ids]);
+   const all=await controller.rows(query('all'),request),done=await controller.rows(query('completed'),request),hand=await controller.rows(query('in-hand'),request);
+   expect(all.total).toBe(2);expect(all.total).toBe(done.total+hand.total);expect(done.rows[0]).toMatchObject({id:yes,bomStatus:'Y',canEditExpectedDate:true});expect(hand.rows[0]).toMatchObject({id:no,bomStatus:'N',canEditExpectedDate:true});expect(all.rows.some(row=>row.id===hidden)).toBe(false);
+   const or=JSON.stringify({logic:'OR',rules:[{field:'bomStatus',operator:'eq',value:'N'},{field:'itemCode',operator:'contains',value:'VIEW-'}]});
+   expect((await controller.rows({...query('completed'),filterGroup:or},request)).rows.map(row=>row.id)).toEqual([yes]);
+   expect(await controller.candidateOptions({...query('in-hand'),tableSearch:'VIEW-',search:'',field:'itemCode'},request)).toEqual([{value:'VIEW-N',label:'VIEW-N'}]);
+   for(const [preset,status] of [['completed','Y'],['in-hand','N']] as const){
+    const context={view:'detail',detailView:preset},file=await printing.exportXlsx('rd-order-bom-report',{context,rangeType:'ALL',columnKeys:['bomStatus']},actor),book=new ExcelJS.Workbook();await book.xlsx.load(file as never);
+    const sheet=book.worksheets[0];expect(sheet.rowCount).toBeGreaterThan(1);for(let n=2;n<=sheet.rowCount;n++)expect(sheet.getCell(n,1).text).toBe(status);
+    const print=await printing.render('rd-order-bom-report',{context,rangeType:'FILTERED',search:'VIEW-',columnKeys:['bomStatus']},actor);expect(print.rows).toHaveLength(1);expect(print.rows.every(row=>row.bomStatus===status)).toBe(true);
+   }
+   await expect(printing.exportXlsx('rd-order-bom-report',{context:{view:'detail',detailView:'completed'},rangeType:'SELECTED',selectedIds:[no],columnKeys:['bomStatus']},actor)).rejects.toThrow('超出当前可导出范围');
+   await reports.updateExpectedDate(no,{expectedDate:null,rdExpectedDate:'2026-12-20'},actor);
+   expect((await controller.rows(query('all'),request)).rows.find(row=>row.id===no)?.rdExpectedDate).toBe('2026-12-20');
+   await db.query("UPDATE rd_allocation_bom_state SET current_bom_status='Y' WHERE tenant_id=$1 AND allocation_id=$2",[tenant,no]);
+   expect((await controller.rows(query('in-hand'),request)).total).toBe(0);expect((await controller.rows(query('completed'),request)).total).toBe(2);
+   expect((await controller.rows(query('all'),{user:{...actor,sub:actor.userId,permissions:permissions.filter(p=>!p.endsWith(':update'))}} as never)).rows.every(row=>row.canEditExpectedDate===false)).toBe(true);
+  }finally{
+   if(previous===undefined)delete runtimeEnv.KDOS_DEFAULT_TENANT_CODE;else runtimeEnv.KDOS_DEFAULT_TENANT_CODE=previous;
+   await db.query('DELETE FROM rd_allocation_bom_history WHERE tenant_id=$1 AND allocation_id=ANY($2::uuid[])',[tenant,ids]);await db.query('DELETE FROM rd_allocation_bom_state WHERE tenant_id=$1 AND allocation_id=ANY($2::uuid[])',[tenant,ids]);await db.query('DELETE FROM mps_order_allocations WHERE tenant_id=$1 AND id=ANY($2::uuid[])',[tenant,ids]);
   }
  });
  it('inserts before explicit activation remain historical and activation is idempotent',async()=>{

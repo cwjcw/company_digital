@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Alert, Button, DatePicker, Form, Modal, Tabs, Tag, message } from 'antd';
+import { Alert, Button, DatePicker, Form, Modal, Segmented, Tabs, Tag, message } from 'antd';
 import { EditOutlined } from '@ant-design/icons';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import dayjs, { type Dayjs } from 'dayjs';
@@ -17,6 +17,7 @@ const tabs = [
   { key: 'divisions', label: '事业部BOM统计', preference: 'rd-bom-divisions' }
 ] as const;
 type View = typeof tabs[number]['key'];
+type DetailView = 'all' | 'completed' | 'in-hand';
 const detailKeys: string[] = rdOrderBomDetailColumns.map(([key])=>key);
 const orderKeys: string[] = rdOrderBomOrderColumns.map(([key])=>key);
 const divisionKeys: string[] = rdOrderBomDivisionColumns.map(([key])=>key);
@@ -37,23 +38,24 @@ function columns(view: View): KdosDataColumn<ReportRow>[] {
     } } : {})
   }));
 }
-function viewUrl(query: PlatformTableQuery, view: View) {
-  const params = new URLSearchParams({ resource: rdOrderBomReportResource, page: String(query.page), pageSize: String(query.pageSize), context: JSON.stringify({ view }) });
+function viewUrl(query: PlatformTableQuery, view: View, detailView: DetailView) {
+  const params = new URLSearchParams({ resource: rdOrderBomReportResource, page: String(query.page), pageSize: String(query.pageSize), context: JSON.stringify(view === 'detail' ? {view, detailView} : {view}) });
   if (query.search.trim()) params.set('search', query.search.trim());
   if (query.filterGroup && (query.filterGroup.rules.length || query.filterGroup.groups?.length)) params.set('filterGroup', JSON.stringify(query.filterGroup));
   if (query.sortField) params.set('sortField', query.sortField);
   if (query.sortOrder) params.set('sortOrder', query.sortOrder);
   return `/table-filters/rows?${params}`;
 }
-function ReportTable({ view }: { view: View }) {
+function ReportTable({ view, detailView }: { view: View; detailView: DetailView }) {
   const [query, setQuery] = useState(blankPlatformQuery());
   const [editing, setEditing] = useState<ReportRow | null>(null);
   const [form] = Form.useForm<{ expectedDate: Dayjs | null }>();
   const [saving, setSaving] = useState(false);
   const [loadingEdit, setLoadingEdit] = useState(false);
   const queryClient = useQueryClient();
-  const url = viewUrl(query, view);
-  const result = useQuery({ queryKey: [rdOrderBomReportResource, view, url], queryFn: ({ signal }) => api<PlatformTablePage<ReportRow> & { syncWarning?: string | null }>(url,{signal}), staleTime:30_000, retry:1 });
+  const context = view === 'detail' ? {view, detailView} : {view};
+  const url = viewUrl(query, view, detailView);
+  const result = useQuery({ queryKey: [rdOrderBomReportResource, view, url], queryFn: ({ signal }) => api<PlatformTablePage<ReportRow> & { syncWarning?: string | null }>(url,{signal}), staleTime:30_000, refetchOnMount:'always', retry:1 });
   const fields = useMemo(() => tablePermissionFieldsFor(rdOrderBomReportResource), []);
   const error = result.error instanceof ApiError ? result.error.message : result.error instanceof Error ? result.error.message : '请检查服务连接后重试';
   const canEditExpectedDate = view === 'detail' && hasResourcePermission(rdOrderBomReportResource,'update') && hasFieldPermission(rdOrderBomReportResource,'rdExpectedDate','update');
@@ -71,7 +73,7 @@ function ReportTable({ view }: { view: View }) {
     try {
       const values=await form.validateFields();
       await api(`/rd/reports/order-bom/${encodeURIComponent(editing.id)}/rd-expected-date`, { method:'PATCH', body:JSON.stringify({expectedDate:editing.rdExpectedDate??null,rdExpectedDate:values.expectedDate?.format('YYYY-MM-DD')??null}) });
-      await queryClient.invalidateQueries({queryKey:[rdOrderBomReportResource,view]});
+      await queryClient.invalidateQueries({queryKey:[rdOrderBomReportResource]});
       message.success('研发预计日期已保存');setEditing(null);
     } catch (cause) { message.error(cause instanceof Error ? cause.message : '保存研发预计日期失败'); }
     finally { setSaving(false); }
@@ -80,10 +82,10 @@ function ReportTable({ view }: { view: View }) {
     {result.error && <Alert type="error" showIcon message="订单BOM报表加载失败" description={error} closable />}
     {result.data?.syncWarning && <Alert type="warning" showIcon message="BOM来源同步状态异常或过期" description={result.data.syncWarning} closable />}
     <KdosDataTable<ReportRow> resource={rdOrderBomReportResource} viewKey={tabs.find(tab=>tab.key===view)!.preference} systemFields={false} selectable={false}
-      columns={columns(view)} dataSource={result.data?.rows ?? []} loading={result.isPending} printContext={{ view }} quickSearch className="rd-bom-report-table"
+      columns={columns(view)} dataSource={result.data?.rows ?? []} loading={result.isPending} printContext={context} quickSearch className="rd-bom-report-table"
       rowActions={canEditExpectedDate ? row => (row as ReportRow).canEditExpectedDate && <Button size="small" aria-label="编辑" icon={<EditOutlined />} loading={loadingEdit} onClick={()=>void openExpectedDateEditor(row as ReportRow)}>编辑</Button> : undefined}
       searchPlaceholder={view === 'detail' ? '搜索订单号、品号或品名' : view === 'orders' ? '搜索订单号' : '搜索事业部'} filterFields={fields.filter(field=>view === 'detail' ? detailKeys.includes(field.key) : view === 'orders' ? orderKeys.includes(field.key) : divisionKeys.includes(field.key))}
-      serverData={{ total:result.data?.total ?? 0, resetKey:view, onQueryChange:setQuery }} scroll={{ x:'max-content' }} />
+      serverData={{ total:result.data?.total ?? 0, resetKey:JSON.stringify(context), onQueryChange:setQuery }} scroll={{ x:'max-content' }} />
     <Modal title="编辑研发预计日期" open={editing!==null} onCancel={()=>setEditing(null)} onOk={()=>void saveExpectedDate()} confirmLoading={saving} okText="保存" cancelText="取消" destroyOnHidden>
       <Form form={form} layout="vertical" preserve={false} initialValues={{expectedDate:editing?.rdExpectedDate?dayjs(editing.rdExpectedDate):null}}>
         <Form.Item name="expectedDate" label="研发预计日期">
@@ -96,9 +98,11 @@ function ReportTable({ view }: { view: View }) {
 }
 export function RdOrderBomReportPage() {
   const [view,setView] = useState<View>('detail');
+  const [detailView,setDetailView] = useState<DetailView>('all');
   if (!hasResourcePermission(rdOrderBomReportResource,'read')) return <Alert type="error" message="当前权限组没有订单BOM报表查看权限" />;
   return <div className="rd-order-bom-report">
     <Tabs activeKey={view} onChange={key=>setView(key as View)} items={tabs.map(tab=>({key:tab.key,label:tab.label}))} />
-    <ReportTable key={view} view={view} />
+    {view === 'detail' && <Segmented aria-label="订单BOM明细视图" style={{marginBottom:12}} value={detailView} options={[{label:'全部',value:'all'},{label:'已完成',value:'completed'},{label:'在手',value:'in-hand'}]} onChange={value=>setDetailView(value as DetailView)} />}
+    <ReportTable key={view === 'detail' ? `${view}:${detailView}` : view} view={view} detailView={detailView} />
   </div>;
 }
