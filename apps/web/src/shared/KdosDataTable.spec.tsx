@@ -293,9 +293,10 @@ describe("KdosDataTable server pagination", () => {
       columnWidths: { orderNumber: 260 }, pinnedFieldKeys: ["orderNumber"]
     });
     localStorage.setItem("sessionUser", JSON.stringify({ sub: "ordinary-reporter", tenantId: "KAINAN", permissions: [
-      "mps-process-reports:*:read", "mps-process-reports:orderNumber:read"
+      "mps-process-reports:*:read", "mps-process-reports:divisionId:read", "mps-process-reports:orderNumber:read"
     ] }));
     const fields = [
+      { key: "divisionId", label: "事业部", type: "department" as const, editable: false },
       { key: "orderNumber", label: "订单编号", type: "text" as const, editable: false },
       { key: "cumulativeReportedQuantity", label: "累计报工", type: "number" as const, editable: false },
       { key: "remainingQuantity", label: "剩余数量", type: "number" as const, editable: false }
@@ -303,17 +304,59 @@ describe("KdosDataTable server pagination", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const view = render(<QueryClientProvider client={client}><KdosDataTable resource="mps-process-reports" viewKey="PENDING"
       rowKey="id" filterFields={fields} columns={fields.map(field => ({ title: field.label, dataIndex: field.key }))}
-      dataSource={[{ id: "task-1", orderNumber: "SO-1", cumulativeReportedQuantity: 12, remainingQuantity: 88 }]} /></QueryClientProvider>);
+      dataSource={[{ id: "task-1", divisionId: "div-a", divisionName: "集团 / 事业部甲", orderNumber: "SO-1", cumulativeReportedQuantity: 12, remainingQuantity: 88 }]} /></QueryClientProvider>);
 
     await screen.findByText("SO-1");
     expect(view.container.querySelector('th[data-kdos-column-key="cumulativeReportedQuantity"]')).toBeInTheDocument();
     expect(view.container.querySelector('th[data-kdos-column-key="remainingQuantity"]')).toBeInTheDocument();
+    expect(view.container.querySelector('th[data-kdos-column-key="divisionId"]')).toBeInTheDocument();
+    const orderedHeaders = Array.from(view.container.querySelectorAll(".ant-table-thead th[data-kdos-column-key]"))
+      .map((header) => header.getAttribute("data-kdos-column-key"));
+    expect(orderedHeaders.indexOf("divisionId")).toBeLessThan(orderedHeaders.indexOf("orderNumber"));
     expect(screen.getByText("88")).toBeInTheDocument();
     expect(view.container.querySelector('th[data-kdos-column-key="orderNumber"]')).toHaveAttribute("data-kdos-column-width", "260");
     expect(view.container.querySelector('th[data-kdos-column-key="orderNumber"]')).toHaveClass("ant-table-cell-fix-left");
     expect(vi.mocked(api).mock.calls.some(([, init]) => init?.method === "PUT")).toBe(false);
     expect(hasKdosTableFieldReadPermission("mps-process-reports", "remainingQuantity", "PENDING")).toBe(true);
     expect(hasKdosTableFieldReadPermission("mps-process-reports", "remainingQuantity", "ACTUAL")).toBe(false);
+  });
+
+  it("缺少事业部读取权限时不展示待报工事业部，即使旧配置没有该字段", async () => {
+    savedPreferences.set(prefKey("mps-process-reports", "PENDING", "DISPLAY"), {
+      version: 1, visibleFieldKeys: ["orderNumber"], orderedFieldKeys: ["orderNumber"], columnWidths: {}, pinnedFieldKeys: []
+    });
+    localStorage.setItem("sessionUser", JSON.stringify({ sub: "limited-reader", tenantId: "KAINAN", permissions: [
+      "mps-process-reports:*:read", "mps-process-reports:orderNumber:read"
+    ] }));
+    const fields = [
+      { key: "divisionId", label: "事业部", type: "department" as const, editable: false },
+      { key: "orderNumber", label: "订单编号", type: "text" as const, editable: false }
+    ];
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = render(<QueryClientProvider client={client}><KdosDataTable resource="mps-process-reports" viewKey="PENDING"
+      rowKey="id" filterFields={fields} columns={fields.map(field => ({ title: field.label, dataIndex: field.key }))}
+      dataSource={[{ id: "task-1", divisionId: "div-a", divisionName: "集团 / 事业部甲", orderNumber: "SO-1" }]} /></QueryClientProvider>);
+    await screen.findByText("SO-1");
+    expect(view.container.querySelector('th[data-kdos-column-key="divisionId"]')).not.toBeInTheDocument();
+  });
+
+  it("用户明确保存隐藏待报工事业部后尊重该选择", async () => {
+    savedPreferences.set(prefKey("mps-process-reports", "PENDING", "DISPLAY"), {
+      version: 1, visibleFieldKeys: ["orderNumber"], orderedFieldKeys: ["divisionId", "orderNumber"], columnWidths: {}, pinnedFieldKeys: []
+    });
+    localStorage.setItem("sessionUser", JSON.stringify({ sub: "division-hidden", tenantId: "KAINAN", permissions: [
+      "mps-process-reports:*:read", "mps-process-reports:divisionId:read", "mps-process-reports:orderNumber:read"
+    ] }));
+    const fields = [
+      { key: "divisionId", label: "事业部", type: "department" as const, editable: false },
+      { key: "orderNumber", label: "订单编号", type: "text" as const, editable: false }
+    ];
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = render(<QueryClientProvider client={client}><KdosDataTable resource="mps-process-reports" viewKey="PENDING"
+      rowKey="id" filterFields={fields} columns={fields.map(field => ({ title: field.label, dataIndex: field.key }))}
+      dataSource={[{ id: "task-1", divisionId: "div-a", divisionName: "集团 / 事业部甲", orderNumber: "SO-1" }]} /></QueryClientProvider>);
+    await screen.findByText("SO-1");
+    expect(view.container.querySelector('th[data-kdos-column-key="divisionId"]')).not.toBeInTheDocument();
   });
 
   it("尊重用户明确隐藏的待报工剩余数量列，且无资源读取权限时不展示派生列", async () => {

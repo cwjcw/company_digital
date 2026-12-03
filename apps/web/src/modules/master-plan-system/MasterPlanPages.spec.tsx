@@ -706,10 +706,12 @@ describe("MasterPlanResourcePage pending process reporting", () => {
   const weeklyPlanId = "33333333-3333-4333-8333-333333333333";
   const pendingRow = {
     id: "44444444-4444-4444-8444-444444444444", version: 2, weeklyPlanId, processCode: "bending",
+    divisionId: "55555555-5555-4555-8555-555555555555", divisionName: "集团 / 事业部甲",
     orderNumber: "2026A027192", itemCode: "TGG919BDP-1/1", itemName: "品项", plannedQuantity: "100.0000",
     cumulativeReportedQuantity: "40.0000", remainingQuantity: "60.0000", canUpdate: false, canDelete: false, pendingTask: true
   };
   const pendingFields = [
+    { key: "divisionId", label: "事业部", type: "department", editable: false, required: false, input: false },
     { key: "orderNumber", label: "订单编号", type: "text", editable: false, required: false, input: false },
     { key: "itemCode", label: "品项编码", type: "text", editable: false, required: false, input: false },
     { key: "itemName", label: "品项名称", type: "text", editable: false, required: false, input: false },
@@ -749,7 +751,9 @@ describe("MasterPlanResourcePage pending process reporting", () => {
 
     await waitFor(() => expect(screen.getByText("2026A027192")).toBeInTheDocument());
     const headers = Array.from(container.querySelectorAll(".ant-table-thead th")).map((cell) => cell.textContent?.trim() ?? "");
-    for (const label of ["订单编号", "品项编码", "品项名称", "工序", "计划数量", "累计报工", "剩余数量", "本次报工数量", "生产日期", "异常"]) expect(headers).toContain(label);
+    for (const label of ["事业部", "订单编号", "品项编码", "品项名称", "工序", "计划数量", "累计报工", "剩余数量", "本次报工数量", "生产日期", "异常"]) expect(headers).toContain(label);
+    expect(headers.indexOf("事业部")).toBeLessThan(headers.indexOf("订单编号"));
+    expect(screen.getByText("集团 / 事业部甲")).toBeInTheDocument();
     /* 异常列在最后（与权威定义顺序一致，不新增操作列）。 */
     expect(headers.indexOf("异常")).toBeGreaterThan(headers.indexOf("生产日期"));
     expect(headers.indexOf("品项编码")).toBeGreaterThan(headers.indexOf("订单编号"));
@@ -760,6 +764,28 @@ describe("MasterPlanResourcePage pending process reporting", () => {
     expect(screen.getByText("60.0000")).toBeInTheDocument();
     /* 只读浏览模式下没有可填写的报工控件。 */
     expect(screen.queryAllByRole("spinbutton")).toHaveLength(0);
+  }, 20_000);
+
+  it("actual report keeps the read-only division as the first business column and displays its organization path", async () => {
+    const fields = [
+      { key: "divisionId", label: "事业部", type: "department", editable: false },
+      { key: "productionQuantity", label: "报工数量", type: "number", editable: false }
+    ];
+    vi.mocked(api).mockImplementation(async (path: string) => {
+      if (path.startsWith("/master-plan-system/references/organizations") || path === "/directory/users") return [] as never;
+      if (path.endsWith("/meta")) return { ...meta, fields, pendingFields: [] } as never;
+      if (path.startsWith("/master-plan-system/resources/mps-process-reports?")) return { rows: [{
+        id: "actual-report-1", divisionId: "55555555-5555-4555-8555-555555555555", divisionName: "集团 / 事业部甲", productionQuantity: "20.0000"
+      }], total: 1 } as never;
+      throw new Error(`unexpected request: ${path}`);
+    });
+    const { container } = renderPage("mps-process-reports", "/master-plan-system/mps-process-reports");
+    await screen.findByText("20.0000");
+    expect(screen.getByText("集团 / 事业部甲")).toBeInTheDocument();
+    const keys = Array.from(container.querySelectorAll(".ant-table-thead th[data-kdos-column-key]"))
+      .map((header) => header.getAttribute("data-kdos-column-key"));
+    expect(keys.indexOf("divisionId")).toBeLessThan(keys.indexOf("productionQuantity"));
+    expect(container.textContent).not.toContain("55555555-5555-4555-8555-555555555555");
   }, 20_000);
 
   it("creates an actual report from the pending row and refreshes the weekly plan", async () => {

@@ -9,7 +9,7 @@ function setup(row: Record<string, unknown>) {
   const registry = new TableFilterRegistry();
   const list = jest.fn().mockResolvedValue({ rows: [row], total: 1 });
   new MasterPlanFilterSourceProvider(registry, { list } as never, { recordAllocationExport: jest.fn() } as never).onModuleInit();
-  return { service: new TablePrintService(registry, {} as never), list };
+  return { service: new TablePrintService(registry, { query: jest.fn().mockResolvedValue([{ id: "div-a", label: "集团 / 事业部甲" }]) } as never), list };
 }
 async function sheet(buffer: Buffer) {
   const workbook = new ExcelJS.Workbook(); await workbook.xlsx.load(buffer as never); return workbook.worksheets[0]!;
@@ -29,13 +29,13 @@ describe("标准导出跟随页面展示", () => {
   });
 
   it("待报工导出使用任务列而非实际报工列，派生字段遵循原有读取权限", async () => {
-    const { service, list } = setup({ id: "task", processCode: "packaging", remainingQuantity: "6.0000", cumulativeReportedQuantity: "4.0000", productionQuantity: null });
-    const principal = { ...admin, permissions: [`${code}:*:read`, `${code}:*:export`, `${code}:processCode:read`] };
+    const { service, list } = setup({ id: "task", divisionId: "div-a", processCode: "packaging", remainingQuantity: "6.0000", cumulativeReportedQuantity: "4.0000", productionQuantity: null });
+    const principal = { ...admin, permissions: [`${code}:*:read`, `${code}:*:export`, `${code}:divisionId:read`, `${code}:processCode:read`] };
     const result = await sheet(await service.exportXlsx(code, {
-      context: { view: "PENDING" }, columnKeys: ["remainingQuantity", "processCode", "cumulativeReportedQuantity", "productionQuantity"], sortField: "remainingQuantity", sortOrder: "asc"
+      context: { view: "PENDING" }, columnKeys: ["divisionId", "remainingQuantity", "processCode", "cumulativeReportedQuantity", "productionQuantity"], sortField: "remainingQuantity", sortOrder: "asc"
     }, principal));
-    expect(result.getRow(1).values).toEqual([undefined, "剩余数量", "工序", "累计报工"]);
-    expect(result.getRow(2).values).toEqual([undefined, "6.0000", "包装", "4.0000"]);
+    expect(result.getRow(1).values).toEqual([undefined, "事业部", "剩余数量", "工序", "累计报工"]);
+    expect(result.getRow(2).values).toEqual([undefined, "集团 / 事业部甲", "6.0000", "包装", "4.0000"]);
     expect(list.mock.calls[0]?.[1].view).toBe("PENDING");
   });
 
@@ -87,11 +87,11 @@ describe("统一打印业务视图元数据", () => {
     expect(exported.columnCount).toBe(3);
   });
   it("实际与待报工采用各自正式字段、中文值和原有read权限，打印不改变导出", async () => {
-    const { service, list } = setup({ id: "task", pendingTask: true, processCode: "packaging", remainingQuantity: "6", cumulativeReportedQuantity: "4", productionQuantity: null });
-    const principal = { ...admin, permissions: [`${code}:*:read`, `${code}:*:batch_print`, `${code}:processCode:read`] };
-    const pending = await service.render(code, { context: { view: "PENDING" }, columnKeys: ["remainingQuantity", "processCode", "cumulativeReportedQuantity"] }, principal);
-    expect(pending.columns.map(c => c.label)).toEqual(["剩余数量", "工序", "累计报工"]);
-    expect(pending.rows[0]).toEqual({ remainingQuantity: "6", processCode: "包装", cumulativeReportedQuantity: "4" });
+    const { service, list } = setup({ id: "task", pendingTask: true, divisionId: "div-a", processCode: "packaging", remainingQuantity: "6", cumulativeReportedQuantity: "4", productionQuantity: null });
+    const principal = { ...admin, permissions: [`${code}:*:read`, `${code}:*:batch_print`, `${code}:divisionId:read`, `${code}:processCode:read`] };
+    const pending = await service.render(code, { context: { view: "PENDING" }, columnKeys: ["divisionId", "remainingQuantity", "processCode", "cumulativeReportedQuantity"] }, principal);
+    expect(pending.columns.map(c => c.label)).toEqual(["事业部", "剩余数量", "工序", "累计报工"]);
+    expect(pending.rows[0]).toEqual({ divisionId: "集团 / 事业部甲", remainingQuantity: "6", processCode: "包装", cumulativeReportedQuantity: "4" });
     expect(list.mock.calls[0]?.[1].view).toBe("PENDING");
     expect(list.mock.calls[0]?.[3]).toBeUndefined();
     await expect(service.render(code, { context: { view: "ACTUAL" }, columnKeys: ["remainingQuantity"] }, principal)).rejects.toThrow(/没有可打印字段/);

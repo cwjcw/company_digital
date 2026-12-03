@@ -255,6 +255,7 @@ export function processReportPendingInputKeys() {
  * input=true 是用户填报字段，其余字段是任务上下文，只读。
  */
 export const PROCESS_REPORT_PENDING_FIELDS = [
+  { key: "divisionId", label: "事业部" },
   { key: "orderNumber", label: "订单编号" },
   { key: "itemCode", label: "品项编码" },
   { key: "itemName", label: "品项名称" },
@@ -280,7 +281,7 @@ export function processReportPendingColumns(): Record<string, string> {
 }
 
 /** 待报工列表与候选查询共用任务事实来源，避免把 ACTUAL 报工记录当成 PENDING 候选。 */
-export const processReportPendingSourceSql = `SELECT task.id,task.version,task.tenant_id,weekly.division_id,task.weekly_plan_id "weeklyPlanId",weekly.order_number,weekly.item_code,weekly.item_name,weekly.delivery_number,
+export const processReportPendingSourceSql = `SELECT task.id,task.version,task.tenant_id,weekly.division_id,division.name division_name,task.weekly_plan_id "weeklyPlanId",weekly.order_number,weekly.item_code,weekly.item_name,weekly.delivery_number,
       task.process_code,task.process_name,weekly.planned_quantity,
       COALESCE(reports.cumulative_quantity,0) cumulative_reported_quantity,
       GREATEST(COALESCE(weekly.planned_quantity,0)-COALESCE(reports.cumulative_quantity,0),0) remaining_quantity,
@@ -288,6 +289,7 @@ export const processReportPendingSourceSql = `SELECT task.id,task.version,task.t
       task.created_by,task.created_at,task.updated_by,task.updated_at
       FROM mps_weekly_process_plans task
       JOIN mps_weekly_plans weekly ON weekly.tenant_id=task.tenant_id AND weekly.id=task.weekly_plan_id
+      LEFT JOIN organization_units division ON division.id=weekly.division_id
       LEFT JOIN (SELECT tenant_id,weekly_plan_id,process_code,division_id,sum(production_quantity) cumulative_quantity FROM mps_process_reports GROUP BY 1,2,3,4) reports
         ON reports.tenant_id=task.tenant_id AND reports.weekly_plan_id=task.weekly_plan_id AND reports.process_code=task.process_code AND reports.division_id IS NOT DISTINCT FROM weekly.division_id
       WHERE task.execution_enabled=true AND weekly.manufacturing_method IN ('自制','自制+外协') AND (${weeklyLifecycleExecutableSql("weekly")})

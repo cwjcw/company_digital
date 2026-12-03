@@ -17,7 +17,8 @@ integration('pending lifecycle SQL: absent120 and protected ancestry', () => {
     } finally { await control.destroy(); }
     db = new DataSource({ ...options, database: 'pending_lifecycle_sql_test' });
     await db.initialize();
-    await db.query(`CREATE TABLE mps_monthly_plans(id uuid PRIMARY KEY DEFAULT uuidv7(),tenant_id text,order_number text,item_code text,division_id uuid);
+    await db.query(`CREATE TABLE organization_units(id uuid PRIMARY KEY,name text,enabled boolean NOT NULL DEFAULT true);
+      CREATE TABLE mps_monthly_plans(id uuid PRIMARY KEY DEFAULT uuidv7(),tenant_id text,order_number text,item_code text,division_id uuid);
       CREATE TABLE mps_shipping_plans(id uuid PRIMARY KEY DEFAULT uuidv7(),tenant_id text,monthly_plan_id uuid);
       CREATE TABLE mps_base_plans(id uuid PRIMARY KEY DEFAULT uuidv7(),tenant_id text,shipping_plan_id uuid);
       CREATE TABLE mps_weekly_plans(id uuid PRIMARY KEY DEFAULT uuidv7(),tenant_id text,base_plan_id uuid,division_id uuid,

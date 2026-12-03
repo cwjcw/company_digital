@@ -343,6 +343,7 @@ describe("MasterPlanSpreadsheetService", () => {
     const weeklyPlanId = "44444444-4444-4444-8444-444444444444";
     const pendingRow = {
       id: taskId, version: 4, weeklyPlanId, processCode: "bending", processName: "折弯",
+      divisionId: "55555555-5555-4555-8555-555555555555", divisionName: "事业部甲",
       orderNumber: "2026A027192", itemCode: "TGG919BDP-1/1", itemName: "品项", plannedQuantity: "100.0000",
       cumulativeReportedQuantity: "40.0000", remainingQuantity: "60.0000"
     };
@@ -356,29 +357,33 @@ describe("MasterPlanSpreadsheetService", () => {
     });
 
     it("builds the pending template from the same authoritative field definition, in the approved order", async () => {
+      directory.listEnabled.mockResolvedValue([{ id: String(pendingRow.divisionId), name: "事业部甲", pathLabel: "事业部甲" }] as never);
       const buffer = await service.template("mps-process-reports", actor, "PENDING");
       const workbook = new ExcelJS.Workbook(); await workbook.xlsx.load(buffer as never);
       const sheet = workbook.worksheets[0]!;
       expect((sheet.getRow(1).values as unknown[]).slice(1)).toEqual([
-        "记录ID", "版本", "订单编号", "品项编码", "品项名称", "工序", "计划数量", "累计报工", "剩余数量", "本次报工数量", "生产日期", "异常"
+        "记录ID", "版本", "事业部", "订单编号", "品项编码", "品项名称", "工序", "计划数量", "累计报工", "剩余数量", "本次报工数量", "生产日期", "异常"
       ]);
       /* 模板预置当前待报工任务，只有本次报工数量与生产日期是空白待填。 */
-      expect(sheet.getRow(2).getCell(3).text).toBe("2026A027192");
-      expect(sheet.getRow(2).getCell(9).text).toBe("60.0000");
+      expect(sheet.getRow(2).getCell(3).text).toBe("事业部甲");
+      expect(sheet.getRow(2).getCell(4).text).toBe("2026A027192");
+      expect(sheet.getRow(2).getCell(10).text).toBe("60.0000");
       /* 字典列按用户看到的 label 展示（工序=bending 显示为折弯），导入时再解析回 value。 */
-      expect(sheet.getRow(2).getCell(6).text).toBe("折弯");
-      expect(sheet.getRow(2).getCell(10).text).toBe("");
+      expect(sheet.getRow(2).getCell(7).text).toBe("折弯");
+      expect(sheet.getRow(2).getCell(11).text).toBe("");
       /* KN-MPS-UI-001：异常是可选人工文本，模板留空。 */
-      expect(sheet.getRow(2).getCell(12).text).toBe("");
+      expect(sheet.getRow(2).getCell(13).text).toBe("");
+      expect(sheet.getRow(3).getCell(3).text).toBe("");
       expect(workbook.getWorksheet("填写说明")!.getCell("A1").text).toContain("CREATE 报工记录");
       expect((sheet.getRow(1).values as unknown[]).join("|")).not.toContain("操作");
+      directory.listEnabled.mockResolvedValue([]);
     });
 
     it("creates a new report row from the task identity, never from order number or Chinese process name", async () => {
       application.validateImportUpdates.mockResolvedValue([]);
       const file = await workbookFile(
-        ["记录ID", "版本", "订单编号", "品项编码", "品项名称", "工序", "计划数量", "累计报工", "剩余数量", "本次报工数量", "生产日期", "异常"],
-        [[taskId, 4, "2026A027192", "TGG919BDP-1/1", "品项", "折弯", 100, 40, 60, 20, "2026-09-16", "夹具异常"]]
+        ["记录ID", "版本", "事业部", "订单编号", "品项编码", "品项名称", "工序", "计划数量", "累计报工", "剩余数量", "本次报工数量", "生产日期", "异常"],
+        [[taskId, 4, "恶意修改事业部", "2026A027192", "TGG919BDP-1/1", "品项", "折弯", 100, 40, 60, 20, "2026-09-16", "夹具异常"]]
       );
       const result = await service.preview("mps-process-reports", file, actor, "PENDING");
 
@@ -386,6 +391,7 @@ describe("MasterPlanSpreadsheetService", () => {
       expect(application.validateImportUpdates).toHaveBeenCalledWith("mps-process-reports", [
         expect.objectContaining({ id: null, expectedVersion: null, values: { weeklyPlanId, processCode: "bending", productionDate: "2026-09-16", productionQuantity: "20", exceptionText: "夹具异常" } })
       ], actor);
+      expect(JSON.stringify(application.validateImportUpdates.mock.calls)).not.toContain("恶意修改事业部");
     });
 
     it("rejects a stale task version and an unknown task per row before any write", async () => {
@@ -434,7 +440,7 @@ describe("MasterPlanSpreadsheetService", () => {
       application.importUpdates.mockResolvedValue({ total: 1, created: 1, updated: 0, repeated: false });
       /* 用户下载待报工模板后只填写“本次报工数量/生产日期”，其余列保持系统导出值。 */
       const filled = new ExcelJS.Workbook(); await filled.xlsx.load(await service.template("mps-process-reports", actor, "PENDING") as never);
-      const sheet = filled.worksheets[0]!; sheet.getRow(2).getCell(10).value = 20; sheet.getRow(2).getCell(11).value = new Date("2026-09-16T00:00:00Z");
+      const sheet = filled.worksheets[0]!; sheet.getRow(2).getCell(11).value = 20; sheet.getRow(2).getCell(12).value = new Date("2026-09-16T00:00:00Z");
       const buffer = Buffer.from(await filled.xlsx.writeBuffer());
       const file = { originalname: "pending.xlsx", buffer } as Express.Multer.File;
       application.validateImportUpdates.mockResolvedValue([]);

@@ -27,10 +27,10 @@ const task = {
 describe("KN-PR-001 pending process reporting view", () => {
   it("defines the pending view fields once, in the approved order, with the reporting inputs", () => {
     expect(PROCESS_REPORT_PENDING_FIELDS.map((field) => field.label)).toEqual([
-      "订单编号", "品项编码", "品项名称", "工序", "计划数量", "累计报工", "剩余数量", "本次报工数量", "生产日期", "异常"
+      "事业部", "订单编号", "品项编码", "品项名称", "工序", "计划数量", "累计报工", "剩余数量", "本次报工数量", "生产日期", "异常"
     ]);
     expect(PROCESS_REPORT_PENDING_FIELDS.map((field) => field.key)).toEqual([
-      "orderNumber", "itemCode", "itemName", "processCode", "plannedQuantity",
+      "divisionId", "orderNumber", "itemCode", "itemName", "processCode", "plannedQuantity",
       "cumulativeReportedQuantity", "remainingQuantity", "productionQuantity", "productionDate", "exceptionText"
     ]);
     const fields = processReportPendingFields();
@@ -65,6 +65,25 @@ describe("KN-PR-001 pending process reporting view", () => {
     expect(result.visibleFields).toEqual(expect.arrayContaining(["cumulativeReportedQuantity", "remainingQuantity"]));
   });
 
+  it("resolves each pending task division from its weekly plan to the organization path", async () => {
+    directory.listEnabled.mockResolvedValue([
+      { id: "div-a", name: "事业部甲", pathLabel: "集团 / 事业部甲" },
+      { id: "div-b", name: "事业部乙", pathLabel: "集团 / 事业部乙" }
+    ] as never);
+    const query = jest.fn(async (...args: [string, unknown[]?]) => args[0].includes("count(*)") ? [{ count: 3 }] : [
+      { ...task, id: "task-a", divisionId: "div-a" }, { ...task, id: "task-b", divisionId: "div-b" },
+      { ...task, id: "task-disabled", divisionId: "div-disabled", divisionName: "事业部停用" }
+    ]);
+    const result = await new MasterPlanQueryService({ query } as never, directory as never).list("mps-process-reports", { view: "PENDING", search: "事业部乙" }, admin);
+    expect(result.visibleFields[0]).toBe("divisionId");
+    expect(result.rows.map((row: Record<string, unknown>) => [row.divisionId, row.divisionName])).toEqual([
+      ["div-a", "集团 / 事业部甲"], ["div-b", "集团 / 事业部乙"], ["div-disabled", "事业部停用"]
+    ]);
+    expect(query.mock.calls.map(([sql]) => String(sql)).join(" ")).toContain("LEFT JOIN organization_units division ON division.id=weekly.division_id");
+    expect(query.mock.calls.some(([, params]) => params?.some((value) => Array.isArray(value) && value.includes("div-b")))).toBe(true);
+    directory.listEnabled.mockResolvedValue([]);
+  });
+
   it("allows a scoped ordinary table reader to receive both derived fields without per-field grants", async () => {
     const divisionId = "88888888-8888-4888-8888-888888888888";
     const scopedReader = actor(["mps-process-reports:*:read"], [{
@@ -97,6 +116,7 @@ describe("KN-PR-001 pending process reporting view", () => {
     expect(result.rows[0]).toMatchObject({ canUpdate: false, canDelete: false, pendingTask: true });
     expect(result.visibleFields).not.toContain("__rowActions");
     const metadata = new MasterPlanQueryService({} as never, directory as never).metadata("mps-process-reports", admin);
+    expect(metadata.fields[0]).toMatchObject({ key: "divisionId", label: "事业部", type: "department", editable: false });
     expect(metadata.pendingFields?.map((field) => field.label)).toEqual(PROCESS_REPORT_PENDING_FIELDS.map((field) => field.label));
     expect(metadata.actions.reportProcess).toBe(true);
   });

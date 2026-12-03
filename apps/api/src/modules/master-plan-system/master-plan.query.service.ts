@@ -324,6 +324,7 @@ export class MasterPlanQueryService {
       const searchableFields = visibleFields.filter((field) => !["divisionId", ...pendingInputKeys].includes(field) && columns[field]);
       params.push(`%${search}%`);
       const alternatives = searchableFields.map((field) => `COALESCE(${this.expression(columns[field]!)}::text,'') ILIKE $${params.length}`);
+      if (visibleFields.includes("divisionId")) alternatives.push(`COALESCE(record.division_name,'') ILIKE $${params.length}`);
       for (const field of searchableFields) {
         const optionValues = this.resolveOptionFilterValues(resource, field, search);
         if (!optionValues?.length) continue;
@@ -358,11 +359,13 @@ export class MasterPlanQueryService {
     if (sort && (!columns[sort] || pendingInputKeys.includes(sort))) throw new BadRequestException("排序字段无效");
     if (sort && !visibleFields.includes(sort)) throw new ForbiddenException("当前权限组不能按该字段排序");
     const orderBy = sort ? `${this.expression(columns[sort]!)} ${input.sortOrder === "desc" ? "DESC" : "ASC"} NULLS LAST,record.id` : "record.order_number,record.item_code,record.delivery_number::numeric,record.process_code,record.id";
-    const selected = visibleFields.map((field) => `${this.expression(columns[field]!)} "${field}"`); const dataParams = [...params, pageSize, (page - 1) * pageSize];
+    const selected = visibleFields.map((field) => `${this.expression(columns[field]!)} "${field}"`);
+    if (visibleFields.includes("divisionId")) selected.push('record.division_name "divisionName"');
+    const dataParams = [...params, pageSize, (page - 1) * pageSize];
     const rows = await db.query(`WITH record AS (${source}) SELECT record.id,record.version,record."weeklyPlanId",false "canUpdate",false "canDelete",true "pendingTask",${selected.join(",")} FROM record WHERE ${where} ORDER BY ${orderBy} LIMIT $${dataParams.length - 1} OFFSET $${dataParams.length}`, dataParams);
     const paths = new Map(organizations.map((option) => [option.id, option.pathLabel]));
     for (const row of rows) {
-      if (visibleFields.includes("divisionId")) row.divisionName = paths.get(String(row.divisionId ?? "")) ?? null;
+      if (visibleFields.includes("divisionId")) row.divisionName = paths.get(String(row.divisionId ?? "")) ?? row.divisionName ?? null;
     }
     return { rows, total: Number(count), page, pageSize, visibleFields, view: "PENDING" as const };
   }

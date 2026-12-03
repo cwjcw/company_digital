@@ -63,6 +63,7 @@ export function hasFieldPermission(resource: string, field: string, action: "rea
 }
 
 const pendingProcessReportDerivedFields = new Set(["cumulativeReportedQuantity", "remainingQuantity"]);
+const pendingProcessReportNewDefaultFields = new Set(["divisionId"]);
 const newRdOrderBomSummaryFields = new Set(["initialBomCompletionRate"]);
 const rdBomSummaryDefaultHiddenFields = new Set(["sourceSyncStatus"]);
 
@@ -713,6 +714,17 @@ export function KdosDataTable<RecordType extends DataRecord>({
     const savedVisible = Array.isArray(saved?.visibleFieldKeys) ? [...new Set(saved.visibleFieldKeys.filter((key): key is string => typeof key === "string"))] : null;
     const ordered = savedOrdered.filter((key) => allowed.has(key));
     const mergedOrder = [...ordered, ...[...allowed].filter((key) => !ordered.includes(key))];
+    /* Existing PENDING layouts predate divisionId. Surface this newly available context first,
+     * while an explicitly stored key still preserves a user's order or hidden choice. */
+    if (resource === "mps-process-reports" && viewKey === "PENDING") {
+      for (const key of pendingProcessReportNewDefaultFields) {
+        if (allowed.has(key) && !savedOrdered.includes(key)) {
+          const index = mergedOrder.indexOf(key);
+          if (index >= 0) mergedOrder.splice(index, 1);
+          mergedOrder.unshift(key);
+        }
+      }
+    }
     const isRdBomSummary = resource === "rd-order-bom-report" && ["rd-bom-orders", "rd-bom-divisions"].includes(viewKey ?? "");
     const visible = savedVisible
       ? [...new Set(savedVisible.filter((key) => allowed.has(key)))]
@@ -721,10 +733,13 @@ export function KdosDataTable<RecordType extends DataRecord>({
       /*
        * Older layouts were saved while these derived fields were unavailable to the field selector.
        * Such keys are absent from both arrays. A key present in order but absent from visibility is
-       * an explicit user hide and remains hidden. This only adds the two PENDING derived fields.
+       * an explicit user hide and remains hidden. Newly available context fields are handled separately.
        */
       for (const key of pendingProcessReportDerivedFields) {
         if (allowed.has(key) && !savedOrdered.includes(key) && !savedVisible.includes(key)) visible.push(key);
+      }
+      for (const key of pendingProcessReportNewDefaultFields) {
+        if (allowed.has(key) && !savedOrdered.includes(key) && !savedVisible.includes(key)) visible.unshift(key);
       }
     }
     if (resource === "rd-order-bom-report" && viewKey === "rd-bom-orders" && savedVisible) {
@@ -738,7 +753,14 @@ export function KdosDataTable<RecordType extends DataRecord>({
       : {};
     setVisibleKeys(visible); setOrderedKeys(mergedOrder); setColumnWidths(widths);
     columnWidthsRef.current = widths;
-    setPinnedKeys((Array.isArray(saved?.pinnedFieldKeys) ? saved.pinnedFieldKeys : []).filter((key): key is string => typeof key === "string" && allowed.has(key) && visible.includes(key)));
+    const pinned = (Array.isArray(saved?.pinnedFieldKeys) ? saved.pinnedFieldKeys : [])
+      .filter((key): key is string => typeof key === "string" && allowed.has(key) && visible.includes(key));
+    if (resource === "mps-process-reports" && viewKey === "PENDING" && pinned.length > 0) {
+      for (const key of pendingProcessReportNewDefaultFields) {
+        if (allowed.has(key) && visible.includes(key) && !savedOrdered.includes(key) && !pinned.includes(key)) pinned.unshift(key);
+      }
+    }
+    setPinnedKeys(pinned);
     appliedPreferenceIdentity.current = preferenceIdentity;
     setPreferenceDirty(false); setLoadedPreferenceIdentity(preferenceIdentity);
   }, [simple, displayPreference.isLoading, displayPreference.isError, displayPreference.dataUpdatedAt, displayPreference.data, availableFieldSignature, preferenceIdentity, preferenceDirty, resource, viewKey]);
