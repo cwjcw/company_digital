@@ -1,5 +1,6 @@
 # KDOS engineering rules
 
+- KDOS 开发、测试、排障和发布命令保存的日志统一放在本项目 `outputs/logs/YYYY-MM-DD/<task-slug>/<YYYYMMDDTHHMMSS+0800>-<step>-<attempt>.log`，日期/时间使用 Asia/Shanghai；执行前创建任务目录，并在进度文件记录路径。禁止将日志散落在 `/data/work/`、`/data/automation/`、仓库根目录或任意临时工作目录。运行服务继续使用已有 Docker/systemd 日志设施；留存、归档和敏感信息规则见 `docs/operations/LOGGING.md`。日志和本地归档不得提交 Git。
 - KDOS 正式开发工作区固定为 `/data/automation/code/work/PMC/knweb`。日常功能开发、Bug 修复和小范围优化默认直接在 `main` 开发；只有大规模重构、高风险变更或确有并行隔离需要时才使用临时功能分支。未经用户明确授权，不新建分支或 Worktree。分支整合、GitHub 同步及保全要求遵守 `.agents/skills/kdos-form-platform/SKILL.md` 第 1.1 节；该规则适用于所有 KDOS 开发任务。
 - 新建或调整 KDOS 业务表单页面布局时，读取 `.agents/skills/form-layout-design/SKILL.md`；目录即项目 Skill 入口，按其 description 自动识别适用任务。字段、权限和业务规则仍遵守 `kdos-form-platform` 与业务 `docskill`。
 - 新建或修改业务表格行级编辑、新增/查看/编辑弹窗及主子表回填保存时，读取 `.agents/skills/form-modal-edit/SKILL.md`；目录即项目 Skill 入口，按其 description 自动识别适用任务。业务权限、状态和数据生命周期仍遵守 `kdos-form-platform` 与业务 `docskill`。

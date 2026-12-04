@@ -2,6 +2,8 @@
 
 KDOS 标准验证入口为仓库根目录 `scripts/verify.sh`，包装命令为 `pnpm verify:quick`、`pnpm verify:full` 和 `pnpm verify:release`。验证使用 Node.js 24+ 与仓库锁定的 pnpm 11.20.0；脚本会拒绝不符合版本要求的环境。
 
+需要保存验证输出时，按 [日志规范](LOGGING.md) 写入本项目 `outputs/logs/YYYY-MM-DD/<task-slug>/`，记录命令、退出码和结果；不得将日志写到 `/data/work/` 根目录。重定向或 `tee` 必须保留原验证命令的失败状态。
+
 ## 日常定向验证
 
 按变更面指定测试文件，路径相对于对应模块：

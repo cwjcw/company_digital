@@ -1,5 +1,9 @@
 # KDOS runbook
 
+## 日志存放
+
+开发、测试、人工排障和发布命令的日志按 [KDOS 日志规范](operations/LOGGING.md) 保存到本项目 `outputs/logs/YYYY-MM-DD/<task-slug>/`；禁止散落到 `/data/work/` 等共享根目录。运行服务继续使用现有 Docker/systemd 日志设施，导出的排障副本按任务归档。日志、归档清单及本地报告不提交 Git。
+
 ## Prerequisites and startup
 
 Use Node.js 24, pnpm 11, Docker Engine and Compose. Copy `.env.example` to `.env`, generate independent JWT secrets and database password, then keep the file mode restricted.
