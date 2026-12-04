@@ -159,6 +159,7 @@ integration("Allocation division transfer actual PostgreSQL, isolated fixture",(
         await manager.query("DELETE FROM mps_monthly_plans WHERE tenant_id=$1 AND order_number='TRANSFER-ROUTE-ORDER'",[tenant]);
         await manager.query("DELETE FROM mps_group_plans WHERE tenant_id=$1 AND order_number='TRANSFER-ROUTE-ORDER'",[tenant]);
         await manager.query("DELETE FROM mps_order_allocations WHERE tenant_id=$1 AND order_number='TRANSFER-ROUTE-ORDER'",[tenant]);
+        for(const table of ["mps_base_plans","mps_monthly_plans","mps_group_plans","mps_order_allocations"]) await manager.query(`DELETE FROM ${table} WHERE tenant_id=$1 AND order_number LIKE 'TRANSFER-GROUP-%'`,[tenant]);
         await manager.query("DELETE FROM mps_division_process_configs WHERE tenant_id=$1",[tenant]);
         await manager.query("DELETE FROM mps_group_plans WHERE tenant_id=$1 AND order_number=ANY($2::text[])",[tenant,["TRANSFER-TEST-ORDER","TRANSFER-INBOUND-ORDER","TRANSFER-MONTH-ORDER","TRANSFER-BASE-ORDER","TRANSFER-SAFE-WEEK-ORDER"]]);
         await manager.query("DELETE FROM mps_monthly_plans WHERE tenant_id=$1 AND order_number='TRANSFER-INBOUND-ORDER'",[tenant]);
@@ -275,7 +276,7 @@ integration("Allocation division transfer actual PostgreSQL, isolated fixture",(
       VALUES($1::uuid,$2,'TRANSFER-MONTH-ORDER','TRANSFER-MONTH-ITEM','TEST-CUSTOMER','第二条分配来源','已审核',5,$3::uuid,$4::uuid,$4::uuid,true)`,[secondSourceId,tenant,sourceDivision,MASTER_PLAN_SYSTEM_USER_ID]);
     const multipleSources=await service.previewAllocationDivisionTransfer(monthlyAllocationId,{targetDivisionId:targetDivision,expectedVersion:1},actor());
     expect(multipleSources.canTransfer).toBe(false);
-    expect(multipleSources.reasons).toContain("同订单品项存在多条有效分配来源，不能单独迁移月度计划");
+    expect(multipleSources.reasons).toContain("分配来源组与月度计划稳定关联不完整或来源锚点不在组内");
     await db.query("DELETE FROM rd_allocation_bom_state WHERE tenant_id=$1 AND allocation_id=$2::uuid",[tenant,secondSourceId]);
     await db.query("DELETE FROM mps_order_allocations WHERE tenant_id=$1 AND id=$2::uuid",[tenant,secondSourceId]);
     const stalePreview=await service.previewAllocationDivisionTransfer(monthlyAllocationId,{targetDivisionId:targetDivision,expectedVersion:1},actor());
@@ -355,6 +356,87 @@ integration("Allocation division transfer actual PostgreSQL, isolated fixture",(
       await manager.query("DELETE FROM organization_units WHERE id=$1::uuid",[procurement]);
     });
     temporaryProcurementId=undefined;
+  });
+
+  async function groupedFixture(){
+    const first=randomUUID(),second=randomUUID(),monthly=randomUUID(),base=randomUUID(),order=`TRANSFER-GROUP-${randomUUID()}`;
+    await db.query(`INSERT INTO mps_order_allocations(id,tenant_id,order_number,item_code,customer_code,item_name,unit,order_status,allocated_quantity,division_id,created_by,updated_by,manually_maintained)
+      VALUES($1,$2,$3,'GROUP-ITEM','TEST-CUSTOMER','多来源测试品项','米','已审核',5.9,$4,$5,$5,true)`,[first,tenant,order,sourceDivision,MASTER_PLAN_SYSTEM_USER_ID]);
+    await db.query(`INSERT INTO mps_monthly_plans(id,tenant_id,allocation_id,order_number,item_code,customer_code,division_id,required_quantity,pending_quantity,created_by,updated_by)
+      VALUES($1,$2,$3,$4,'GROUP-ITEM','TEST-CUSTOMER',$5,9.8,9.8,$6,$6)`,[monthly,tenant,first,order,sourceDivision,MASTER_PLAN_SYSTEM_USER_ID]);
+    await db.transaction(async manager=>{
+      await manager.query("SELECT set_config('app.tenant_id',$1,true)",[tenant]);
+      const [row]=await manager.query("SELECT * FROM mps_order_allocations WHERE tenant_id=$1 AND id=$2",[tenant,first]);
+      await linkNewDemandRecord(manager,'mps-order-allocations',row,'0199bb00-0000-7000-8000-000000000108','隔离测试用户',`group-fixture-${order}`);
+    });
+    await db.query(`INSERT INTO mps_order_allocations(id,tenant_id,monthly_plan_id,order_number,item_code,customer_code,item_name,unit,order_status,allocated_quantity,division_id,created_by,updated_by,manually_maintained)
+      VALUES($1,$2,$3,$4,'GROUP-ITEM','TEST-CUSTOMER','多来源测试品项','米','已审核',3.9,$5,$6,$6,true)`,[second,tenant,monthly,order,sourceDivision,MASTER_PLAN_SYSTEM_USER_ID]);
+    await db.query(`INSERT INTO mps_base_plans(id,tenant_id,monthly_plan_id,division_id,customer_code,order_number,item_code,item_name,delivery_number,latest_customer_due_date,planned_quantity,latest_review_due_date,created_by,updated_by)
+      VALUES($1,$2,$3,$4,'TEST-CUSTOMER',$5,'GROUP-ITEM','多来源测试品项',1,'2026-12-31',9.8,'2026-12-20',$6,$6)`,[base,tenant,monthly,sourceDivision,order,MASTER_PLAN_SYSTEM_USER_ID]);
+    return {first,second,monthly,base,order};
+  }
+
+  it("transfers a complete aggregate from a non-anchor source, preserves both quantities and plan IDs, and retries idempotently",async()=>{
+    const f=await groupedFixture();
+    const preview=(await request(httpApp.getHttpServer()).post(`/api/v1/master-plan-system/resources/mps-order-allocations/${f.second}/division-transfer/preview`)
+      .send({targetDivisionId:targetDivision,expectedVersion:1}).expect(201)).body;
+    expect(preview).toMatchObject({canTransfer:true,allocationCount:2,totalAllocatedQuantity:"9.8",monthlyPlanCount:1,basePlanCount:1});
+    expect(preview.allocations.map((row:{id:string})=>row.id).sort()).toEqual([f.first,f.second].sort());
+    const command={targetDivisionId:targetDivision,expectedVersion:1,previewFingerprint:preview.previewFingerprint,reason:"完整来源组转移测试",idempotencyKey:randomUUID()};
+    await expect(service.confirmAllocationDivisionTransfer(f.second,command,actor())).rejects.toThrow("必须明确确认完整来源组转移");
+    const result=(await request(httpApp.getHttpServer()).post(`/api/v1/master-plan-system/resources/mps-order-allocations/${f.second}/division-transfer/confirm`)
+      .send({...command,confirmSourceGroup:true}).expect(201)).body;
+    expect(result.persisted).toMatchObject({allocationDivisionId:targetDivision,monthlyPlanId:f.monthly,basePlanId:f.base,baseDivisionId:targetDivision});
+    await expect(service.confirmAllocationDivisionTransfer(f.second,{...command,confirmSourceGroup:true},actor())).resolves.toMatchObject({repeated:true});
+    await db.transaction(async manager=>{
+      await manager.query("SELECT set_config('app.tenant_id',$1,true)",[tenant]);
+      await reconcileAllocationPlans(manager,tenant,MASTER_PLAN_SYSTEM_USER_ID,"隔离分配组测试");
+      await reconcileMonthlyBasePlans(manager,tenant,MASTER_PLAN_SYSTEM_USER_ID,"隔离分配组测试",[f.monthly]);
+    });
+    const members=await db.query("SELECT id,division_id,allocated_quantity,monthly_plan_id FROM mps_order_allocations WHERE tenant_id=$1 AND order_number=$2 ORDER BY allocated_quantity",[tenant,f.order]);
+    expect(members).toEqual([
+      expect.objectContaining({id:f.second,division_id:targetDivision,allocated_quantity:"3.9000",monthly_plan_id:f.monthly}),
+      expect.objectContaining({id:f.first,division_id:targetDivision,allocated_quantity:"5.9000",monthly_plan_id:f.monthly})]);
+    expect(await db.query("SELECT id,required_quantity,allocation_id FROM mps_monthly_plans WHERE tenant_id=$1 AND order_number=$2",[tenant,f.order])).toEqual([expect.objectContaining({id:f.monthly,required_quantity:"9.8000",allocation_id:f.first})]);
+    expect(await db.query("SELECT id,planned_quantity,latest_review_due_date::text review_due FROM mps_base_plans WHERE tenant_id=$1 AND order_number=$2",[tenant,f.order])).toEqual([expect.objectContaining({id:f.base,planned_quantity:"9.8000",review_due:"2026-12-20"})]);
+    for(const id of [f.first,f.second]) expect(await db.query("SELECT id FROM audit_logs WHERE tenant_id=$1 AND record_id=$2 AND action='mps-order-allocations.division_transferred'",[tenant,id])).toHaveLength(1);
+  });
+
+  it("invalidates the complete preview after a sibling version or source membership changes and rejects quantity conflicts",async()=>{
+    const f=await groupedFixture();
+    const preview=await service.previewAllocationDivisionTransfer(f.second,{targetDivisionId:targetDivision,expectedVersion:1},actor());
+    await db.query("UPDATE mps_order_allocations SET version=version+1 WHERE tenant_id=$1 AND id=$2",[tenant,f.first]);
+    const command={targetDivisionId:targetDivision,expectedVersion:1,previewFingerprint:preview.previewFingerprint,confirmSourceGroup:true,reason:"来源并发测试",idempotencyKey:randomUUID()};
+    await expect(service.confirmAllocationDivisionTransfer(f.second,command,actor())).rejects.toThrow("预览后相关数据已变化");
+    const fresh=await service.previewAllocationDivisionTransfer(f.second,{targetDivisionId:targetDivision,expectedVersion:1},actor());
+    await db.query(`INSERT INTO mps_order_allocations(tenant_id,monthly_plan_id,order_number,item_code,customer_code,unit,order_status,allocated_quantity,division_id,created_by,updated_by,manually_maintained)
+      VALUES($1,$2,$3,'GROUP-ITEM','TEST-CUSTOMER','米','已审核',1,$4,$5,$5,true)`,[tenant,f.monthly,f.order,sourceDivision,MASTER_PLAN_SYSTEM_USER_ID]);
+    await expect(service.confirmAllocationDivisionTransfer(f.second,{...command,previewFingerprint:fresh.previewFingerprint},actor())).rejects.toThrow("预览后相关数据已变化");
+    expect((await service.previewAllocationDivisionTransfer(f.second,{targetDivisionId:targetDivision},actor())).reasons).toContain("来源组合计数量与月度需求不一致，请先核对数量");
+    expect(await db.query("SELECT id FROM idempotency_keys WHERE key=$1",[`mps-allocation-division-transfer:${tenant}:${MASTER_PLAN_SYSTEM_USER_ID}:${command.idempotencyKey}`])).toHaveLength(0);
+    expect(await db.query("SELECT id FROM mps_order_allocations WHERE tenant_id=$1 AND order_number=$2 AND division_id=$3",[tenant,f.order,sourceDivision])).toHaveLength(3);
+  });
+
+  it("checks sibling row scope and quantity field visibility instead of trusting permission on the clicked row",async()=>{
+    const f=await groupedFixture();
+    await db.query("UPDATE mps_order_allocations SET created_by='0199bb00-0000-7000-8000-000000000108' WHERE tenant_id=$1 AND id=$2",[tenant,f.first]);
+    const restricted={...actor(),isSystemAdmin:false,permissions:["mps-order-allocations:*:read","mps-order-allocations:*:update","mps-order-allocations:divisionId:update","mps-order-allocations:allocatedQuantity:read",...['mps-monthly-plans','mps-base-plans','mps-weekly-plans','mps-shipping-plans'].flatMap(resource=>[`${resource}:*:read`,`${resource}:*:update`,`${resource}:divisionId:update`])],tableDataScopes:[{resource:"mps-order-allocations",scope:"OWN",actions:["read","update"]},...["mps-monthly-plans","mps-base-plans","mps-weekly-plans","mps-shipping-plans"].map(resource=>({resource,scope:"ALL"}))]};
+    await expect(service.previewAllocationDivisionTransfer(f.second,{targetDivisionId:targetDivision},restricted)).rejects.toThrow("完整分配来源组");
+    await expect(service.previewAllocationDivisionTransfer(f.second,{targetDivisionId:targetDivision},{...restricted,tableDataScopes:restricted.tableDataScopes.map(scope=>({...scope,scope:"ALL"})),permissions:restricted.permissions.filter(value=>!value.endsWith("allocatedQuantity:read"))})).rejects.toThrow("分配数量读取权限");
+  });
+
+  it("rolls back every source and linked plan if a later plan audit fails",async()=>{
+    const f=await groupedFixture();
+    const preview=await service.previewAllocationDivisionTransfer(f.second,{targetDivisionId:targetDivision},actor());
+    const originalAudit=(service as any).audit.bind(service);
+    const spy=jest.spyOn(service as any,"audit").mockImplementation(async(...args:any[])=>{
+      if(args[4]==="mps_base_plans.division_transferred")throw new Error("injected group audit failure");
+      return originalAudit(...args);
+    });
+    try{await expect(service.confirmAllocationDivisionTransfer(f.second,{targetDivisionId:targetDivision,expectedVersion:1,previewFingerprint:preview.previewFingerprint,confirmSourceGroup:true,reason:"原子回滚测试",idempotencyKey:randomUUID()},actor())).rejects.toThrow("injected group audit failure");}finally{spy.mockRestore();}
+    expect(await db.query("SELECT id FROM mps_order_allocations WHERE tenant_id=$1 AND order_number=$2 AND division_id=$3",[tenant,f.order,sourceDivision])).toHaveLength(2);
+    expect((await db.query("SELECT division_id FROM mps_monthly_plans WHERE tenant_id=$1 AND id=$2",[tenant,f.monthly]))[0].division_id).toBe(sourceDivision);
+    expect(await db.query("SELECT id FROM audit_logs WHERE tenant_id=$1 AND record_id=ANY($2::text[]) AND action='mps-order-allocations.division_transferred'",[tenant,[f.first,f.second]])).toHaveLength(0);
   });
 
   it("moves one explicitly linked monthly, shipping, and base chain without replacing IDs or manual fields",async()=>{

@@ -25,7 +25,7 @@ type ProcessOption = { code: string; name: string; order: number };
 type Metadata = { resource: string; quantities?: {schemaReady:boolean;canRead:boolean}; demandLinks?: {schemaReady:boolean;canBind:boolean;canRead?:boolean}; lifecycle?: MpsLifecycleAvailability; fields: TablePermissionFieldDefinition[]; createFields: TablePermissionFieldDefinition[]; pendingFields?: PendingField[]; processes?: ProcessOption[]; actions: { create: boolean; createTemplate?: boolean; update: boolean; delete: boolean; import: boolean; updateTemplate?: boolean; export: boolean; batchUpdate: boolean; viewWeekly?: boolean; reportProcess?: boolean } };
 type Reconciliation = { status: string; message: string | null };
 type AllocationTransferTracking = { allocationId:string; requestId:string; status:string; message:string|null };
-type AllocationDivisionTransferPreview = { allocationId:string; version:number; currentDivisionId:string; targetDivisionId:string; canTransfer:boolean; reasons:string[]; previewFingerprint:string };
+type AllocationDivisionTransferPreview = { allocationId:string; version:number; currentDivisionId:string; targetDivisionId:string; canTransfer:boolean; reasons:string[]; previewFingerprint:string; allocationCount?:number; totalAllocatedQuantity?:string; allocations?:Array<{id:string;allocatedQuantity:string}> };
 /** 报工类资源写入后需要联动失效的事业部计划视图（周计划/月度计划都直接展示执行汇总）。 */
 const reportDependentResources = ["mps-weekly-plans", "mps-monthly-plans"];
 const reportResources = new Set(["mps-process-reports", "mps-weekly-process-plans", "mps-material-reports", "mps-outsourcing-reports", "mps-technical-reports"]);
@@ -137,7 +137,7 @@ function InlineMasterPlanCell({ resource, field, row, value, organizations, user
   resource: string; field: TablePermissionFieldDefinition; row: any; value: unknown;
   organizations: OrganizationSelectOption[]; users: AuditDirectoryUser[]; weeklyPlans: Array<{ id: string; label: string }>;
   transferTracking?: AllocationTransferTracking;
-  onSave: (row: any, field: TablePermissionFieldDefinition, value: unknown) => Promise<void>;
+  onSave: (row: any, field: TablePermissionFieldDefinition, value: unknown) => Promise<void | false>;
 }) {
   const { editing } = useKdosTableEditMode(); const [draft, setDraft] = useState<any>(value); const [saving, setSaving] = useState(false); const lock = useRef(false);
   useEffect(() => setDraft(value), [value]);
@@ -148,7 +148,7 @@ function InlineMasterPlanCell({ resource, field, row, value, organizations, user
     const previous = value == null ? null : String(value); const comparable = normalized == null || normalized === "" ? null : String(normalized);
     if (lock.current || previous === comparable) return;
     lock.current = true; setSaving(true);
-    try { await onSave(row, field, normalized); }
+    try { if(await onSave(row, field, normalized)===false) setDraft(value); }
     catch { setDraft(value); }
     finally { lock.current = false; setSaving(false); }
   };
@@ -444,7 +444,7 @@ function RowActions({ metadata, row, onEdit, onSync, onRefreshExecution, onRepor
 }
 
 export function MasterPlanResourcePage({ resource }: { resource: string }) {
-  const { message: appMessage } = AntApp.useApp();
+  const { message: appMessage, modal: appModal } = AntApp.useApp();
   const info = definitionMap.get(resource as any);
   const queryClient = useQueryClient(); const navigate = useNavigate(); const [searchParams] = useSearchParams(); const basePlanId = resource === "mps-weekly-plans" ? searchParams.get("basePlanId") ?? undefined : undefined;
   const [tableQuery, setTableQuery] = useState(initialQuery); const [view, setView] = useState("ALL");
@@ -533,11 +533,22 @@ export function MasterPlanResourcePage({ resource }: { resource: string }) {
       if(resource==="mps-order-allocations" && field.key==="divisionId") {
         const preview=await api<AllocationDivisionTransferPreview>(`/master-plan-system/resources/mps-order-allocations/${row.id}/division-transfer/preview`,{method:"POST",body:JSON.stringify({targetDivisionId:value,expectedVersion:row.version})});
         if(!preview.canTransfer)throw new Error(preview.reasons?.length?preview.reasons.join("；"):"该记录当前不满足安全变更条件");
-        const requestId=globalThis.crypto.randomUUID();
         const divisionName=(id:string)=>organizations.data?.find(option=>option.id===id)?.pathLabel??id;
+        const grouped=Number(preview.allocationCount??1)>1;
+        if(grouped){
+          const confirmed=await new Promise<boolean>(resolve=>appModal.confirm({
+            title:"整组变更承接事业部",
+            content:<Space direction="vertical"><span>同订单品项的 {preview.allocationCount} 条分配共享一套计划，将全部转入{divisionName(preview.targetDivisionId)}。</span>
+              <span>分配数量：{preview.allocations?.map(source=>source.allocatedQuantity).join(" + ")}；合计：{preview.totalAllocatedQuantity}。</span>
+              <span>已有月度、基础及后续计划将一并转移，数量保持不变。仅转移其中一条需要另行拆分需求。</span></Space>,
+            okText:"确认整组转移",cancelText:"取消",onOk:()=>{resolve(true);},onCancel:()=>{resolve(false);}
+          }));
+          if(!confirmed){void refresh();return false;}
+        }
+        const requestId=globalThis.crypto.randomUUID();
         const reason=`手工修正承接事业部：${divisionName(preview.currentDivisionId)}→${divisionName(preview.targetDivisionId)}`;
         try {
-          const result=await api<{status:string;message:string|null}>(`/master-plan-system/resources/mps-order-allocations/${row.id}/division-transfer/confirm`,{method:"POST",body:JSON.stringify({targetDivisionId:preview.targetDivisionId,expectedVersion:preview.version,previewFingerprint:preview.previewFingerprint,reason,idempotencyKey:requestId})});
+          const result=await api<{status:string;message:string|null}>(`/master-plan-system/resources/mps-order-allocations/${row.id}/division-transfer/confirm`,{method:"POST",body:JSON.stringify({targetDivisionId:preview.targetDivisionId,expectedVersion:preview.version,previewFingerprint:preview.previewFingerprint,reason,idempotencyKey:requestId,...(grouped?{confirmSourceGroup:true}:{})})});
           setAllocationTransferTracking(current=>({...current,[row.id]:{allocationId:row.id,requestId,status:result.status||"PENDING",message:result.message??"事业部变更已提交，后续计划正在同步。"}}));
           void refresh();void refreshAllocationPlans();
           return;
@@ -574,7 +585,7 @@ export function MasterPlanResourcePage({ resource }: { resource: string }) {
         message.success(`${field.label}已保存`);
       }
     } catch (error) { message.error((error as Error).message || `${field.label}保存失败`); throw error; }
-  }, [appMessage, applyReconciliationFeedback, organizations.data, queryClient, refresh, refreshAllocationPlans, refreshExecutionPlans, refreshRelatedPlans, resource, sessionSubject]);
+  }, [appMessage, appModal, applyReconciliationFeedback, organizations.data, queryClient, refresh, refreshAllocationPlans, refreshExecutionPlans, refreshRelatedPlans, resource, sessionSubject]);
   /**
    * KN-MPS-WO-001：生产日期一次 PATCH 两个原子字段（productionStartDate + productionEndDate），
    * 仍带 expectedVersion 乐观锁；服务端负责「同时为空或同时有值 + 开始不晚于结束」的最终校验。

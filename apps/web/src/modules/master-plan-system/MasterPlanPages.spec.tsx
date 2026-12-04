@@ -9,12 +9,13 @@ import { MasterPlanResourcePage } from "./MasterPlanPages";
 
 vi.mock("../../api", async (importOriginal) => ({ ...(await importOriginal<typeof import("../../api")>()), api: vi.fn() }));
 
+const groupConfirm = vi.hoisted(()=>vi.fn());
 const appMessage = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn(), destroy: vi.fn() }));
 vi.mock("antd", async (importOriginal) => {
   const actual = await importOriginal<typeof import("antd")>();
   const RealApp = actual.App;
   const stubNotification = { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn(), open: vi.fn(), destroy: vi.fn() };
-  const stubModal = { confirm: vi.fn(), info: vi.fn(), success: vi.fn(), error: vi.fn(), warning: vi.fn(), destroy: vi.fn() };
+  const stubModal = { confirm: groupConfirm, info: vi.fn(), success: vi.fn(), error: vi.fn(), warning: vi.fn(), destroy: vi.fn() };
   const App = ((props: Parameters<typeof RealApp>[0]) => RealApp(props)) as typeof RealApp;
   (App as unknown as { useApp: () => unknown }).useApp = () => ({ message: appMessage, notification: stubNotification, modal: stubModal });
   return { ...actual, App, message: appMessage };
@@ -324,7 +325,7 @@ describe("MasterPlanResourcePage create feedback", () => {
 
 describe("allocation division autosave",()=>{
   const oldDivision="33333333-3333-4333-8333-333333333333",targetDivision="44444444-4444-4444-8444-444444444444";
-  const configure=({previewAllowed=true,confirmBehavior="success",status="PENDING"}:{previewAllowed?:boolean;confirmBehavior?:"success"|"committed-timeout"|"rejected";status?:string}={})=>{
+  const configure=({previewAllowed=true,grouped=false,confirmBehavior="success",status="PENDING"}:{previewAllowed?:boolean;grouped?:boolean;confirmBehavior?:"success"|"committed-timeout"|"rejected";status?:string}={})=>{
     vi.clearAllMocks();localStorage.clear();localStorage.setItem("sessionUser",JSON.stringify({sub:"allocation-user",permissions:["*"]}));
     let division=oldDivision,confirmCalls=0,listReads=0;
     vi.mocked(api).mockImplementation(async(path:string,init?:RequestInit)=>{
@@ -332,9 +333,9 @@ describe("allocation division autosave",()=>{
       if(path==="/directory/users")return [] as never;
       if(path.endsWith("/meta")){const fields=tablePermissionFieldsFor("mps-order-allocations");return {resource:"mps-order-allocations",fields,createFields:[],actions:{create:true,update:true,delete:false,import:false,export:false,batchUpdate:true}} as never;}
       if(path.startsWith("/master-plan-system/resources/mps-order-allocations?")&&!init){listReads++;return {rows:[{id:"row-1",version:4,orderNumber:"SO-1",itemCode:"ITEM-1",allocatedQuantity:"10",divisionId:division,divisionName:division===targetDivision?"事业二部":"事业一部",canUpdate:true}],total:1} as never;}
-      if(path.endsWith("/division-transfer/preview"))return {allocationId:"row-1",version:4,orderNumber:"SO-1",itemCode:"ITEM-1",currentDivisionId:oldDivision,targetDivisionId:targetDivision,targetDivisionName:"事业二部",allocatedQuantity:"10",monthlyPlanCount:1,basePlanCount:1,weeklyPlanCount:0,executionWeeklyPlanCount:0,hasInbound:false,targetMonthlyPlanCount:0,linkedPlans:{monthly:[{id:"monthly-1",version:3,plannedQuantity:"10",deliveryNumber:null,status:"ACTIVE"}],base:[{id:"base-1",version:2,plannedQuantity:"10",deliveryNumber:"001",status:"ACTIVE"}],weekly:[]},targetLinkedPlans:{monthly:[],base:[],weekly:[]},canTransfer:previewAllowed,reasons:previewAllowed?[]:["已发现实际执行事实，不能自动转移"],previewFingerprint:"synthetic"} as never;
+      if(path.endsWith("/division-transfer/preview"))return {...(grouped?{allocationCount:2,totalAllocatedQuantity:"9.8",allocations:[{id:"row-1",allocatedQuantity:"5.9"},{id:"row-2",allocatedQuantity:"3.9"}]}:{}),allocationId:"row-1",version:4,orderNumber:"SO-1",itemCode:"ITEM-1",currentDivisionId:oldDivision,targetDivisionId:targetDivision,targetDivisionName:"事业二部",allocatedQuantity:"10",monthlyPlanCount:1,basePlanCount:1,weeklyPlanCount:0,executionWeeklyPlanCount:0,hasInbound:false,targetMonthlyPlanCount:0,linkedPlans:{monthly:[{id:"monthly-1",version:3,plannedQuantity:"10",deliveryNumber:null,status:"ACTIVE"}],base:[{id:"base-1",version:2,plannedQuantity:"10",deliveryNumber:"001",status:"ACTIVE"}],weekly:[]},targetLinkedPlans:{monthly:[],base:[],weekly:[]},canTransfer:previewAllowed,reasons:previewAllowed?[]:["已发现实际执行事实，不能自动转移"],previewFingerprint:"synthetic"} as never;
       if(path.endsWith("/division-transfer/confirm")){
-        confirmCalls++;const body=JSON.parse(String(init?.body??"{}"));expect(body.reason).toBe("手工修正承接事业部：事业一部→事业二部");expect(body.idempotencyKey).toMatch(/^[0-9a-f-]{36}$/i);
+        confirmCalls++;const body=JSON.parse(String(init?.body??"{}"));if(grouped)expect(body.confirmSourceGroup).toBe(true);expect(body.reason).toBe("手工修正承接事业部：事业一部→事业二部");expect(body.idempotencyKey).toMatch(/^[0-9a-f-]{36}$/i);
         if(confirmBehavior==="rejected")throw new ApiError("执行事实保护：该计划已有入库记录",409);
         if(confirmBehavior==="committed-timeout"){division=targetDivision;throw new ApiError("请求超时",0);}
         division=targetDivision;return {status:"PENDING",message:"事业部变更已提交，后续计划正在同步。"} as never;
@@ -365,6 +366,27 @@ describe("allocation division autosave",()=>{
     expect(vi.mocked(api).mock.calls.some(([path,init])=>path.endsWith("/division-transfer/confirm")&&init?.method==="POST")).toBe(true);
     expect(vi.mocked(api).mock.calls.some(([path,init])=>path.endsWith("/row-1")&&init?.method==="PATCH")).toBe(false);
     expect(container.querySelector(".ant-table-row .ant-select-disabled")).toBeNull();
+  },15_000);
+
+  it("requires explicit confirmation of every shared-plan source and its exact total",async()=>{
+    const fixture=configure({grouped:true});await selectTarget();
+    await waitFor(()=>expect(groupConfirm).toHaveBeenCalled());
+    expect(fixture.getConfirmCalls()).toBe(0);
+    const options=groupConfirm.mock.calls.at(-1)![0];
+    expect(options.title).toBe("整组变更承接事业部");
+    render(options.content);
+    expect(screen.getByText(/合计：9.8/)).toBeInTheDocument();
+    expect(screen.getByText(/5.9 \+ 3.9/)).toBeInTheDocument();
+    await act(async()=>options.onOk());
+    await waitFor(()=>expect(fixture.getConfirmCalls()).toBe(1));
+  },15_000);
+
+  it("cancels the shared-plan transfer without a write",async()=>{
+    const fixture=configure({grouped:true});const container=await selectTarget();
+    await waitFor(()=>expect(groupConfirm).toHaveBeenCalled());
+    await act(async()=>groupConfirm.mock.calls.at(-1)![0].onCancel());
+    expect(fixture.getConfirmCalls()).toBe(0);expect(fixture.getDivision()).toBe(oldDivision);
+    await waitFor(()=>expect(container.querySelector(".kdos-organization-selected-label")?.textContent).toBe("事业一部"));
   },15_000);
 
   it("refuses a preview blocker, restores the old value and never calls confirm",async()=>{

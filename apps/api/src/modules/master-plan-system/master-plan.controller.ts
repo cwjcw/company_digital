@@ -156,7 +156,7 @@ export class MasterPlanController {
   }
 
   @Post("resources/mps-order-allocations/:id/division-transfer/confirm")
-  confirmAllocationDivisionTransfer(@Param("id") id:string,@Body() body:{targetDivisionId?:string;expectedVersion?:number;previewFingerprint?:string;reason?:string;idempotencyKey?:string},@Req() request:MasterPlanRequest) {
+  confirmAllocationDivisionTransfer(@Param("id") id:string,@Body() body:{targetDivisionId?:string;expectedVersion?:number;previewFingerprint?:string;reason?:string;idempotencyKey?:string;confirmSourceGroup?:boolean},@Req() request:MasterPlanRequest) {
     return this.application.confirmAllocationDivisionTransfer(id,body,this.actor(request));
   }
 

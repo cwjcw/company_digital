@@ -571,6 +571,7 @@ export class MasterPlanApplicationService {
       if (!this.recordAllowed(resource,{...row,division_id:target.id},actor,"update")) throw new ForbiddenException("当前数据范围不允许将需求转入目标事业部");
       if (String(row.division_id)===String(target.id)) throw new BadRequestException("目标事业部与当前事业部相同");
       const sourcePlans=await this.allocationTransferPlanCoverage(manager,actor,row.order_number,row.item_code,String(row.division_id),String(target.id));
+      const allocations=await this.allocationTransferSources(manager,actor,row,sourcePlans.monthly,String(target.id));
       const targetPlans=await this.allocationTransferPlanCoverage(manager,actor,row.order_number,row.item_code,String(target.id));
       const [facts] = await manager.query(`SELECT
         EXISTS(SELECT 1 FROM erp_staging_raw_records r JOIN finished_goods_inbound f ON f.source_database=r.source_database AND f.source_system=r.source_system AND f.source_key=r.source_id
@@ -583,14 +584,17 @@ export class MasterPlanApplicationService {
       if (row.order_status!=="已审核" || row.archived_at!=null) reasons.push("订单分配不是有效的已审核需求");
       if (new Decimal(String(row.allocated_quantity??0)).lte(0)) reasons.push("分配数量不是正数");
       if (sourcePlans.monthly.length+sourcePlans.base.length+sourcePlans.weekly.length>0) {
-        reasons.push(...await this.allocationTransferPlanMigrationBlockers(manager,actor,row,sourcePlans));
+        reasons.push(...await this.allocationTransferPlanMigrationBlockers(manager,actor,row,sourcePlans,allocations));
       } else if (row.monthly_plan_id!=null) reasons.push("订单分配声明了月度来源，但原事业部没有对应计划");
       if (targetPlans.monthly.length+targetPlans.shipping.length+targetPlans.base.length+targetPlans.weekly.length>0) reasons.push("目标事业部已存在同订单品项计划，需先核对冲突");
       if (facts.has_inbound) reasons.push("检测到入库事实，需核对其来源与归属");
       const fingerprint=createHash("sha256").update(JSON.stringify({tenantId:actor.tenantId,id:row.id,version:Number(row.version),targetDivisionId:target.id,
-        orderNumber:row.order_number,itemCode:row.item_code,quantity:String(row.allocated_quantity),sourcePlans,targetPlans,facts})).digest("hex");
+        orderNumber:row.order_number,itemCode:row.item_code,quantity:String(row.allocated_quantity),allocations,sourcePlans,targetPlans,facts})).digest("hex");
       return {allocationId:String(row.id),version:Number(row.version),orderNumber:row.order_number,itemCode:row.item_code,
         currentDivisionId:String(row.division_id),targetDivisionId:String(target.id),targetDivisionName:String(target.name),
+        allocationCount:allocations.length,
+        allocations:allocations.map(source=>({id:String(source.id),version:Number(source.version),allocatedQuantity:String(source.allocated_quantity)})),
+        totalAllocatedQuantity:allocations.reduce((sum,source)=>sum.plus(String(source.allocated_quantity??0)),new Decimal(0)).toFixed(),
         allocatedQuantity:new Decimal(String(row.allocated_quantity??0)).toFixed(),monthlyPlanCount:sourcePlans.monthly.length,
         shippingPlanCount:sourcePlans.shipping.length,basePlanCount:sourcePlans.base.length,weeklyPlanCount:sourcePlans.weekly.length,executionWeeklyPlanCount:sourcePlans.execution_weekly_count,
         linkedPlans:{monthly:sourcePlans.monthly,base:sourcePlans.base,weekly:sourcePlans.weekly},
@@ -603,14 +607,14 @@ export class MasterPlanApplicationService {
 
   /** Rechecks every preview condition under row lock, writes source+audit+outbox atomically,
    * and relies on the existing plan-projection consumer for durable downstream reconciliation. */
-  async confirmAllocationDivisionTransfer(id: string, input: {targetDivisionId?:string;expectedVersion?:number;previewFingerprint?:string;reason?:string;idempotencyKey?:string}, actor: MasterPlanActor) {
+  async confirmAllocationDivisionTransfer(id: string, input: {targetDivisionId?:string;expectedVersion?:number;previewFingerprint?:string;reason?:string;idempotencyKey?:string;confirmSourceGroup?:boolean}, actor: MasterPlanActor) {
     const key=String(input?.idempotencyKey??"");
     if(!hasMasterPlanPermission(actor,"mps-order-allocations","update") || !hasMasterPlanFieldPermission(actor,"mps-order-allocations","divisionId","update")) throw new ForbiddenException("没有订单分配事业部变更权限");
     if(!uuidPattern.test(id) || !uuidPattern.test(String(input?.targetDivisionId??""))) throw new BadRequestException("记录ID和目标事业部必须使用稳定ID");
     if(!uuidPattern.test(key) || typeof input.reason!=="string" || !input.reason.trim() || input.reason.trim().length>1000) throw new BadRequestException("需要有效的幂等请求ID和变更原因");
     const reason=input.reason.trim();
     const storageKey=`mps-allocation-division-transfer:${actor.tenantId}:${actor.userId??MASTER_PLAN_SYSTEM_USER_ID}:${key}`;
-    const requestHash=createHash("sha256").update(JSON.stringify({id,targetDivisionId:input.targetDivisionId,expectedVersion:input.expectedVersion,previewFingerprint:input.previewFingerprint,reason})).digest("hex");
+    const requestHash=createHash("sha256").update(JSON.stringify({id,targetDivisionId:input.targetDivisionId,expectedVersion:input.expectedVersion,previewFingerprint:input.previewFingerprint,...(input.confirmSourceGroup===true?{confirmSourceGroup:true}:{}),reason})).digest("hex");
     const result=await this.dataSource.transaction(async manager=>{
       await manager.query("SELECT set_config('app.tenant_id',$1,true)",[actor.tenantId]);
       await manager.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [`${actor.tenantId}:mps-allocation-projection`]);
@@ -625,6 +629,8 @@ export class MasterPlanApplicationService {
       if(!target || !this.recordAllowed(this.resource("mps-order-allocations"),{...current,division_id:target.id},actor,"update")) throw new ForbiddenException("当前数据范围不允许将需求转入目标事业部");
       await this.assertAllocationVendorTarget(manager,current.supplier_name,target.id);
       const sourcePlans=await this.allocationTransferPlanCoverage(manager,actor,current.order_number,current.item_code,String(current.division_id),String(input.targetDivisionId));
+      const allocations=await this.allocationTransferSources(manager,actor,current,sourcePlans.monthly,String(target.id),true);
+      if(allocations.length>1 && input.confirmSourceGroup!==true) throw new ConflictException("多条来源共享计划，必须明确确认完整来源组转移");
       const targetPlans=await this.allocationTransferPlanCoverage(manager,actor,current.order_number,current.item_code,String(target.id));
       const [facts] = await manager.query(`SELECT
         EXISTS(SELECT 1 FROM erp_staging_raw_records r JOIN finished_goods_inbound f ON f.source_database=r.source_database AND f.source_system=r.source_system AND f.source_key=r.source_id
@@ -634,10 +640,10 @@ export class MasterPlanApplicationService {
         OR EXISTS(SELECT 1 FROM mps_weekly_plans w WHERE w.tenant_id=$1 AND w.order_number=$2 AND w.item_code=$3 AND w.division_id=$4::uuid AND w.allocated_inbound_quantity>0) has_inbound`,
         [actor.tenantId,current.order_number,current.item_code,current.division_id]);
       const freshFingerprint=createHash("sha256").update(JSON.stringify({tenantId:actor.tenantId,id:current.id,version:Number(current.version),targetDivisionId:input.targetDivisionId,
-        orderNumber:current.order_number,itemCode:current.item_code,quantity:String(current.allocated_quantity),sourcePlans,targetPlans,facts})).digest("hex");
+        orderNumber:current.order_number,itemCode:current.item_code,quantity:String(current.allocated_quantity),allocations,sourcePlans,targetPlans,facts})).digest("hex");
       if(freshFingerprint!==input.previewFingerprint) throw new ConflictException("预览后相关数据已变化，请重新预览");
       const migrationBlockers=sourcePlans.monthly.length+sourcePlans.base.length+sourcePlans.weekly.length>0
-        ? await this.allocationTransferPlanMigrationBlockers(manager,actor,current,sourcePlans) : [];
+        ? await this.allocationTransferPlanMigrationBlockers(manager,actor,current,sourcePlans,allocations) : [];
       if(current.order_status!=="已审核" || new Decimal(String(current.allocated_quantity??0)).lte(0)
         || (current.monthly_plan_id!=null && sourcePlans.monthly.length===0)
         || migrationBlockers.length>0
@@ -648,19 +654,28 @@ export class MasterPlanApplicationService {
       if(sourcePlans.monthly.length===1){
         const [monthly]=await manager.query("SELECT * FROM mps_monthly_plans WHERE tenant_id=$1 AND id=$2::uuid FOR UPDATE",[actor.tenantId,sourcePlans.monthly[0]!.id]);
         if(!monthly || Number(monthly.version)!==Number(sourcePlans.monthly[0]!.version)) throw new ConflictException("月度计划已变化，请重新预览");
-        const commandEvidence={allocationId:id,monthlyPlanId:String(monthly.id),sourceDivisionId:String(current.division_id),targetDivisionId:String(target.id),xactId:String((await manager.query("SELECT pg_current_xact_id()::text xact_id"))[0].xact_id)};
-        await this.audit(manager,actor,"mps-order-allocation-transfers",id,"division_transfer.plan_identity_authorized",null,commandEvidence);
+        const xactId=String((await manager.query("SELECT pg_current_xact_id()::text xact_id"))[0].xact_id);
+        for(const source of allocations){
+          const commandEvidence={allocationId:String(source.id),monthlyPlanId:String(monthly.id),sourceDivisionId:String(current.division_id),targetDivisionId:String(target.id),xactId};
+          await this.audit(manager,actor,"mps-order-allocation-transfers",String(source.id),"division_transfer.plan_identity_authorized",null,commandEvidence);
+        }
         const moved=await manager.query(`UPDATE mps_monthly_plans SET division_id=$3::uuid,updated_at=now(),updated_by=$4::uuid,version=version+1
           WHERE tenant_id=$1 AND id=$2::uuid AND version=$5 RETURNING *`,[actor.tenantId,monthly.id,target.id,actor.userId??MASTER_PLAN_SYSTEM_USER_ID,monthly.version]);
         migratedMonthly=Array.isArray(moved[0])?moved[0][0]:moved[0];
         if(!migratedMonthly) throw new ConflictException("月度计划已被并发修改");
         await this.audit(manager,actor,"mps-monthly-plans",String(monthly.id),"mps-monthly-plans.division_transferred",monthly,migratedMonthly);
       }
-      const updated=await manager.query(`UPDATE mps_order_allocations SET division_id=$3::uuid,updated_at=now(),updated_by=$4::uuid,version=version+1
-        WHERE tenant_id=$1 AND id=$2::uuid AND version=$5 RETURNING *`,[actor.tenantId,id,input.targetDivisionId,actor.userId??MASTER_PLAN_SYSTEM_USER_ID,input.expectedVersion]);
-      const after=Array.isArray(updated[0])?updated[0][0]:updated[0];
-      if(!after) throw new ConflictException("订单分配记录已被并发修改");
-      if(migratedMonthly && (String(migratedMonthly.allocation_id)!==String(after.id) || String(after.monthly_plan_id)!==String(migratedMonthly.id)))
+      const changes:Array<{before:Record<string,any>;after:Record<string,any>}>=[];
+      for(const source of allocations){
+        const updated=await manager.query(`UPDATE mps_order_allocations SET division_id=$3::uuid,updated_at=now(),updated_by=$4::uuid,version=version+1
+          WHERE tenant_id=$1 AND id=$2::uuid AND version=$5 RETURNING *`,[actor.tenantId,source.id,input.targetDivisionId,actor.userId??MASTER_PLAN_SYSTEM_USER_ID,source.version]);
+        const moved=Array.isArray(updated[0])?updated[0][0]:updated[0];
+        if(!moved) throw new ConflictException("订单分配来源组已被并发修改");
+        changes.push({before:source,after:moved});
+      }
+      const after=changes.find(change=>String(change.after.id)===id)!.after;
+      if(migratedMonthly && (!changes.some(change=>String(change.after.id)===String(migratedMonthly!.allocation_id))
+        || changes.some(change=>String(change.after.monthly_plan_id)!==String(migratedMonthly!.id))))
         throw new ConflictException("订单分配与月度计划稳定来源关系不一致，已回滚事业部变更");
       for(const [kind,table] of [["shipping","mps_shipping_plans"],["base","mps_base_plans"],["weekly","mps_weekly_plans"]] as const){
         const plans=sourcePlans[kind];
@@ -690,13 +705,15 @@ export class MasterPlanApplicationService {
           if(kind==="weekly") await this.migrateWeeklyExecutionContext(manager,String(plan.id),String(current.division_id),String(target.id),actor);
         }
       }
-      await this.allocationEvent(manager,"mps-order-allocations",actor,[{before:current,after}]);
-      await this.audit(manager,actor,"mps-order-allocations",id,"mps-order-allocations.division_transferred",current,after);
-      await this.audit(manager,actor,"mps-order-allocation-transfers",id,"division_transfer.confirmed",null,{idempotencyKey:key,reason,quantity:String(after.allocated_quantity),sourceDivisionId:current.division_id,targetDivisionId:after.division_id,allocationId:id});
+      await this.allocationEvent(manager,"mps-order-allocations",actor,changes);
+      for(const change of changes) await this.audit(manager,actor,"mps-order-allocations",String(change.after.id),"mps-order-allocations.division_transferred",change.before,change.after);
+      await this.audit(manager,actor,"mps-order-allocation-transfers",id,"division_transfer.confirmed",null,{idempotencyKey:key,reason,
+        quantity:allocations.reduce((sum,source)=>sum.plus(String(source.allocated_quantity)),new Decimal(0)).toFixed(),
+        sourceDivisionId:current.division_id,targetDivisionId:after.division_id,allocationId:id,allocationIds:allocations.map(source=>String(source.id))});
       const [outboxKey]=await this.enqueueReconciliation(manager,this.resource("mps-order-allocations"),actor,id,after);
       const transferExpectations={shipping:sourcePlans.shipping.map(plan=>String(plan.id)),base:sourcePlans.base.map(plan=>String(plan.id)),weekly:sourcePlans.weekly.map(plan=>String(plan.id)),
         processRoutes:sourcePlans.processRoutes.filter(route=>route.current.length>0).map(route=>({weeklyPlanId:route.weeklyPlanId,processCodes:route.targetRoute.map((process:any)=>String(process.processCode)).sort()}))};
-      const response={allocationId:id,version:Number(after.version),status:"PENDING",reason,message:"分配事业部及已有计划链已在同一事务提交，集团/月度投影正在对账。",outboxKey,transferExpectations};
+      const response={allocationIds:allocations.map(source=>String(source.id)),allocationId:id,version:Number(after.version),status:"PENDING",reason,message:"分配事业部及已有计划链已在同一事务提交，集团/月度投影正在对账。",outboxKey,transferExpectations};
       await manager.query("INSERT INTO idempotency_keys(key,request_hash,response_json,created_by,updated_by) VALUES($1,$2,$3::jsonb,$4::uuid,$4::uuid)",[storageKey,requestHash,JSON.stringify(response),actor.userId??MASTER_PLAN_SYSTEM_USER_ID]);
       return response;
     });
@@ -714,6 +731,11 @@ export class MasterPlanApplicationService {
       if(!saved || String(saved.division_id)!==String(input.targetDivisionId)
         || (saved.monthly_plan_id!=null && String(saved.monthly_division_id)!==String(input.targetDivisionId)))
         throw new ConflictException("变更已提交但重新读取结果不一致，请勿重复操作并联系管理员核查");
+      if(result.allocationIds?.length>1){
+        const members=await manager.query("SELECT id,division_id,monthly_plan_id FROM mps_order_allocations WHERE tenant_id=$1 AND id=ANY($2::uuid[])",[actor.tenantId,result.allocationIds]);
+        if(members.length!==result.allocationIds.length || members.some((member:Record<string,any>)=>String(member.division_id)!==String(input.targetDivisionId) || String(member.monthly_plan_id)!==String(saved.monthly_plan_id)))
+          throw new ConflictException("变更已提交但重新读取来源组结果不一致，请勿重复操作并联系管理员核查");
+      }
       const expectations=result.transferExpectations??{};
       for(const [kind,idColumn,divisionColumn] of [["shipping","shipping_plan_id","shipping_division_id"],["base","base_plan_id","base_division_id"],["weekly","weekly_plan_id","weekly_division_id"]] as const){
         const expected=expectations[kind] as string[]|undefined;
@@ -833,7 +855,25 @@ export class MasterPlanApplicationService {
     }
   }
 
-  private async allocationTransferPlanMigrationBlockers(manager:EntityManager,actor:MasterPlanActor,allocation:Record<string,any>,plans:{monthly:Record<string,any>[];shipping:Record<string,any>[];base:Record<string,any>[];weekly:Record<string,any>[];processRoutes?:Record<string,any>[];execution_weekly_count:number}):Promise<string[]> {
+  /** The monthly allocation_id is an anchor of the aggregate, not its sole source. */
+  private async allocationTransferSources(manager:EntityManager,actor:MasterPlanActor,allocation:Record<string,any>,monthly:Record<string,any>[],targetDivisionId:string,lock=false):Promise<Record<string,any>[]> {
+    if(monthly.length!==1) return [allocation];
+    const sources:Record<string,any>[]=await manager.query(`SELECT * FROM mps_order_allocations
+      WHERE tenant_id=$1 AND ((order_number=$2 AND item_code=$3 AND division_id=$4::uuid AND archived_at IS NULL AND allocated_quantity>0)
+        OR monthly_plan_id=$5::uuid) ORDER BY id${lock?" FOR UPDATE":""}`,
+      [actor.tenantId,allocation.order_number,allocation.item_code,allocation.division_id,monthly[0]!.id]);
+    const resource=this.resource("mps-order-allocations");
+    if(sources.length>1 && !hasMasterPlanFieldPermission(actor,resource.code,"allocatedQuantity","read")) throw new ForbiddenException("需要分配数量读取权限才能核查完整来源组");
+    for(const source of sources){
+      if(!this.recordAllowed(resource,source,actor,"read") || !this.recordAllowed(resource,source,actor,"update")
+        || !this.recordAllowed(resource,{...source,division_id:targetDivisionId},actor,"update")) throw new ForbiddenException("当前数据范围不允许核查或转移完整分配来源组");
+      this.assertMappingTargetScope(resource,{...source,division_id:targetDivisionId},actor,"update");
+      await this.assertAllocationVendorTarget(manager,source.supplier_name,targetDivisionId);
+    }
+    return sources;
+  }
+
+  private async allocationTransferPlanMigrationBlockers(manager:EntityManager,actor:MasterPlanActor,allocation:Record<string,any>,plans:{monthly:Record<string,any>[];shipping:Record<string,any>[];base:Record<string,any>[];weekly:Record<string,any>[];processRoutes?:Record<string,any>[];execution_weekly_count:number},sources:Record<string,any>[]):Promise<string[]> {
     const blockers:string[]=[];
     if(plans.monthly.length!==1) blockers.push("原事业部必须恰有一条月度计划才能保留稳定ID迁移");
     if(plans.shipping.length>1 || plans.base.length>1 || plans.weekly.length>1) blockers.push("存在多个交期/批次计划，当前无法无歧义地逐链迁移");
@@ -841,11 +881,18 @@ export class MasterPlanApplicationService {
     if(plans.weekly.some(weekly=>weekly.executionContextConflict)) blockers.push("周计划下游执行/工作单上下文与周计划事业部不一致，需先核对历史归属");
     if(plans.monthly.length===1){
       const monthly=plans.monthly[0]!;
-      const [source]=await manager.query(`SELECT count(*)::int source_count FROM mps_order_allocations
-        WHERE tenant_id=$1 AND order_number=$2 AND item_code=$3 AND archived_at IS NULL AND allocated_quantity>0`,[actor.tenantId,allocation.order_number,allocation.item_code]);
-      if(Number(source?.source_count)!==1) blockers.push("同订单品项存在多条有效分配来源，不能单独迁移月度计划");
-      if(String(allocation.monthly_plan_id??"")!==String(monthly.id) || String(monthly.allocationId??"")!==String(allocation.id))
-        blockers.push("订单分配monthly_plan_id与月度计划allocation_id未形成双向稳定关联");
+      if(!sources.some(source=>String(source.id)===String(allocation.id)) || !sources.some(source=>String(source.id)===String(monthly.allocationId??""))
+        || sources.some(source=>String(source.monthly_plan_id??"")!==String(monthly.id)))
+        blockers.push("分配来源组与月度计划稳定关联不完整或来源锚点不在组内");
+      if(sources.some(source=>source.archived_at!=null || source.order_status!=="已审核" || new Decimal(String(source.allocated_quantity??0)).lte(0)
+        || source.order_number!==allocation.order_number || source.item_code!==allocation.item_code || String(source.division_id)!==String(allocation.division_id)
+        || String(source.customer_code??"")!==String(allocation.customer_code??"") || String(source.unit??"")!==String(allocation.unit??"")))
+        blockers.push("分配来源组存在无效需求或订单、品项、事业部、客户、单位冲突");
+      if(sources.length>1){
+        const quantity=sources.reduce((sum,source)=>sum.plus(String(source.allocated_quantity??0)),new Decimal(0));
+        if(!quantity.eq(String(monthly.plannedQuantity??0))) blockers.push("来源组合计数量与月度需求不一致，请先核对数量");
+        if(monthly.lifecycleStatus && monthly.lifecycleStatus!=="ACTIVE") blockers.push("月度计划处于待确认、暂停或取消状态，不能整组转移");
+      }
       if(String(monthly.divisionId??allocation.division_id)!==String(allocation.division_id)) blockers.push("月度计划与订单分配当前事业部不一致");
       const [shippingCount]=await manager.query("SELECT count(*)::int count FROM mps_shipping_plans WHERE tenant_id=$1 AND monthly_plan_id=$2::uuid",[actor.tenantId,monthly.id]);
       if(Number(shippingCount?.count)!==plans.shipping.length) blockers.push("月度计划存在无法通过事业部与稳定父关系定位的交期记录");
