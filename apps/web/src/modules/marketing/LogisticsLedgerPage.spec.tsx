@@ -38,7 +38,8 @@ describe('物流台账页面', () => {
     page(); await screen.findByText('STYLE-A');
     for (const f of logisticsBusinessFields) expect(screen.getAllByText(f.label).length).toBeGreaterThan(0);
     expect(screen.getByRole('button', { name: /^新\s*增$/ })).toBeVisible();
-    expect(screen.getByText('0.3')).toBeVisible(); expect(document.querySelector('input[value="0.3"]')).toBeNull();
+    // Field layout can remount a found cell; locate and assert in the same retry.
+    await waitFor(() => { expect(screen.getByText('0.3')).toBeVisible(); expect(document.querySelector('input[value="0.3"]')).toBeNull(); });
   });
   it('新增必填提示明确，不带只读费用合计；重复点击只提交一次', async () => {
     page(); await screen.findByText('STYLE-A'); fireEvent.click(screen.getByRole('button', { name: /^新\s*增$/ }));

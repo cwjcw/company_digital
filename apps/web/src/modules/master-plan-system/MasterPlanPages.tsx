@@ -25,7 +25,7 @@ type ProcessOption = { code: string; name: string; order: number };
 type Metadata = { resource: string; quantities?: {schemaReady:boolean;canRead:boolean}; demandLinks?: {schemaReady:boolean;canBind:boolean;canRead?:boolean}; lifecycle?: MpsLifecycleAvailability; fields: TablePermissionFieldDefinition[]; createFields: TablePermissionFieldDefinition[]; pendingFields?: PendingField[]; processes?: ProcessOption[]; actions: { create: boolean; createTemplate?: boolean; update: boolean; delete: boolean; import: boolean; updateTemplate?: boolean; export: boolean; batchUpdate: boolean; viewWeekly?: boolean; reportProcess?: boolean } };
 type Reconciliation = { status: string; message: string | null };
 type AllocationTransferTracking = { allocationId:string; requestId:string; status:string; message:string|null };
-type AllocationDivisionTransferPreview = { allocationId:string; version:number; currentDivisionId:string; targetDivisionId:string; canTransfer:boolean; reasons:string[]; previewFingerprint:string; allocationCount?:number; totalAllocatedQuantity?:string; allocations?:Array<{id:string;allocatedQuantity:string}> };
+type AllocationDivisionTransferPreview = { allocationId:string; version:number; currentDivisionId:string; targetDivisionId:string; canTransfer:boolean; reasons:string[]; previewFingerprint:string; allocationCount?:number; totalAllocatedQuantity?:string; allocations?:Array<{id:string;allocatedQuantity:string;supplierName?:string|null;targetSupplierName?:string}> };
 /** 报工类资源写入后需要联动失效的事业部计划视图（周计划/月度计划都直接展示执行汇总）。 */
 const reportDependentResources = ["mps-weekly-plans", "mps-monthly-plans"];
 const reportResources = new Set(["mps-process-reports", "mps-weekly-process-plans", "mps-material-reports", "mps-outsourcing-reports", "mps-technical-reports"]);
@@ -540,6 +540,7 @@ export function MasterPlanResourcePage({ resource }: { resource: string }) {
             title:"整组变更承接事业部",
             content:<Space direction="vertical"><span>同订单品项的 {preview.allocationCount} 条分配共享一套计划，将全部转入{divisionName(preview.targetDivisionId)}。</span>
               <span>分配数量：{preview.allocations?.map(source=>source.allocatedQuantity).join(" + ")}；合计：{preview.totalAllocatedQuantity}。</span>
+              {preview.allocations?.filter(source=>source.targetSupplierName!==undefined).map(source=><span key={source.id}>供应商名称：{source.supplierName||"（空）"} → {source.targetSupplierName}</span>)}
               <span>已有月度、基础及后续计划将一并转移，数量保持不变。仅转移其中一条需要另行拆分需求。</span></Space>,
             okText:"确认整组转移",cancelText:"取消",onOk:()=>{resolve(true);},onCancel:()=>{resolve(false);}
           }));

@@ -333,7 +333,7 @@ describe("allocation division autosave",()=>{
       if(path==="/directory/users")return [] as never;
       if(path.endsWith("/meta")){const fields=tablePermissionFieldsFor("mps-order-allocations");return {resource:"mps-order-allocations",fields,createFields:[],actions:{create:true,update:true,delete:false,import:false,export:false,batchUpdate:true}} as never;}
       if(path.startsWith("/master-plan-system/resources/mps-order-allocations?")&&!init){listReads++;return {rows:[{id:"row-1",version:4,orderNumber:"SO-1",itemCode:"ITEM-1",allocatedQuantity:"10",divisionId:division,divisionName:division===targetDivision?"事业二部":"事业一部",canUpdate:true}],total:1} as never;}
-      if(path.endsWith("/division-transfer/preview"))return {...(grouped?{allocationCount:2,totalAllocatedQuantity:"9.8",allocations:[{id:"row-1",allocatedQuantity:"5.9"},{id:"row-2",allocatedQuantity:"3.9"}]}:{}),allocationId:"row-1",version:4,orderNumber:"SO-1",itemCode:"ITEM-1",currentDivisionId:oldDivision,targetDivisionId:targetDivision,targetDivisionName:"事业二部",allocatedQuantity:"10",monthlyPlanCount:1,basePlanCount:1,weeklyPlanCount:0,executionWeeklyPlanCount:0,hasInbound:false,targetMonthlyPlanCount:0,linkedPlans:{monthly:[{id:"monthly-1",version:3,plannedQuantity:"10",deliveryNumber:null,status:"ACTIVE"}],base:[{id:"base-1",version:2,plannedQuantity:"10",deliveryNumber:"001",status:"ACTIVE"}],weekly:[]},targetLinkedPlans:{monthly:[],base:[],weekly:[]},canTransfer:previewAllowed,reasons:previewAllowed?[]:["已发现实际执行事实，不能自动转移"],previewFingerprint:"synthetic"} as never;
+      if(path.endsWith("/division-transfer/preview"))return {...(grouped?{allocationCount:2,totalAllocatedQuantity:"9.8",allocations:[{id:"row-1",allocatedQuantity:"5.9",supplierName:"旧供应商甲",targetSupplierName:"正式供应商乙"},{id:"row-2",allocatedQuantity:"3.9",supplierName:"旧供应商甲",targetSupplierName:"正式供应商乙"}]}:{}),allocationId:"row-1",version:4,orderNumber:"SO-1",itemCode:"ITEM-1",currentDivisionId:oldDivision,targetDivisionId:targetDivision,targetDivisionName:"事业二部",allocatedQuantity:"10",monthlyPlanCount:1,basePlanCount:1,weeklyPlanCount:0,executionWeeklyPlanCount:0,hasInbound:false,targetMonthlyPlanCount:0,linkedPlans:{monthly:[{id:"monthly-1",version:3,plannedQuantity:"10",deliveryNumber:null,status:"ACTIVE"}],base:[{id:"base-1",version:2,plannedQuantity:"10",deliveryNumber:"001",status:"ACTIVE"}],weekly:[]},targetLinkedPlans:{monthly:[],base:[],weekly:[]},canTransfer:previewAllowed,reasons:previewAllowed?[]:["已发现实际执行事实，不能自动转移"],previewFingerprint:"synthetic"} as never;
       if(path.endsWith("/division-transfer/confirm")){
         confirmCalls++;const body=JSON.parse(String(init?.body??"{}"));if(grouped)expect(body.confirmSourceGroup).toBe(true);expect(body.reason).toBe("手工修正承接事业部：事业一部→事业二部");expect(body.idempotencyKey).toMatch(/^[0-9a-f-]{36}$/i);
         if(confirmBehavior==="rejected")throw new ApiError("执行事实保护：该计划已有入库记录",409);
@@ -376,6 +376,7 @@ describe("allocation division autosave",()=>{
     expect(options.title).toBe("整组变更承接事业部");
     render(options.content);
     expect(screen.getByText(/合计：9.8/)).toBeInTheDocument();
+    expect(screen.getAllByText("供应商名称：旧供应商甲 → 正式供应商乙")).toHaveLength(2);
     expect(screen.getByText(/5.9 \+ 3.9/)).toBeInTheDocument();
     await act(async()=>options.onOk());
     await waitFor(()=>expect(fixture.getConfirmCalls()).toBe(1));

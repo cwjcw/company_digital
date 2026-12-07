@@ -1,3 +1,5 @@
+import { resolveAllocationDivisionVendor } from "./allocation-vendor-resolution";
+import { NotificationService } from "../notifications/notification.service";
 import { randomUUID } from "node:crypto";
 import { DataSource } from "typeorm";
 import { INestApplication } from "@nestjs/common";
@@ -25,6 +27,7 @@ import type { MasterPlanActor } from "./master-plan.types";
 const integration=process.env.KDOS_POSTGRES_INTEGRATION==="true"?describe:describe.skip;
 integration("Allocation division transfer actual PostgreSQL, isolated fixture",()=>{
   let db:DataSource,service:MasterPlanApplicationService,httpApp:INestApplication,tenant:string,sourceDivision:string,targetDivision:string,routeSourceDivision:string,routeTargetDivision:string,temporaryProcurementId:string|undefined,allocationId:string,contendedAllocationId:string,inboundAllocationId:string,monthlyAllocationId:string,monthlyPlanId:string,baseAllocationId:string,baseMonthlyId:string,shippingPlanId:string,basePlanId:string,weeklyAllocationId:string,weeklyMonthlyId:string,weeklyShippingId:string,weeklyBaseId:string,weeklyPlanId:string,safeAllocationId:string,safeMonthlyId:string,safeShippingId:string,safeBaseId:string,safeWeeklyPlanId:string,key:string,monthlyKey:string,baseKey:string,safeWeeklyKey:string;
+  const supplierTestUnits:string[]=[];
   const actor=():MasterPlanActor=>({tenantId:tenant,userId:MASTER_PLAN_SYSTEM_USER_ID,username:"isolated-test",permissions:["*"],isSystemAdmin:true,moduleAdminCodes:[],tableDataScopes:[],requestId:`transfer-test-${key}`,source:"web"});
   const previousTenantCode=process.env.KDOS_DEFAULT_TENANT_CODE;
   beforeAll(async()=>{
@@ -36,6 +39,8 @@ integration("Allocation division transfer actual PostgreSQL, isolated fixture",(
     routeSourceDivision=randomUUID();routeTargetDivision=randomUUID();
     allocationId="0199bb00-0000-7000-8000-000000000103";contendedAllocationId="0199bb00-0000-7000-8000-000000000128";inboundAllocationId="0199bb00-0000-7000-8000-000000000105";monthlyAllocationId="0199bb00-0000-7000-8000-000000000106";monthlyPlanId="0199bb00-0000-7000-8000-000000000107";baseAllocationId="0199bb00-0000-7000-8000-000000000110";baseMonthlyId="0199bb00-0000-7000-8000-000000000111";shippingPlanId="0199bb00-0000-7000-8000-000000000112";basePlanId="0199bb00-0000-7000-8000-000000000113";weeklyAllocationId="0199bb00-0000-7000-8000-000000000115";weeklyMonthlyId="0199bb00-0000-7000-8000-000000000116";weeklyShippingId="0199bb00-0000-7000-8000-000000000117";weeklyBaseId="0199bb00-0000-7000-8000-000000000118";weeklyPlanId="0199bb00-0000-7000-8000-000000000119";safeAllocationId="0199bb00-0000-7000-8000-000000000121";safeMonthlyId="0199bb00-0000-7000-8000-000000000122";safeShippingId="0199bb00-0000-7000-8000-000000000123";safeBaseId="0199bb00-0000-7000-8000-000000000124";safeWeeklyPlanId="0199bb00-0000-7000-8000-000000000126";key="0199bb00-0000-7000-8000-000000000104";monthlyKey="0199bb00-0000-7000-8000-000000000109";baseKey="0199bb00-0000-7000-8000-000000000114";safeWeeklyKey="0199bb00-0000-7000-8000-000000000127";
     await db.query("INSERT INTO organization_units(id,name,level,enabled) VALUES($1,'隔离源事业部',1,true),($2,'隔离目标事业部',1,true),($3,'隔离工序源事业部',1,true),($4,'隔离工序目标事业部',1,true)",[sourceDivision,targetDivision,routeSourceDivision,routeTargetDivision]);
+    await db.query(`INSERT INTO mps_allocation_vendor_mappings(tenant_id,supplier_name,division_id,created_by,updated_by)
+      SELECT $1,'正式供应商-'||id::text,id,$2::uuid,$2::uuid FROM organization_units WHERE id=ANY($3::uuid[])`,[tenant,MASTER_PLAN_SYSTEM_USER_ID,[sourceDivision,targetDivision,routeSourceDivision,routeTargetDivision]]);
     await db.query(`INSERT INTO mps_division_process_configs(tenant_id,division_id,process_code,cycle_days,sequence,default_enabled,created_by)
       SELECT $1,division_id,process_code,1,sequence,true,$2::uuid FROM unnest(ARRAY[$3::uuid,$4::uuid]) divisions(division_id)
       CROSS JOIN unnest(ARRAY['cutting','machining','bending','spotWelding','welding','woodworking','grinding','blank','surfaceTreatment','packaging']::varchar[]) WITH ORDINALITY routes(process_code,sequence)`,
@@ -144,6 +149,8 @@ integration("Allocation division transfer actual PostgreSQL, isolated fixture",(
         await manager.query("DELETE FROM idempotency_keys WHERE key LIKE $1",[`mps-allocation-division-transfer:${tenant}:%`]);
         await manager.query("DELETE FROM mps_sync_logs WHERE tenant_id=$1",[tenant]);
         await manager.query("DELETE FROM mps_sync_configs WHERE tenant_id=$1",[tenant]);
+        await manager.query("DELETE FROM mps_allocation_vendor_mappings WHERE tenant_id=$1",[tenant]);
+        await manager.query("DELETE FROM idempotency_keys WHERE key LIKE $1",[`mps-allocation-supplier-correction:${tenant}:%`]);
         await manager.query("DELETE FROM audit_logs WHERE tenant_id=$1",[tenant]);
         await manager.query("DELETE FROM mps_data_exceptions WHERE tenant_id=$1",[tenant]);
         await manager.query("DELETE FROM rd_allocation_bom_state WHERE tenant_id=$1",[tenant]);
@@ -190,7 +197,7 @@ integration("Allocation division transfer actual PostgreSQL, isolated fixture",(
         await manager.query("DELETE FROM mps_order_allocations WHERE tenant_id=$1 AND id=$2::uuid",[tenant,weeklyAllocationId]);
         await manager.query("DELETE FROM mps_order_allocations WHERE tenant_id=$1 AND id=$2::uuid",[tenant,safeAllocationId]);
         await manager.query("DELETE FROM users WHERE id='0199bb00-0000-7000-8000-000000000108'");
-      await manager.query("DELETE FROM organization_units WHERE id=ANY($1::uuid[])",[[sourceDivision,targetDivision,routeSourceDivision,routeTargetDivision]]);
+      await manager.query("DELETE FROM organization_units WHERE id=ANY($1::uuid[])",[[sourceDivision,targetDivision,routeSourceDivision,routeTargetDivision,...supplierTestUnits]]);
       });
       await db.destroy();
     }
@@ -310,6 +317,7 @@ integration("Allocation division transfer actual PostgreSQL, isolated fixture",(
   it("moves the unique legacy base plan directly linked to its monthly ID without inventing a shipping parent",async()=>{
     const allocation=randomUUID(),monthly=randomUUID(),base=randomUUID(),ambiguousBase=randomUUID(),procurement=randomUUID(),transferKey=randomUUID();temporaryProcurementId=procurement;
     await db.query("INSERT INTO organization_units(id,name,level,enabled) VALUES($1,'采购部',3,true)",[procurement]);
+    await db.query("INSERT INTO mps_allocation_vendor_mappings(tenant_id,supplier_name,division_id,created_by,updated_by) VALUES($1,'供应链',$2,$3,$3)",[tenant,procurement,MASTER_PLAN_SYSTEM_USER_ID]);
     await db.query(`INSERT INTO mps_order_allocations(id,tenant_id,order_number,item_code,supplier_name,customer_code,item_name,order_status,allocated_quantity,division_id,created_by,updated_by,manually_maintained)
       VALUES($1::uuid,$2,'TRANSFER-LEGACY-DIRECT-ORDER','TRANSFER-LEGACY-DIRECT-ITEM','供应链','TEST-CUSTOMER','历史月度直连基础计划','已审核',27,$3::uuid,$4::uuid,$4::uuid,true)`,[allocation,tenant,sourceDivision,MASTER_PLAN_SYSTEM_USER_ID]);
     await db.query(`INSERT INTO mps_monthly_plans(id,tenant_id,allocation_id,order_number,item_code,division_id,customer_code,item_name,required_quantity,pending_quantity,remark,created_by,updated_by)
@@ -353,6 +361,7 @@ integration("Allocation division transfer actual PostgreSQL, isolated fixture",(
       await manager.query("DELETE FROM mps_base_plans WHERE tenant_id=$1 AND id=$2::uuid",[tenant,base]);
       await manager.query("DELETE FROM mps_monthly_plans WHERE tenant_id=$1 AND id=$2::uuid",[tenant,monthly]);
       await manager.query("DELETE FROM mps_order_allocations WHERE tenant_id=$1 AND id=$2::uuid",[tenant,allocation]);
+      await manager.query("DELETE FROM mps_allocation_vendor_mappings WHERE tenant_id=$1 AND division_id=$2",[tenant,procurement]);
       await manager.query("DELETE FROM organization_units WHERE id=$1::uuid",[procurement]);
     });
     temporaryProcurementId=undefined;
@@ -393,10 +402,10 @@ integration("Allocation division transfer actual PostgreSQL, isolated fixture",(
       await reconcileAllocationPlans(manager,tenant,MASTER_PLAN_SYSTEM_USER_ID,"隔离分配组测试");
       await reconcileMonthlyBasePlans(manager,tenant,MASTER_PLAN_SYSTEM_USER_ID,"隔离分配组测试",[f.monthly]);
     });
-    const members=await db.query("SELECT id,division_id,allocated_quantity,monthly_plan_id FROM mps_order_allocations WHERE tenant_id=$1 AND order_number=$2 ORDER BY allocated_quantity",[tenant,f.order]);
+    const members=await db.query("SELECT id,division_id,supplier_name,allocated_quantity,monthly_plan_id FROM mps_order_allocations WHERE tenant_id=$1 AND order_number=$2 ORDER BY allocated_quantity",[tenant,f.order]);
     expect(members).toEqual([
-      expect.objectContaining({id:f.second,division_id:targetDivision,allocated_quantity:"3.9000",monthly_plan_id:f.monthly}),
-      expect.objectContaining({id:f.first,division_id:targetDivision,allocated_quantity:"5.9000",monthly_plan_id:f.monthly})]);
+      expect.objectContaining({id:f.second,division_id:targetDivision,supplier_name:`正式供应商-${targetDivision}`,allocated_quantity:"3.9000",monthly_plan_id:f.monthly}),
+      expect.objectContaining({id:f.first,division_id:targetDivision,supplier_name:`正式供应商-${targetDivision}`,allocated_quantity:"5.9000",monthly_plan_id:f.monthly})]);
     expect(await db.query("SELECT id,required_quantity,allocation_id FROM mps_monthly_plans WHERE tenant_id=$1 AND order_number=$2",[tenant,f.order])).toEqual([expect.objectContaining({id:f.monthly,required_quantity:"9.8000",allocation_id:f.first})]);
     expect(await db.query("SELECT id,planned_quantity,latest_review_due_date::text review_due FROM mps_base_plans WHERE tenant_id=$1 AND order_number=$2",[tenant,f.order])).toEqual([expect.objectContaining({id:f.base,planned_quantity:"9.8000",review_due:"2026-12-20"})]);
     for(const id of [f.first,f.second]) expect(await db.query("SELECT id FROM audit_logs WHERE tenant_id=$1 AND record_id=$2 AND action='mps-order-allocations.division_transferred'",[tenant,id])).toHaveLength(1);
@@ -420,7 +429,7 @@ integration("Allocation division transfer actual PostgreSQL, isolated fixture",(
   it("checks sibling row scope and quantity field visibility instead of trusting permission on the clicked row",async()=>{
     const f=await groupedFixture();
     await db.query("UPDATE mps_order_allocations SET created_by='0199bb00-0000-7000-8000-000000000108' WHERE tenant_id=$1 AND id=$2",[tenant,f.first]);
-    const restricted={...actor(),isSystemAdmin:false,permissions:["mps-order-allocations:*:read","mps-order-allocations:*:update","mps-order-allocations:divisionId:update","mps-order-allocations:allocatedQuantity:read",...['mps-monthly-plans','mps-base-plans','mps-weekly-plans','mps-shipping-plans'].flatMap(resource=>[`${resource}:*:read`,`${resource}:*:update`,`${resource}:divisionId:update`])],tableDataScopes:[{resource:"mps-order-allocations",scope:"OWN",actions:["read","update"]},...["mps-monthly-plans","mps-base-plans","mps-weekly-plans","mps-shipping-plans"].map(resource=>({resource,scope:"ALL"}))]};
+    const restricted={...actor(),isSystemAdmin:false,permissions:["mps-order-allocations:*:read","mps-order-allocations:*:update","mps-order-allocations:divisionId:update","mps-order-allocations:supplierName:update","mps-order-allocations:allocatedQuantity:read",...['mps-monthly-plans','mps-base-plans','mps-weekly-plans','mps-shipping-plans'].flatMap(resource=>[`${resource}:*:read`,`${resource}:*:update`,`${resource}:divisionId:update`])],tableDataScopes:[{resource:"mps-order-allocations",scope:"OWN",actions:["read","update"]},...["mps-monthly-plans","mps-base-plans","mps-weekly-plans","mps-shipping-plans"].map(resource=>({resource,scope:"ALL"}))]};
     await expect(service.previewAllocationDivisionTransfer(f.second,{targetDivisionId:targetDivision},restricted)).rejects.toThrow("完整分配来源组");
     await expect(service.previewAllocationDivisionTransfer(f.second,{targetDivisionId:targetDivision},{...restricted,tableDataScopes:restricted.tableDataScopes.map(scope=>({...scope,scope:"ALL"})),permissions:restricted.permissions.filter(value=>!value.endsWith("allocatedQuantity:read"))})).rejects.toThrow("分配数量读取权限");
   });
@@ -437,6 +446,7 @@ integration("Allocation division transfer actual PostgreSQL, isolated fixture",(
     expect(await db.query("SELECT id FROM mps_order_allocations WHERE tenant_id=$1 AND order_number=$2 AND division_id=$3",[tenant,f.order,sourceDivision])).toHaveLength(2);
     expect((await db.query("SELECT division_id FROM mps_monthly_plans WHERE tenant_id=$1 AND id=$2",[tenant,f.monthly]))[0].division_id).toBe(sourceDivision);
     expect(await db.query("SELECT id FROM audit_logs WHERE tenant_id=$1 AND record_id=ANY($2::text[]) AND action='mps-order-allocations.division_transferred'",[tenant,[f.first,f.second]])).toHaveLength(0);
+    expect(await db.query("SELECT supplier_name,version FROM mps_order_allocations WHERE tenant_id=$1 AND id=ANY($2::uuid[])",[tenant,[f.first,f.second]])).toEqual([expect.objectContaining({supplier_name:null,version:1}),expect.objectContaining({supplier_name:null,version:1})]);
   });
 
   it("moves one explicitly linked monthly, shipping, and base chain without replacing IDs or manual fields",async()=>{
@@ -611,7 +621,7 @@ integration("Allocation division transfer actual PostgreSQL, isolated fixture",(
 
     const noDivisionPermission={...actor(),isSystemAdmin:false,moduleAdminCodes:[],permissions:[]};
     await expect(service.previewAllocationDivisionTransfer(allocationId,{targetDivisionId:conflictingTarget},noDivisionPermission))
-      .rejects.toThrow("没有订单分配事业部变更权限");
+      .rejects.toThrow("需要订单分配、承接事业部及供应商名称修改权限");
     const otherTenant={...actor(),tenantId:`OTHER-${tenant}`};
     await expect(service.previewAllocationDivisionTransfer(allocationId,{targetDivisionId:conflictingTarget},otherTenant))
       .rejects.toThrow("订单分配记录不存在");
@@ -699,4 +709,120 @@ integration("Allocation division transfer actual PostgreSQL, isolated fixture",(
     const [auditAfter]=await db.query("SELECT count(*)::int count FROM audit_logs WHERE tenant_id=$1 AND record_id=$2 AND action='division_transfer.confirmed'",[tenant,safeAllocationId]);
     expect(auditAfter.count).toBe(auditBefore.count);
   });
+  it("uses the configured suppliers for department two/procurement, one/three and Yiju/four moves, preserving supplier codes",async()=>{
+    const definitions=[["事业一部","事业一部"],["事业二部","事业二部"],["事业三部","厦门凯南智能制造有限公司"],["事业四部","厦门科加智能制造有限公司"],["采购部","供应链"],["贻居","贻居(厦门)智能科技有限公司"]];
+    const units=definitions.map(()=>randomUUID());supplierTestUnits.push(...units);
+    for(const [index,[name,supplier]] of definitions.entries()){
+      await db.query("INSERT INTO organization_units(id,name,level,enabled) VALUES($1,$2,1,true)",[units[index],name]);
+      await db.query("INSERT INTO mps_allocation_vendor_mappings(tenant_id,supplier_name,division_id,created_by,updated_by) VALUES($1,$2,$3,$4,$4)",[tenant,supplier,units[index],MASTER_PLAN_SYSTEM_USER_ID]);
+    }
+    for(const [from,to] of [[1,4],[4,1],[0,2],[5,3]]){
+      const id=randomUUID();
+      await db.query(`INSERT INTO mps_order_allocations(id,tenant_id,order_number,item_code,order_status,allocated_quantity,division_id,supplier_name,supplier_code,created_by,updated_by,manually_maintained)
+        VALUES($1,$2,$3,'SUPPLIER-ITEM','已审核',7,$4,$5,'KEEP-CODE',$6,$6,true)`,[id,tenant,`TRANSFER-GROUP-SUPPLIER-${id}`,units[from],definitions[from]![1],MASTER_PLAN_SYSTEM_USER_ID]);
+      const preview=await service.previewAllocationDivisionTransfer(id,{targetDivisionId:units[to]},actor());
+      expect(preview.allocations[0]).toMatchObject({supplierName:definitions[from]![1],targetSupplierName:definitions[to]![1]});
+      const command={targetDivisionId:units[to],expectedVersion:1,previewFingerprint:preview.previewFingerprint,reason:"供应商联动回归",idempotencyKey:randomUUID()};
+      await service.confirmAllocationDivisionTransfer(id,command,actor());
+      await expect(service.confirmAllocationDivisionTransfer(id,command,actor())).resolves.toMatchObject({repeated:true});
+      expect((await db.query("SELECT division_id,supplier_name,supplier_code,allocated_quantity,version FROM mps_order_allocations WHERE tenant_id=$1 AND id=$2",[tenant,id]))[0])
+        .toMatchObject({division_id:units[to],supplier_name:definitions[to]![1],supplier_code:"KEEP-CODE",allocated_quantity:"7.0000",version:2});
+      const [audit]=await db.query("SELECT before_json,after_json FROM audit_logs WHERE tenant_id=$1 AND record_id=$2 AND action='mps-order-allocations.division_transferred'",[tenant,id]);
+      expect(audit.before_json.supplierName).toBe(definitions[from]![1]);expect(audit.after_json).toMatchObject({supplierName:definitions[to]![1],changeReason:"供应商联动回归"});
+      expect(await db.query("SELECT id FROM mps_reconciliation_outbox WHERE tenant_id=$1 AND record_id=$2",[tenant,id])).toHaveLength(1);
+    }
+  });
+
+  it("rejects absent, disabled, ambiguous and changed mappings and disabled organizations without writes",async()=>{
+    const f=await groupedFixture();
+    const preview=await service.previewAllocationDivisionTransfer(f.first,{targetDivisionId:targetDivision},actor());
+    const command={targetDivisionId:targetDivision,expectedVersion:1,previewFingerprint:preview.previewFingerprint,confirmSourceGroup:true,reason:"映射失效保护",idempotencyKey:randomUUID()};
+    await db.query("UPDATE mps_allocation_vendor_mappings SET supplier_name=supplier_name||'-changed',version=version+1 WHERE tenant_id=$1 AND division_id=$2",[tenant,targetDivision]);
+    await expect(service.confirmAllocationDivisionTransfer(f.first,command,actor())).rejects.toThrow("请重新预览");
+    await db.query("UPDATE mps_allocation_vendor_mappings SET supplier_name=$3,enabled=false WHERE tenant_id=$1 AND division_id=$2",[tenant,targetDivision,`正式供应商-${targetDivision}`]);
+    await expect(service.previewAllocationDivisionTransfer(f.first,{targetDivisionId:targetDivision},actor())).rejects.toThrow("没有有效供应商映射");
+    await expect(service.confirmAllocationDivisionTransfer(f.first,command,actor())).rejects.toThrow("重新预览");
+    await db.query("UPDATE mps_allocation_vendor_mappings SET enabled=true WHERE tenant_id=$1 AND division_id=$2",[tenant,targetDivision]);
+    const [duplicate]=await db.query("INSERT INTO mps_allocation_vendor_mappings(tenant_id,supplier_name,division_id,created_by,updated_by) VALUES($1,'歧义供应商',$2,$3,$3) RETURNING id",[tenant,targetDivision,MASTER_PLAN_SYSTEM_USER_ID]);
+    await expect(service.previewAllocationDivisionTransfer(f.first,{targetDivisionId:targetDivision},actor())).rejects.toThrow("映射存在歧义");
+    await expect(service.confirmAllocationDivisionTransfer(f.first,command,actor())).rejects.toThrow("重新预览");
+    await db.query("DELETE FROM mps_allocation_vendor_mappings WHERE tenant_id=$1 AND id=$2",[tenant,duplicate.id]);
+    await db.query("UPDATE organization_units SET enabled=false WHERE id=$1",[targetDivision]);
+    try{await expect(service.confirmAllocationDivisionTransfer(f.first,command,actor())).rejects.toThrow("已停用");}
+    finally{await db.query("UPDATE organization_units SET enabled=true WHERE id=$1",[targetDivision]);}
+    expect((await db.query("SELECT version,division_id,supplier_name FROM mps_order_allocations WHERE tenant_id=$1 AND id=$2",[tenant,f.first]))[0]).toMatchObject({version:1,division_id:sourceDivision,supplier_name:null});
+  });
+
+  it("prevents concurrent insertion of an ambiguous mapping while confirming",async()=>{
+    await db.transaction(async manager=>{
+      await resolveAllocationDivisionVendor(manager,tenant,targetDivision,true);
+      await expect(db.transaction(async other=>{
+        await other.query("SET LOCAL lock_timeout='100ms'");
+        await other.query("INSERT INTO mps_allocation_vendor_mappings(tenant_id,supplier_name,division_id,created_by,updated_by) VALUES($1,'并发歧义供应商',$2,$3,$3)",[tenant,targetDivision,MASTER_PLAN_SYSTEM_USER_ID]);
+      })).rejects.toMatchObject({driverError:expect.objectContaining({code:"55P03"})});
+    });
+    expect(await db.query("SELECT id FROM mps_allocation_vendor_mappings WHERE tenant_id=$1 AND supplier_name='并发歧义供应商'",[tenant])).toHaveLength(0);
+  });
+
+  it("requires supplier edit permission, redacts unreadable names and rejects a target outside row scope",async()=>{
+    const f=await groupedFixture();
+    const permitted={...actor(),isSystemAdmin:false,permissions:["mps-order-allocations:*:read","mps-order-allocations:*:update","mps-order-allocations:divisionId:update","mps-order-allocations:supplierName:update","mps-order-allocations:allocatedQuantity:read",...['mps-monthly-plans','mps-base-plans','mps-weekly-plans','mps-shipping-plans'].flatMap(resource=>[`${resource}:*:read`,`${resource}:*:update`,`${resource}:divisionId:update`])],tableDataScopes:["mps-order-allocations","mps-monthly-plans","mps-base-plans","mps-weekly-plans","mps-shipping-plans"].map(resource=>({resource,scope:"ALL"}))};
+    await expect(service.previewAllocationDivisionTransfer(f.first,{targetDivisionId:targetDivision},{...permitted,permissions:permitted.permissions.filter(p=>p!=="mps-order-allocations:supplierName:update")})).rejects.toThrow("供应商名称修改权限");
+    const preview=await service.previewAllocationDivisionTransfer(f.first,{targetDivisionId:targetDivision},permitted);
+    expect(JSON.stringify(preview)).not.toContain(`正式供应商-${targetDivision}`);
+    expect(preview.allocations.every(row=>!Object.hasOwn(row,"supplierName")&&!Object.hasOwn(row,"targetSupplierName"))).toBe(true);
+    await expect(service.previewAllocationDivisionTransfer(f.first,{targetDivisionId:targetDivision},{...permitted,tableDataScopes:permitted.tableDataScopes.map(scope=>scope.resource==="mps-order-allocations"?{...scope,scope:"CUSTOM",rules:[{fieldKey:"divisionId",operator:"EQ",value:sourceDivision}]}:scope)})).rejects.toThrow("目标事业部");
+    const result=await service.confirmAllocationDivisionTransfer(f.first,{targetDivisionId:targetDivision,expectedVersion:1,previewFingerprint:preview.previewFingerprint,confirmSourceGroup:true,reason:"不可读供应商字段安全联动",idempotencyKey:randomUUID()},permitted);
+    expect(JSON.stringify(result)).not.toContain(`正式供应商-${targetDivision}`);
+    expect((await db.query("SELECT supplier_name FROM mps_order_allocations WHERE tenant_id=$1 AND id=$2",[tenant,f.second]))[0].supplier_name).toBe(`正式供应商-${targetDivision}`);
+  });
+
+  it("emits one logical notification with both actual deltas for the complete group and none on replay",async()=>{
+    const f=await groupedFixture();
+    const [rule]=await db.query(`INSERT INTO notification_rules(tenant_id,rule_key,name,event_type,channel,module_code,resource,recipient_rule,enabled,config,created_by,updated_by)
+      VALUES($1,'pmc-order-allocation-changes','隔离联动通知','mps.order_allocation.batch_changed','WECHAT_WORK','planning','mps-order-allocations','ORDER_ALLOCATION_DYNAMIC',true,'{}',$2,$2) RETURNING id`,[tenant,MASTER_PLAN_SYSTEM_USER_ID]);
+    try{
+      const notifications=new NotificationService(db);
+      const app=new MasterPlanApplicationService(db,{processOutbox:jest.fn().mockResolvedValue(undefined)} as never,notifications);
+      const preview=await app.previewAllocationDivisionTransfer(f.first,{targetDivisionId:targetDivision},actor());
+      const command={targetDivisionId:targetDivision,expectedVersion:1,previewFingerprint:preview.previewFingerprint,confirmSourceGroup:true,reason:"联动通知去重",idempotencyKey:randomUUID()};
+      await app.confirmAllocationDivisionTransfer(f.first,command,actor());await app.confirmAllocationDivisionTransfer(f.first,command,actor());
+      const events=await db.query("SELECT payload FROM notification_outbox WHERE tenant_id=$1 AND notification_rule_id=$2",[tenant,rule.id]);
+      expect(events).toHaveLength(1);expect(events[0].payload.changes).toHaveLength(2);
+      for(const change of events[0].payload.changes)expect(change.fields.map((field:{key:string})=>field.key).sort()).toEqual(["divisionId","supplierName"]);
+    }finally{
+      await db.query("DELETE FROM notification_outbox WHERE tenant_id=$1 AND notification_rule_id=$2",[tenant,rule.id]);
+      await db.query("DELETE FROM notification_rules WHERE tenant_id=$1 AND id=$2",[tenant,rule.id]);
+    }
+  });
+
+  it("corrects only proven historical supplier names and leaves the whole plan chain, events and quantities unchanged",async()=>{
+    const f=await groupedFixture();
+    await db.query("UPDATE mps_order_allocations SET supplier_name='旧供应商' WHERE tenant_id=$1 AND id=$2",[tenant,f.first]);
+    await db.query(`INSERT INTO audit_logs(tenant_id,actor_id,actor_name,resource,record_id,action,before_json,after_json,request_id,source)
+      VALUES($1,$2,'隔离历史证据','mps-order-allocations',$3,'mps-order-allocations.division_transferred',$4::jsonb,$5::jsonb,'historical-synthetic-evidence','api')`,
+      [tenant,MASTER_PLAN_SYSTEM_USER_ID,f.first,JSON.stringify({divisionId:targetDivision,supplierName:"旧供应商"}),JSON.stringify({divisionId:sourceDivision,supplierName:"旧供应商"})]);
+    const plans=async()=>db.query("SELECT to_jsonb(m) monthly,to_jsonb(b) base FROM mps_monthly_plans m JOIN mps_base_plans b ON b.monthly_plan_id=m.id AND b.tenant_id=m.tenant_id WHERE m.tenant_id=$1 AND m.id=$2",[tenant,f.monthly]);
+    const beforePlans=await plans();
+    const beforeRow=(await db.query("SELECT * FROM mps_order_allocations WHERE tenant_id=$1 AND id=$2",[tenant,f.first]))[0];
+    const eventsBefore=await db.query("SELECT id FROM mps_reconciliation_outbox WHERE tenant_id=$1 AND record_id=$2",[tenant,f.first]);
+    let preview=await service.previewAllocationSupplierCorrection(f.first,actor());expect(preview.eligible).toBe(true);
+    let input={expectedVersion:preview.expectedVersion,previewFingerprint:preview.previewFingerprint,reason:"修复历史迁移遗漏供应商",idempotencyKey:randomUUID()};
+    await expect(service.confirmAllocationSupplierCorrection(f.first,{...input,expectedVersion:2},actor())).rejects.toThrow("纠错预览后");
+    await db.query("UPDATE mps_allocation_vendor_mappings SET version=version+1 WHERE tenant_id=$1 AND division_id=$2",[tenant,sourceDivision]);
+    await expect(service.confirmAllocationSupplierCorrection(f.first,input,actor())).rejects.toThrow("纠错预览后");
+    preview=await service.previewAllocationSupplierCorrection(f.first,actor());input={...input,previewFingerprint:preview.previewFingerprint};
+    const auditSpy=jest.spyOn(service as any,"audit").mockRejectedValueOnce(new Error("historical audit failed"));
+    await expect(service.confirmAllocationSupplierCorrection(f.first,input,actor())).rejects.toThrow("historical audit failed");auditSpy.mockRestore();
+    expect((await db.query("SELECT * FROM mps_order_allocations WHERE tenant_id=$1 AND id=$2",[tenant,f.first]))[0]).toEqual(beforeRow);
+    await service.confirmAllocationSupplierCorrection(f.first,input,actor());
+    await expect(service.confirmAllocationSupplierCorrection(f.first,input,actor())).resolves.toMatchObject({repeated:true,version:2});
+    const after=(await db.query("SELECT * FROM mps_order_allocations WHERE tenant_id=$1 AND id=$2",[tenant,f.first]))[0];
+    expect({...after,supplier_name:beforeRow.supplier_name,version:beforeRow.version,updated_by:beforeRow.updated_by,updated_at:beforeRow.updated_at}).toEqual(beforeRow);
+    expect(after.supplier_name).toBe(`正式供应商-${sourceDivision}`);expect(await plans()).toEqual(beforePlans);
+    expect(await db.query("SELECT id FROM mps_reconciliation_outbox WHERE tenant_id=$1 AND record_id=$2",[tenant,f.first])).toEqual(eventsBefore);
+    expect(await db.query("SELECT id FROM audit_logs WHERE tenant_id=$1 AND record_id=$2 AND action='mps-order-allocations.supplier_historical_corrected'",[tenant,f.first])).toHaveLength(1);
+    expect((await service.previewAllocationSupplierCorrection(f.second,actor())).eligible).toBe(false);
+  });
+
 });
