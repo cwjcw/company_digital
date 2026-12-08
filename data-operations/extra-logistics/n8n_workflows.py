@@ -62,7 +62,7 @@ def build_workflows(template: dict, root: Path = ROOT) -> list[dict]:
         ]
         connections = {name: {'main': [[{'node': 'KDOS受控命令', 'type': 'main', 'index': 0}]]} for name in ['上海时间调度', '受控人工补跑']}
         connections['KDOS受控命令'] = {'main': [[{'node': '核对真实退出码', 'type': 'main', 'index': 0}]]}
-        definitions.append({'id': job_id, 'name': title, 'active': False, 'nodes': nodes, 'connections': connections, 'settings': {'timezone': 'Asia/Shanghai', 'errorWorkflow': 'KdosAbnormalScheduleErrorV1', 'executionOrder': 'v1', 'executionTimeout': deadline, 'saveDataSuccessExecution': 'none', 'saveDataErrorExecution': 'all', 'saveExecutionProgress': False}, 'pinData': {}, 'tags': []})
+        definitions.append({'id': job_id, 'name': title, 'active': False, 'nodes': nodes, 'connections': connections, 'settings': {'timezone': 'Asia/Shanghai', 'errorWorkflow': 'KdosAbnormalScheduleErrorV1', 'executionOrder': 'v1', 'executionTimeout': deadline, 'saveDataSuccessExecution': 'all', 'saveDataErrorExecution': 'all', 'saveExecutionProgress': False}, 'pinData': {}, 'tags': []})
     # An error workflow has no schedule and does not need activation. It accepts
     # only n8n's identifiers, never interpolates raw remote error descriptions.
     definitions.append({'id': 'KdosAbnormalScheduleErrorV1', 'name': 'KDOS异常费用新任务失败告警', 'active': False,
@@ -73,7 +73,7 @@ def build_workflows(template: dict, root: Path = ROOT) -> list[dict]:
              'parameters': {'resource': 'command', 'operation': 'execute', 'authentication': authentication, 'command': '=cd ' + shlex.quote(str(root)) + ' && data-operations/extra-logistics/report-scheduler-failure.sh {{ $json.jobId }} {{ $json.executionId }}'}, 'credentials': {credential_type: dict(reference)}},
             {'id': str(uuid.uuid4()), 'name': '核对告警已落库', 'type': 'n8n-nodes-base.code', 'typeVersion': 2, 'position': [720, 0], 'parameters': {'jsCode': "const rows=$input.all(); if (!rows.length||rows.some(row=>row.json.code!==0)) throw new Error('KDOS_SCHEDULED_FAILURE_REPORT_FAILED'); return [{json:{reported:true}}];"}},
         ], 'connections': {'新任务失败': {'main': [[{'node': '校验任务标识', 'type': 'main', 'index': 0}]]}, '校验任务标识': {'main': [[{'node': '持久故障通知', 'type': 'main', 'index': 0}]]}, '持久故障通知': {'main': [[{'node': '核对告警已落库', 'type': 'main', 'index': 0}]]}},
-        'settings': {'timezone': 'Asia/Shanghai', 'executionOrder': 'v1', 'executionTimeout': 240, 'saveDataSuccessExecution': 'none', 'saveDataErrorExecution': 'all'}, 'pinData': {}, 'tags': []})
+        'settings': {'timezone': 'Asia/Shanghai', 'executionOrder': 'v1', 'executionTimeout': 240, 'saveDataSuccessExecution': 'all', 'saveDataErrorExecution': 'all'}, 'pinData': {}, 'tags': []})
     return definitions
 
 

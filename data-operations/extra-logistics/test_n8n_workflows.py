@@ -16,6 +16,7 @@ class InactiveWorkflowPreparationTests(unittest.TestCase):
             self.assertFalse(workflow['active'])
             self.assertEqual(workflow['settings']['timezone'], 'Asia/Shanghai')
             self.assertEqual(workflow['settings']['errorWorkflow'], 'KdosAbnormalScheduleErrorV1')
+            self.assertEqual(workflow['settings']['saveDataSuccessExecution'],'all')
             self.assertEqual(sum(n['type'] == 'n8n-nodes-base.scheduleTrigger' for n in workflow['nodes']), 1)
             command = next(n for n in workflow['nodes'] if n['type'] == 'n8n-nodes-base.ssh')
             self.assertEqual(command['credentials']['sshPassword']['id'], 'synthetic-reference')
