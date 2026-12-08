@@ -626,7 +626,7 @@
 - 仓库新增调度定义0；生产原22个n8n流程/17个active，BOM两流程均active、上海01:00增量及01:20双源，最近自然执行成功。原系统/用户Timer、cron、常驻服务仅只读盘点，未增改停；宿主摘要outputs/rd_bom_waiting_release/schedulers-before.txt。该总数为n8n运行态，不冒充所有主机在线任务总数。
 - 发布门禁与执行证明：测试、备份、白名单Migration138、API/Web、ACTIVATE和Chrome分别核验；启用事实以rd_allocation_bom_capture为权威。实际边界/历史数/生产SHA/备份和验收见本次最终报告 `outputs/rd_bom_waiting_release/FINAL_REPORT.md`；不以代码存在推断已采集或新增生产单已验证。
 
-## 异常费用 V5.1 事务队列扩展（2026-12-07，开发中，尚未生产启用）
+## 异常费用 V5.1 事务队列扩展（开发阶段记录，当前状态见本节末尾运行验收）
 
 - 证据提取：复用现有 `document-worker` 常驻循环处理 `extra_logistics_attachments`；仅 `KDOS_ABNORMAL_EVIDENCE_WORKER_ENABLED=true` 时轮询新任务，默认关闭。未新建Timer、cron或n8n调度，也未改动既有任务的启停。知识库转换每轮保持原有领取，再处理至多一项异常费用证据，防止相互饥饿。
 - 幂等/并发：tenant隔离、SKIP LOCKED、每次UUIDv7租约、4分钟到期及最多3次崩溃重领；仅有效租约写回。源SHA256复验，保留原件；超大/加密/失败明确不可读，错误仅保存固定代码。PDF逐页文本或中文/英文OCR，最多20页/100000字符/120秒；超限不伪称全文已读。
@@ -673,3 +673,15 @@ V5.1运行记录入口：本节以上带日期的“未启用/拟用”均为当
 
 
 2026-12-08生产单次验收修订：两个新日程与无日程失败回调保留成功/失败的汇总执行（saveDataSuccessExecution=all），SSH只返回固定状态/受限日志路径，不返回ERP原行或业务责任内容。首次CLI运行的应用超时命令确已COMPLETED且CLI返回success，但n8n2.20.8在success=none清理路径留下running技术记录；因此不把该条当正式调度成功，保留原日志，不手改执行表。后续使用保留成功设置重新受控验证，再核对自然触发与终态。旧工作流设置不变，恢复孤立CLI条目按n8n自身启动恢复机制处理。
+
+
+### V5.1 当前运行验收（2026-12-08 19:32，上海）
+
+- 应用`cd6bd6f`标准部署及版本检查通过；API、Web、AI Worker同SHA，PostgreSQL/Document Worker等五容器healthy。AI/证据消费开关均true，AI读取主体为.env指定现有启用admin；实际新鲜IAM投影205项必要read能力、adminflag=false，无新增账号或人类授权。全部任务的最终源版本、后续纯文档发布SHA及日志以本任务最终报告为准。
+- n8n为26定义/21已发布：原23定义nodes/connections/settings指纹及18active完全不变；新增2周期和1无日程Error Trigger。n8n2.20.8的错误回调也必须publish，令activeVersion存在；不能因其没有Schedule而保持未发布。三项发布后在无真实运行任务时一次重启，health200。
+- `KdosAbnormalTimeoutV1`：每5分钟，Asia/Shanghai；受控CLI execution3347 success，随后自然trigger3350（19:25）及3352（19:30）成功，Application审计COMPLETED/expired0，与任务空队列一致。五自然日期限及原due保持，未产生人工签名或经济确认。
+- `KdosSalesDeliveriesDailyV1`：每天04:10，Asia/Shanghai；首次受控execution3348于19:12:53–19:19:22成功，三来源双遍核验、完整发布及投影消费完毕，全部READY。实际范围自2025-11-03；下一次04:10自然运行尚未发生，不能将本次CLI称为自然日程执行。原独立订单02:30及其他既有业务任务保留。
+- `KdosAbnormalScheduleErrorV1`：已发布、无周期，仅接受上述两任务的Error Trigger；同项目原SSH Credential引用、执行ID校验/固定错误码、3次连接重试，调用已有受控Application完成审计/outbox幂等。独立运行失败规则enabled、既有有效运维固定目标1。隔离事务/标识及执行码守卫均通过；未向真人制造故障演练通知。宿主/API/DB整体不可达时回调可能失败，恢复后按n8n失败执行补报。
+- 首次CLI设成功不留存，仅得到实时成功输出，技术执行条目随后按n8n自身清理；现已保留最小汇总成功/失败执行，正式验收使用后续持久success，未手改执行表。SSH成功输出仅固定状态和受限日志路径，ERP原行留在应用数据库，不送入n8n执行输出。
+- 回滚仅关闭新日程/消费flag并保留业务/事实/历史/审计；不停止或迁移既有任务。旧业务写保护的回退条件见旧历史docskill，不恢复备份覆盖新增业务。
+- 证据：`outputs/CODEX_PROGRESS.md`、`outputs/ABNORMAL_EXPENSE_V51_FINAL_REPORT.md`及`outputs/logs/2026-12-08/abnormal-cost-v51/`。已登录生产页面验收当前受admin初始密码失效影响，已请求服务器安全凭据/会话；匿名深链、实际新鲜IAM/Query、来源/后台/私有文件保全已核验。不把该范围标记为已验收。

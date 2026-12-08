@@ -63,8 +63,8 @@ def build_workflows(template: dict, root: Path = ROOT) -> list[dict]:
         connections = {name: {'main': [[{'node': 'KDOS受控命令', 'type': 'main', 'index': 0}]]} for name in ['上海时间调度', '受控人工补跑']}
         connections['KDOS受控命令'] = {'main': [[{'node': '核对真实退出码', 'type': 'main', 'index': 0}]]}
         definitions.append({'id': job_id, 'name': title, 'active': False, 'nodes': nodes, 'connections': connections, 'settings': {'timezone': 'Asia/Shanghai', 'errorWorkflow': 'KdosAbnormalScheduleErrorV1', 'executionOrder': 'v1', 'executionTimeout': deadline, 'saveDataSuccessExecution': 'all', 'saveDataErrorExecution': 'all', 'saveExecutionProgress': False}, 'pinData': {}, 'tags': []})
-    # An error workflow has no schedule and does not need activation. It accepts
-    # only n8n's identifiers, never interpolates raw remote error descriptions.
+    # No schedule: deployers must publish its activeVersion on n8n 2.x, along
+    # with the two jobs. Only validated IDs enter the command, never error text.
     definitions.append({'id': 'KdosAbnormalScheduleErrorV1', 'name': 'KDOS异常费用新任务失败告警', 'active': False,
         'nodes': [
             {'id': str(uuid.uuid4()), 'name': '新任务失败', 'type': 'n8n-nodes-base.errorTrigger', 'typeVersion': 1, 'position': [0, 0], 'parameters': {}},

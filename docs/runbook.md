@@ -296,3 +296,10 @@ P0仅改变异常费用提报与责任判定及其基础资料，不改变ERP抽
 发布镜像使用 `node dist/migrate-abnormal-expense-v51.js`，仅包含1796622000000/2060000/2120000/2180000/2240000/2300000六项；会核对前置表、迁移账本连续前缀和对应结构，拒绝不一致，不运行通用pending集合。租户无关结构以数据库会话锁防并行，整组事务，锁等待5秒/语句120秒/事务300秒。遇旧通知PROCESSING时安全中止，待该原投递完成后复查，不强停Dispatcher。隔离prepare实际执行编译入口，首次六项、重复零项，再运行20套PG；不把单元Mock当迁移证明。
 
 n8n生成器同时准备两个周期任务及一个无日程的Error Trigger `KdosAbnormalScheduleErrorV1`。仅两个新任务的settings.errorWorkflow引用它，不修改既有工作流。回调先白名单核对任务ID及纯数字执行ID，经已有SSH Credential调用 `report-scheduler-failure.sh` → 正式CLI `REPORT_SCHEDULER`。服务器不接收远程错误正文/SQL/业务字段；按任务与执行ID加锁、审计/outbox同事务、重试幂等。沿用独立运行失败事件的现有运维收件人，不发给业务审批人。SSH连接失败回调最多重试3次；若宿主/API/数据库整体不可达，回调同样可能失败，n8n保留失败执行，恢复后须核对并补报，不能称为独立灾备报警。两周期任务保持唯一n8n来源，Error Trigger不激活周期任务、不执行审批或同步。
+
+
+#### n8n 2.x 发布与验收修订
+
+当前生产2.20.8：分别publish `KdosAbnormalScheduleErrorV1`、`KdosAbnormalTimeoutV1`、`KdosSalesDeliveriesDailyV1`，三个activeVersion都必须存在；错误回调虽无Schedule也需发布。原模板生成仍全部active=false，导入不等于发布。确认没有实际运行的原任务后重启n8n加载；只核对新3项和原定义/active指纹，不改旧日程。新增自动日程为2，另1项是被动错误回调，不混算周期任务。
+
+单次CLI使用临时`N8N_RUNNERS_BROKER_PORT=5689`，避免与已有5679常驻broker冲突；不修改服务配置。检查持久execution终态、SSH真实code、Application运行审计和数据源健康；CLI退出0不能单独证明成功。成功留存all仅保存汇总状态/受限日志路径。当前已完成首次销货及自然5分钟超时证明，实际执行ID、时间、开关/权限与原任务保持证据见任务台账及本次outputs报告。生产验收不重置admin密码、不造经济责任测试单，当前失效初始密码的已登录页面验收需管理员安全凭据。
