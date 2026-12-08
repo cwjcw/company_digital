@@ -2,6 +2,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { execFileSync } from 'node:child_process';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(path.join(root, 'apps/api/package.json'));
@@ -30,12 +31,25 @@ try {
     ON CONFLICT(username) DO NOTHING`);
 } finally { await stage.destroy(); }
 
-const current = new DataSource({ ...options, migrations });
+// Exercise the same six-migration release whitelist against the real baseline.
+// Earlier migrations remain on the standard chain; unrelated pending migrations
+// must never be selected by the V5.1 operator command.
+const current = new DataSource({ ...options, migrations: migrations.filter(migration => timestamp(migration) < 1796622000000) });
 await current.initialize();
 try {
   const applied = await current.runMigrations({ transaction: 'each' });
   console.log(`KDOS PostgreSQL integration schema ready: ${applied.length} remaining migrations applied`);
 } finally { await current.destroy(); }
+
+for (let attempt = 0; attempt < 2; attempt++) {
+  const stdout = execFileSync(process.execPath, [path.join(root, 'apps/api/dist/migrate-abnormal-expense-v51.js')], {
+    cwd: path.join(root, 'apps/api'), encoding: 'utf8', timeout: 300000, env: { ...process.env, DATABASE_URL: '' },
+  });
+  const result = JSON.parse(stdout.trim().split('\n').at(-1));
+  if (result.applied.length !== (attempt === 0 ? 6 : 0) || result.applied.some(name => !/1796622(?:000000|060000|120000|180000|240000|300000)$/.test(name)))
+    throw new Error('V5.1 migration whitelist or idempotence check failed');
+  console.log(`V5.1 compiled whitelist migration attempt ${attempt + 1}: ${result.applied.length} applied`);
+}
 
 const admin = new Client({ host: options.host, port: options.port, user: options.username, password: options.password, database: 'postgres' });
 await admin.connect();

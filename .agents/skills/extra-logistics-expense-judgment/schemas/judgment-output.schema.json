@@ -1,0 +1,243 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "outcome",
+    "questions",
+    "verified_facts",
+    "incident_nature",
+    "reasoning",
+    "basic_skill",
+    "history_analysis",
+    "ratios",
+    "subjects",
+    "corrective_action",
+    "corrective_due_on"
+  ],
+  "properties": {
+    "outcome": {
+      "enum": [
+        "NEEDS_INFORMATION",
+        "SUGGESTION"
+      ]
+    },
+    "questions": {
+      "type": "array",
+      "maxItems": 30,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4000
+      }
+    },
+    "verified_facts": {
+      "type": "string",
+      "maxLength": 10000
+    },
+    "incident_nature": {
+      "enum": [
+        "A",
+        "B",
+        "C",
+        "SUPPLIER",
+        "REVIEW"
+      ]
+    },
+    "reasoning": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 20000
+    },
+    "basic_skill": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "decision",
+        "skill",
+        "basis",
+        "deviation",
+        "causality"
+      ],
+      "properties": {
+        "decision": {
+          "enum": [
+            "YES",
+            "NO",
+            "UNKNOWN",
+            "NOT_APPLICABLE"
+          ]
+        },
+        "skill": {
+          "type": "string"
+        },
+        "basis": {
+          "type": "string"
+        },
+        "deviation": {
+          "type": "string"
+        },
+        "causality": {
+          "type": "string"
+        }
+      }
+    },
+    "history_analysis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total_count_interpretation",
+        "category_count_interpretation",
+        "same_cause_analysis",
+        "cited_document_ids",
+        "same_cause_confirmed_count"
+      ],
+      "properties": {
+        "total_count_interpretation": {
+          "type": "string"
+        },
+        "category_count_interpretation": {
+          "type": "string"
+        },
+        "same_cause_analysis": {
+          "type": "string"
+        },
+        "cited_document_ids": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "same_cause_confirmed_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "ratios": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "company",
+        "department",
+        "personnel",
+        "third_party"
+      ],
+      "properties": {
+        "company": {
+          "$ref": "#/$defs/ratio"
+        },
+        "department": {
+          "$ref": "#/$defs/ratio"
+        },
+        "personnel": {
+          "$ref": "#/$defs/ratio"
+        },
+        "third_party": {
+          "$ref": "#/$defs/ratio"
+        }
+      }
+    },
+    "subjects": {
+      "type": "array",
+      "maxItems": 200,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "subject_type",
+          "subject_id",
+          "responsibility_nature",
+          "facts",
+          "causality",
+          "rule_references",
+          "evidence_ids",
+          "suggested_ratio"
+        ],
+        "properties": {
+          "subject_type": {
+            "enum": [
+              "DEPARTMENT",
+              "PERSONNEL",
+              "THIRD_PARTY"
+            ]
+          },
+          "subject_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "responsibility_nature": {
+            "type": "string",
+            "minLength": 1
+          },
+          "facts": {
+            "type": "string",
+            "minLength": 1
+          },
+          "causality": {
+            "type": "string",
+            "minLength": 1
+          },
+          "rule_references": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "evidence_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "suggested_ratio": {
+            "$ref": "#/$defs/ratio"
+          }
+        }
+      }
+    },
+    "corrective_action": {
+      "type": "string",
+      "maxLength": 4000
+    },
+    "corrective_due_on": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date"
+    }
+  },
+  "$defs": {
+    "ratio": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^(?:100(?:\\.0)?|[0-9]{1,2}(?:\\.[0-9])?)$"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "outcome": {
+            "const": "NEEDS_INFORMATION"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "questions": {
+            "minItems": 1
+          }
+        }
+      }
+    }
+  ]
+}

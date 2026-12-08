@@ -36,6 +36,10 @@ describe("平台 candidate 联动与排序权限", () => {
     const result=await controller.rows({resource:'other-report',rowCapabilityKeys:'canEditExpectedDate,customer'},request(['other-report:*:read','other-report:division:read']));
     expect(result.rows).toEqual([{id:'one',division:'allowed'}]);
   });
+  it('takes tenant scope from the authenticated principal rather than a global default',async()=>{
+    await controller.rows({resource:'test-table'}, {user:{sub:'u1',tenantId:'SECOND_TENANT',permissions:['*'],isSystemAdmin:true}} as never);
+    const call=runQuery.mock.calls[0] as unknown as [string,unknown[]];expect(call[1][0]).toBe('SECOND_TENANT');
+  });
   const advanced = { logic: "OR", rules: [{ field: "customer", operator: "eq", value: "甲" }, { field: "customer", operator: "eq", value: "乙" }] };
   const header = { logic: "AND", rules: [], groups: [{ logic: "OR", rules: [{ field: "division", operator: "in", values: ["二部"] }] }] };
 

@@ -1,0 +1,32 @@
+import { Alert, Collapse, Spin, Typography } from 'antd';
+import { useQuery } from '@tanstack/react-query';
+import { api } from '../../api';
+import { hasKdosTableFieldReadPermission } from '../../shared/KdosDataTable';
+type Props={expenseId:string;version:number;taskId?:string;archiveCopyId?:string};
+type Result={feedback?:Record<string,any>;record?:Record<string,any>|null};
+const clock=(value:unknown)=>value?new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date(String(value))):'尚无记录';
+const identity=()=>{try{const session=JSON.parse(localStorage.getItem('sessionUser')??'{}');return JSON.stringify([session.sub,session.tenantId,session.permissions,session.moduleAdminCodes,session.tableDataScopes]);}catch{return '';}};
+export function ExtraLogisticsAiFeedback({expenseId,version,taskId,archiveCopyId}:Props){
+  const resource=archiveCopyId?'extra-logistics-archive-copies':taskId?'extra-logistics-approval-tasks':'extra-logistics-expenses',readable=['ai_feedback','ai_record'].some(key=>hasKdosTableFieldReadPermission(resource,key));
+  const query=useQuery({queryKey:['extra-logistics-ai-result',expenseId,version,taskId,archiveCopyId,identity()],queryFn:({signal})=>api<Result>(`/abnormal-expense/extra-logistics/${expenseId}/ai-result${archiveCopyId?'?archiveCopyId='+encodeURIComponent(archiveCopyId):taskId?'?taskId='+encodeURIComponent(taskId):''}`,{signal}),enabled:readable,retry:false,staleTime:0});
+  if(!readable)return null;
+  if(query.error)return <Alert type="error" message={query.error instanceof Error?query.error.message:'AI反馈查询失败'}/>;
+  if(query.isFetching)return <Spin aria-label="正在读取AI判责记录"/>;
+  const feedback=query.data?.feedback,record=query.data?.record,labels:Record<string,string>={YES:'属于岗位基本技能',NO:'不属于基本技能',UNKNOWN:'尚不能确认',NOT_APPLICABLE:'不适用'};
+  const count=(row:Record<string,any>,metric:'total'|'category')=>{const key=metric==='total'?'totalResponsibilityCount':'categoryResponsibilityCount',verified=metric==='total'?'verifiedTotalCount':'verifiedCategoryCount';return !Object.hasOwn(row,key)?'无权限':row[key]===null?`已核实 ${row[verified]??'未知'}（覆盖未完整）`:String(row[key]);};
+  return <div style={{margin:'16px 0'}}>
+    {feedback&&<>
+      {feedback.state==='SUCCESS'&&feedback.outcome==='NEEDS_INFORMATION'?<Alert type="warning" showIcon message="AI需要补充本单信息" description={<ol>{feedback.questions.map((question:string,index:number)=><li key={index}>{question}</li>)}</ol>}/>:feedback.state==='SUCCESS'&&feedback.outcome==='SUGGESTION'?<Alert type="info" showIcon message="AI已给出参考建议，正式责任以有效人工审核为准"/>:<Alert type={feedback.state==='FAILED'?'error':'info'} message={feedback.message??'尚无可展示的AI结果'}/>}
+      {feedback.restricted&&<Typography.Paragraph type="secondary">完整反馈涉及未授权业务字段，请由获权人员查看。</Typography.Paragraph>}
+      {feedback.verifiedFacts&&<Typography.Paragraph style={{whiteSpace:'pre-wrap'}}><strong>AI核实事实：</strong>{feedback.verifiedFacts}</Typography.Paragraph>}
+      {feedback.basicSkill&&<><Typography.Text strong>岗位基本技能核实：{labels[feedback.basicSkill.decision]??'尚不能确认'}</Typography.Text>{[['skill','具体技能'],['basis','判断依据'],['deviation','实际偏差'],['causality','因果关系']].map(([key,label])=>feedback.basicSkill[key!]&&<Typography.Paragraph key={key} style={{whiteSpace:'pre-wrap'}}>{label}：{feedback.basicSkill[key!]}</Typography.Paragraph>)}</>}
+      {feedback.historyAnalysis?.available&&<><Typography.Text strong>历史责任参考及同因核实</Typography.Text><Typography.Paragraph>{feedback.historyAnalysis.total_count_interpretation}</Typography.Paragraph><Typography.Paragraph>{feedback.historyAnalysis.category_count_interpretation}</Typography.Paragraph><Typography.Paragraph>{feedback.historyAnalysis.same_cause_analysis}</Typography.Paragraph><Typography.Paragraph>实际同原因重复责任：{feedback.historyAnalysis.same_cause_confirmed_count==null?'尚未核实':`${feedback.historyAnalysis.same_cause_confirmed_count}次`}；历史总次数及当前大类次数不能直接当作累犯次数或处罚系数。</Typography.Paragraph></>}
+    </>}
+    {record&&<Collapse items={[{key:'run',label:`AI判责记录：提交版本${record.inputVersion}，查询于${clock(record.queriedAt)}`,children:<>
+      <Typography.Paragraph>当前查看版本：{record.currentVersion}；结果记录时间：{clock(record.finishedAt)}。AI建议对应当时提交内容，后续人工修改以正式审批为准。</Typography.Paragraph>
+      {record.statistics?.available?<><Typography.Paragraph>{record.statistics.scope}</Typography.Paragraph><Typography.Paragraph>当时历史覆盖：{record.statistics.coverage.status==='COMPLETE'?'已核验完整':record.statistics.coverage.note||'覆盖尚未核验完整'}。</Typography.Paragraph><div className="expense-children-scroll"><table className="expense-children"><thead><tr><th>当时责任主体</th><th>历史责任总次数</th><th>该类责任次数</th></tr></thead><tbody>{record.statistics.subjects.map((row:Record<string,any>)=><tr key={`${row.type}:${row.id}`}><td>{row.name}</td><td>{count(row,'total')}</td><td>{count(row,'category')}</td></tr>)}</tbody></table></div></>:<Typography.Paragraph type="secondary">{record.statistics?.reason??'当时统计快照未形成'}</Typography.Paragraph>}
+      {record.referencesAvailable?<><Typography.Text strong>当时引用的历史事实</Typography.Text>{record.references.length?record.references.map((reference:Record<string,any>)=><div key={reference.id} style={{padding:12,borderBottom:'1px solid #eee'}}><Typography.Text strong>{reference.values.document_no??'历史责任单'} · {reference.values.category_name??''}</Typography.Text><Typography.Paragraph>{reference.values.reason}</Typography.Paragraph>{reference.values.responsibilityFacts?.map((fact:Record<string,any>,index:number)=><div key={index}><Typography.Paragraph>{fact.subject_name??'责任主体'}：{fact.responsibility_facts}</Typography.Paragraph><Typography.Paragraph>原因：{fact.cause??'未记录'}；整改：{fact.corrective_action??'未记录'}；落实：{fact.corrective_followup??'未记录'}</Typography.Paragraph></div>)}</div>):<Typography.Paragraph>该次判责未引用历史责任记录。</Typography.Paragraph>}</>:<Typography.Paragraph type="secondary">历史引用内容受独立明细/事实权限及数据范围控制。</Typography.Paragraph>}
+      {record.technical&&<Collapse items={[{key:'technical',label:'管理员技术追溯',children:<><Typography.Paragraph>模型：{record.technical.modelId??'尚无成功调用'}；状态代码：{record.technical.errorCode??'成功'}；输入/输出用量：{record.technical.inputTokens??'未知'} / {record.technical.outputTokens??'未知'}。</Typography.Paragraph><Typography.Paragraph>模型调用费用：{record.technical.costAmount==null?'缺少可核实价格，尚未计算':`${record.technical.costAmount} ${record.technical.costCurrency??''}`}；价格版本：{record.technical.priceVersion??'未配置'}。</Typography.Paragraph></>}]} />}
+    </>}]} />}
+  </div>;
+}

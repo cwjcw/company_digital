@@ -37,6 +37,7 @@ assert_deployment_will_not_rollback() {
     *) echo "错误：未知部署范围 $scope" >&2; return 2 ;;
   esac
   scripts/release-guard.sh ancestor "$deployed" "$REPOSITORY_HEAD"
+  if [[ "$scope" == api || "$scope" == all ]]; then assert_ai_worker_will_not_rollback; fi
 }
 
 wait_for_url() {
@@ -76,6 +77,21 @@ read_api_commit() {
   curl --fail --silent --show-error --max-time 10 "$BASE_URL/api/v1/health" | json_field version.commit
 }
 
+read_ai_worker_commit() {
+  local worker_id
+  worker_id="$("${COMPOSE[@]}" ps -q abnormal-ai-worker)"
+  [[ -n "$worker_id" ]] || return 1
+  docker exec "$worker_id" node -e 'process.stdout.write(process.env.KDOS_BUILD_SHA||"unknown")'
+}
+
+assert_ai_worker_will_not_rollback() {
+  local worker_id deployed
+  worker_id="$("${COMPOSE[@]}" ps -aq abnormal-ai-worker)"
+  [[ -n "$worker_id" ]] || return 0
+  deployed="$(read_ai_worker_commit)"
+  scripts/release-guard.sh ancestor "$deployed" "$REPOSITORY_HEAD"
+}
+
 display_commit() {
   local value="$1"
   if [[ "$value" =~ ^[0-9a-f]{40}$ ]]; then printf '%s' "${value:0:7}"; else printf '%s' "$value"; fi
@@ -83,7 +99,7 @@ display_commit() {
 
 check_versions() {
   local scope="${1:-all}"
-  local web_commit="not-checked" api_commit="not-checked" consistent=true
+  local web_commit="not-checked" api_commit="not-checked" ai_commit="not-checked" consistent=true
   if [[ "$scope" == "all" || "$scope" == "web" ]]; then web_commit="$(read_web_commit 2>/dev/null || echo unavailable)"; fi
   if [[ "$scope" == "all" || "$scope" == "api" ]]; then api_commit="$(read_api_commit 2>/dev/null || echo unavailable)"; fi
 
@@ -95,6 +111,9 @@ check_versions() {
   if [[ "$scope" == "all" || "$scope" == "api" ]]; then
     printf 'API Build       : %s\n' "$(display_commit "$api_commit")"
     [[ "$api_commit" == "$REPOSITORY_HEAD" ]] || consistent=false
+    ai_commit="$(read_ai_worker_commit 2>/dev/null || echo unavailable)"
+    printf 'AI Worker Build : %s\n' "$(display_commit "$ai_commit")"
+    [[ "$ai_commit" == "$REPOSITORY_HEAD" ]] || consistent=false
   fi
   if [[ "$consistent" == true ]]; then
     printf '\nSTATUS          : CONSISTENT\n'
@@ -162,18 +181,32 @@ deploy_document_worker() {
   return 1
 }
 
+deploy_ai_worker() {
+  "${COMPOSE[@]}" up -d --no-deps abnormal-ai-worker
+  local attempt state worker_id
+  for attempt in $(seq 1 60); do
+    worker_id="$("${COMPOSE[@]}" ps -q abnormal-ai-worker)"
+    state="$(docker inspect "$worker_id" --format '{{.State.Health.Status}}' 2>/dev/null || true)"
+    [[ "$state" == healthy ]] && return 0
+    sleep 1
+  done
+  echo "Abnormal AI worker health check timed out" >&2
+  return 1
+}
+
 deploy_api() {
   assert_deployment_will_not_rollback api
-  build_services api document-worker
+  build_services api document-worker abnormal-ai-worker
   "${COMPOSE[@]}" up -d --no-deps api
   wait_for_url API "$BASE_URL/api/v1/health"
   deploy_document_worker
+  deploy_ai_worker
   check_versions api
 }
 
 deploy_all() {
   assert_deployment_will_not_rollback all
-  build_services api web document-worker
+  build_services api web document-worker abnormal-ai-worker
   "${COMPOSE[@]}" up -d --no-deps api
   wait_for_url API "$BASE_URL/api/v1/health"
   "${COMPOSE[@]}" up -d --no-deps web
@@ -181,6 +214,7 @@ deploy_all() {
   wait_for_url "Web build info" "$BASE_URL/build-info.json"
   wait_for_url API "$BASE_URL/api/v1/health"
   deploy_document_worker
+  deploy_ai_worker
   check_versions all
 }
 

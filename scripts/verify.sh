@@ -118,7 +118,7 @@ run_isolated_postgres() {
       pnpm --filter @tracker/api exec jest --runInBand --runTestsByPath "${reliability_specs[@]}"
   fi
 
-  echo "==> 启动network=none临时PostgreSQL并运行剩余17个集成套件"
+  echo "==> 启动network=none临时PostgreSQL并运行剩余20个集成套件"
   "$ROOT/scripts/run-extended-postgres-integration.sh"
 }
 
@@ -132,7 +132,7 @@ full() {
   pnpm --filter @kdos/contracts test
   echo "==> API全量测试（外部服务/数据库套件保持默认skip）"
   env -u KDOS_POSTGRES_INTEGRATION -u KDOS_SYNC_RELIABILITY_TEST_SOCKET \
-    -u KDOS_MONTHLY_BASE_TEST_SOCKET -u KDOS_ABNORMAL_TEST_SOCKET \
+    -u KDOS_MONTHLY_BASE_TEST_SOCKET -u KDOS_ABNORMAL_TEST_SOCKET -u ABNORMAL_V51_TEST_PG_SOCKET \
     -u KDOS_SUPERVISION_DELETE_TEST_SOCKET -u KDOS_EQUIPMENT_TEST_SOCKET \
     -u KDOS_ALLOCATION_COLUMN_REMOVAL_TEST_SOCKET -u PLM_TEST_SOCKET \
     -u RD_BOM_INDEX_TEST_SOCKET -u KDOS_LOGISTICS_LOCAL_TEST \
@@ -147,6 +147,8 @@ full() {
   "$python_bin" -m unittest discover -s data-operations/e10 -p 'test*.py'
   "$python_bin" -m unittest discover -s data-operations/tplus -p 'test*.py'
   "$python_bin" -m unittest discover -s data-operations/order-sync -p 'test*.py'
+  "$python_bin" -m unittest discover -s data-operations/sales-deliveries -p 'test*.py'
+  "$python_bin" -m unittest discover -s data-operations/extra-logistics -p 'test*.py'
   echo "==> 有明确network=none挂载的PostgreSQL集成测试"
   run_isolated_postgres
   echo "==> 全workspace build"

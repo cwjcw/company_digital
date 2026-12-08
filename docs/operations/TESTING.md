@@ -61,3 +61,22 @@ pnpm verify:release
 ## 覆盖范围与例外
 
 全量入口不包括 Playwright 浏览器 E2E、真实 ERP 连接、正式企业微信通知，也不自动运行未配置隔离服务的 PostgreSQL 集成套件。按变更风险需要浏览器验收时，使用 `pnpm test:e2e` 并确认浏览器指向本地/专用测试环境。增加或迁移任务、外部服务和测试基础设施前，遵守 `kdos-task-orchestration` 与任务台账；本基线不添加 CI、定时任务或自动生产部署。
+
+## 2026-12-08 异常费用V5.1隔离覆盖补充
+
+当前扩展runner增加历史责任与异常费用基础/主单/AI持久任务/审批两套真实PG测试，扩展清单19套、合计8+19=27套；保留上述历史25套基线。新增套件常规API阶段移除`ABNORMAL_V51_TEST_PG_SOCKET`后按环境跳过，独立集成阶段必须实际运行并计为passed，不能把skip算通过。新socket置于仓库`test/abnormal-v51/i-<本轮唯一ID>/pg_socket`，仅挂载同一network=none、tmpfs、无发布端口的本轮PG18容器，结束删除本轮socket及容器；不连接生产。扩展runner代理日志和Jest JSON留在`outputs/logs/<上海日期>/postgres-integration/`，不提交Git。
+
+2026-12-08扩展runner真实执行19套/312项全部通过（含完整迁移链）；原8套及全部full/release仍待完整V5.1验证阶段，扩展通过不等于发布验收。
+
+
+### V5.1销货投影续接（2026-12-08，待完整发布验证）
+
+新增`sales-delivery-sync.postgres.spec.ts`使用同一隔离Unix socket，覆盖源身份、精度/退货、变更幂等、失败与重现、账号隔离、中断重放、健康状态、真实公共API/Excel权限交集、非owner视图RLS/跨tenant外键、历史订单范围及实际编译CLI身份。扩展Runner登记由19套增为20套，并强制发现/实际执行；历史19套312项通过的记录仍保留，不宣称新增后的20套已整体验证。
+
+本阶段独立通过：foundation68项、销货13项（Asia/Shanghai运行）、协议4项、Python5项、资源7项、原staging仓库7项/Application6项/正式投影6项、系统身份6项及主计划同步39项；主单UI4项/销货表3项/选择器2项与相关typecheck。实际编译CLI用隔离PG的新增用例、后续安全裁剪/完整回归以进度文件最新日志为准。Python销货测试已纳入verify:full。
+
+
+2026-12-08 V5.1阶段增量：扩展20套/341项实际通过（前一模块阶段），新增超时/AI只读授权后foundation77项及API typecheck通过、授权4项通过；随后20套扩展回归执行中。完整全量/发布仍待剩余功能完成，不能将这些定向结果视作生产上线。CLI测试以最后一行JSON为正式结构化协议（保留dotenv库的非业务提示），独立实际Node进程均使用隔离socket/schema，不访问生产。
+
+
+2026-12-08 V5.1发布候选全量验证通过：lint/typecheck、Contracts15文件61项、API197套1665项、Web90文件711项、ERP Node3项/Python82项、隔离PG原8套147项及扩展20套352项、workspace build、diff检查。常规API28套505项条件skip，均在后续隔离PG的8+20套实际执行，共28套499项，不把skip加为通过。实际编译V5.1六项白名单迁移首次6项/重复0项通过；含旧只读保护及调度失败回调事务/并发去重。独立Chrome12场景通过，全部合成HTTP，不向生产写测试单或发测试业务通知。发布preflight、生产迁移与上线结果另按运行证据登记，不由本段推断。验证入口仍为verify.sh，新增n8n离线4项已纳入full。

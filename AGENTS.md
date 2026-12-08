@@ -66,3 +66,7 @@ See `ARCHITECTURE.md`, `SECURITY.md`, `docs/runbook.md`, and `docs/integration-g
 - 与现有 Skill 协同：标准业务表遵守 `kdos-form-platform` 的“勾选行＋顶部工具栏删除”规则，表内不另设删除入口；验证按 `kdos-form-validation` 的实际影响分级执行，不默认运行全部测试层级。现有归档、不可删除资源和历史留存规则继续有效。
 - KDOS 日常、全量及发布前测试统一使用 `scripts/verify.sh`（`pnpm verify:quick|verify:full|verify:release`）；测试范围、隔离 PostgreSQL 前提、skip 原因及发布门禁见 `docs/operations/TESTING.md`。测试必须遵守当前业务合同和字段权限；失败需按真实根因分类，不得为绿灯降低权限、删除断言或改成 skip。
 - 正式发布遵循 `docs/runbook.md` 和 `scripts/deploy.sh` 现有门禁。验证通过后正常提交并同步 GitHub `main`，再按门禁备份、迁移、部署和线上验收；不得绕过门禁、force push、覆盖其他任务修改或提交未完成代码。若经授权使用临时功能分支且任务包含生产部署，测试通过后必须合并到 `main` 并完成正式部署与验收，不能只交付分支。分支/发布检查须确认部署目标不会回退生产已有提交。`outputs/`、`outpus/` 和顶层 `test/` 中不需要同步的本地产物应保留在本地，不纳入 Git 推送。
+
+## 额外运杂费AI判责
+
+涉及额外运杂费AI判责、信息完整性、无SOP技能判断、历史责任双指标和结构化模型输出时，读取 [.agents/skills/extra-logistics-expense-judgment/SKILL.md](.agents/skills/extra-logistics-expense-judgment/SKILL.md)。该Skill不授予直接数据库访问、审批写入或经济处罚权限；运行状态、密钥和真实模型验收单列报告。

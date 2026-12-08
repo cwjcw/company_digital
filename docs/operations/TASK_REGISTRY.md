@@ -625,3 +625,48 @@
 - 补偿：原两CLI或rd-allocation-bom-cli PROCESS重放同一队列。回滚旧API/Web，必要时受控关闭capture.enabled，保留全部追踪/历史/索引；迁移forward-only，不批量回填历史initial。
 - 仓库新增调度定义0；生产原22个n8n流程/17个active，BOM两流程均active、上海01:00增量及01:20双源，最近自然执行成功。原系统/用户Timer、cron、常驻服务仅只读盘点，未增改停；宿主摘要outputs/rd_bom_waiting_release/schedulers-before.txt。该总数为n8n运行态，不冒充所有主机在线任务总数。
 - 发布门禁与执行证明：测试、备份、白名单Migration138、API/Web、ACTIVATE和Chrome分别核验；启用事实以rd_allocation_bom_capture为权威。实际边界/历史数/生产SHA/备份和验收见本次最终报告 `outputs/rd_bom_waiting_release/FINAL_REPORT.md`；不以代码存在推断已采集或新增生产单已验证。
+
+## 异常费用 V5.1 事务队列扩展（2026-12-07，开发中，尚未生产启用）
+
+- 证据提取：复用现有 `document-worker` 常驻循环处理 `extra_logistics_attachments`；仅 `KDOS_ABNORMAL_EVIDENCE_WORKER_ENABLED=true` 时轮询新任务，默认关闭。未新建Timer、cron或n8n调度，也未改动既有任务的启停。知识库转换每轮保持原有领取，再处理至多一项异常费用证据，防止相互饥饿。
+- 幂等/并发：tenant隔离、SKIP LOCKED、每次UUIDv7租约、4分钟到期及最多3次崩溃重领；仅有效租约写回。源SHA256复验，保留原件；超大/加密/失败明确不可读，错误仅保存固定代码。PDF逐页文本或中文/英文OCR，最多20页/100000字符/120秒；超限不伪称全文已读。
+- 执行环境：现有隔离Document Worker镜像拟加入poppler-utils、tesseract-ocr/chi-sim。宿主当前无tesseract，离线单测验证命令/租约不等于真实OCR验收；镜像真实中文识别、资源限制和生产开关须在正式发布前另行验证。
+- AI任务：Application持久消费及ExtraLogisticsAiRuntime协调器已编码，尚未生产启用。唯一自动消费入口为abnormal-ai-worker中默认关闭的KDOS_ABNORMAL_AI_WORKER_ENABLED开关，5秒轮询、单进程防重入及数据库跨进程租约；API明确observer模式只查状态；不得另建n8n/cron/Timer重复消费AI任务。显式AI_ANALYST配置和两次新鲜IAM授权、历史双指标/获权事实Query及真实审批/通知同事务回调。3分钟租约、最多3次尝试、30秒重试、调用前不可变输入/规则版本、迟到结果仅留STALE。不得把Mock持久验证当作运行服务已接通。
+- 告警/恢复/回滚：提取失败以单据状态/固定错误码呈现；运行故障沿现有Worker日志，业务通知与管理员告警仍待正式流程接入。正式启用前核实当前n8n/系统任务及唯一入口，完成容器实际执行证明；回滚关闭新证据开关并保留附件/快照/业务表，不停现有转换或既有同步。
+
+- V5.1续开发（2026-12-08，仍未上线）：输入快照保存query_actor_id/authorization_sha256，调用后授权变化保留实际用量并失败，不生成审批；沿现有AuthService仅处理部署默认租户。只读GET runtime-status由获权配置管理员访问，不暴露密钥或业务原行；配置界面绑定真实人员ID，本身不扩权。正式启用前仍须部署新镜像/Skill资产/最小密钥挂载和验证实际消息、OCR、重试/故障告警。撤销改判与AI写回统一parent→job锁序，避免跨命令死锁。
+
+- 2026-12-08容器读取边界修订（代码中，尚未生产部署）：实测中央登记及本项目env均uid1001:gid1000、600，原API为node uid1000。为保持600与原上传权限，AI消费者拆为无HTTP的独立Nest组合根/Docker目标，uid1001:gid1000、只读根文件系统、cap_drop ALL、无新特权、0.75CPU/768MB；只挂providers.yaml和本项目env，不挂整个secret目录、上传目录或共享ERP工具包。API保留原node用户，仅observer模式。模型仍只经Query读取业务，持久结果及通知用共享Application命令，不引入额外数据库/消息中间件。
+- 该Worker持久心跳为tenant隔离技术表extra_logistics_ai_worker_health；API运行状态取实际Worker心跳而非本API进程内存，超过30秒为不可用。关闭业务消费时仍维护健康心跳，不处理模型任务。正式发布all/api包含新镜像构建、健康等待及SHA一致/祖先门禁；当前只完成代码、隔离测试与本地镜像验证准备，未启动任何生产新服务或调度。
+
+
+## ERP-SALES-001 统一销货明细（2026-12-08，开发完成部分，尚未启用生产日程）
+
+- 入口：`data-operations/sales-deliveries/sync-sales-deliveries.sh REFRESH ALL` → 原API容器受控CLI → 已核验E10/T+双账套只读适配器 → Canonical → 原staging Commands/change_events → 三个新增按来源隔离消费者。原来源配置/三个既有消费者及全部现有调度保持不变。
+- 唯一拟用归属：n8n每日一次；实际工作流/激活/时区/最近运行尚未登记，不能据脚本存在宣称上线。最终源映射在实际API容器Python里完整双遍只读核验通过，生产目标库尚未迁移/写入新投影。
+- 范围：默认2026-01-01并按默认租户当前可选订单日期扩大；实际旧订单核查覆盖2025-11-03起。范围/账号/源数据库/唯一主键/完整性指纹验证，业务数量不转浮点。
+- 身份：复用既有稳定UUID的`__kdos_system__`禁用登录用户，校验tenant、username及enabled=false；不创建管理员或人工责任角色，不是AI读取主体。
+- 非并发与幂等：主机flock、每账号排他捕获/共享投影门锁；原批次幂等、源hash变更事件及消费者游标/租约。失败/部分捕获不冒充完整发布，不清空旧投影；原始差集标记与作废分开。
+- 超时/重试：容器内1800秒进程组超时，外层1950秒兜底，源有界重试2次；投影复用退避，可用PROJECT补消费。中断收尾复查门锁，不动仍活动的运行。
+- 失败/恢复：既有ERP持久运行与Notification Outbox；投影单独去重失败通知；任一账号失败继续其余账号，最终整体非零并保留逐来源结果。仍需发布时核对通知规则/实际收件人与一次真实成功执行证据。
+- 日志：outputs/logs/YYYY-MM-DD/sales-delivery-sync，Asia/Shanghai命名，仅汇总/hash/状态，无凭据或源业务行。回滚保留数据/历史关联/游标，只回退应用和新日程。
+
+
+## ABNORMAL-TIMEOUT-001 额外运杂费五自然日到期推进（2026-12-08，开发中）
+
+- 归属：异常费用模块；负责人沿用KDOS运行维护。唯一拟用n8n每5分钟，Asia/Shanghai；`data-operations/extra-logistics/process-timeouts.sh DUE` → API容器无HTTP/无应用timer的编译CLI → 正式审批Application。尚未创建/激活n8n，不计在线任务。
+- 身份：既有禁用登录系统身份，仅超时命令能力，逐事务检查tenant/固定ID/username/disabled；不是AI查询或人工审批主体。每轮最多100单，重扫全部到期任务，不依赖上次窗口。
+- 防并发/幂等：主机flock+tenant会话锁；原任务行锁/状态/版本、原事务审计和outbox。已处理不重复推进；原due_at保持，不生成审批签名或经济确认。
+- 超时/恢复：容器内进程组120秒，外层150秒。下一轮及REPORT_INTERRUPTED锁内补偿孤立STARTED，只补技术失败不重做已提交业务；活动锁持有者不改。完成/失败运行记录在原audit_logs，记录次数/时点/耗时/处理量（失败不把未知处理量当0）。
+- 告警：新abnormal.expense.runtime_failed事件，终态审计与outbox同事务；每runId一次，原Dispatcher重试。规则仅从已有运维固定收件人复制且不覆盖既有配置；正式启用须核对有效路由。无业务行、SQL参数、凭据写日志。
+- 日志：outputs/logs/YYYY-MM-DD/extra-logistics-timeout；目录700/日志600。开发成功保留30日、故障90日、发布证据180日，尚未配置自动清理。回滚只停新任务，保留业务与审计；既有调度不调整。
+- 运行盘点：2026-12-08T13:37系统/user/cron/Docker脱敏摘要日志20261208T133706+0800-timeout-scheduler-audit-01.log；n8n先前18激活，启用前仍需核对实际工作流/时区/最后运行。隔离测试/正式成功证据待补。
+
+
+2026-12-08新日程预备文件（未导入/激活）：`data-operations/extra-logistics/n8n_workflows.py`只从现有AbnormalCostOrdersDailyV1读取SSH Credential引用和认证类型，生成两份active=false工作流到本地outputs私有JSON。拟用ID KdosAbnormalTimeoutV1（每5分钟）、KdosSalesDeliveriesDailyV1（每日04:10），均Asia/Shanghai；来源SSH密码/私钥值不读取、不复制。新定义不含旧节点命令、Token或内联凭据；SSH非零/无退出码由Code节点使执行真实失败。主机/CLI超时独立兜底，输出只汇总。现有18个激活流程保持不变；生产导入/单次执行/告警/正式激活及n8n失败监控须在最终发布门禁内另行验收。离线3项及实际只读生成已通过，不能把准备文件数当线上任务数。
+
+
+2026-12-08最终验证准备：实际只读盘点n8n为23定义/18激活，运行中0（18:31上海），摘要和原定义hash在本任务outputs日志；既有未更改。新定义增加无日程Error Trigger KdosAbnormalScheduleErrorV1，仅由新两任务失败调用；独立SSH受控命令report-scheduler-failure.sh，白名单ID/固定错误码、审计与outbox原事务、按执行ID去重，沿现有运维固定收件人。宿主/API全部不可达时回调也可能失败，需既有基础设施监控及恢复后补报；不宣称独立灾备。新三定义均未导入，新增自动日程仍为2；是否已上线以最终运行证据为准。既有ERP运行故障规则只读确认enabled、固定目标1且可投递，不复制真实人员资料进Git。
+
+
+V5.1运行记录入口：本节以上带日期的“未启用/拟用”均为当时审计状态。正式上线按main发布门禁完成后，实际SHA、备份/迁移、三个工作流导入/两个日程激活、执行ID/时点/数量、原23定义hash一致性、AI与证据开关及故障回调的最终证明保存在`outputs/CODEX_PROGRESS.md`和`outputs/ABNORMAL_EXPENSE_V51_FINAL_REPORT.md`。运行状态不由本节历史候选定义推断；保密证据不提交Git。

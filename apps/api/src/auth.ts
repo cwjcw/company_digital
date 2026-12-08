@@ -7,13 +7,13 @@ import bcrypt from "bcryptjs";
 import { Request } from "express";
 import { Repository } from "typeorm";
 import { AdministratorGrant, ApiKey, AuditLog, OrganizationUnit, PasswordResetRequest, Permission, PermissionGroupSubject, RefreshToken, Role, RoleDataScope, RoleOrganizationScope, User, UserRole } from "./entities";
-import { administrableModuleRegistry, presetPermissionGroupTypes, presetTableActionAllowed, presetTablePermissionMatrix, rdOrderBomDetailColumns, rdOrderBomDivisionColumns, rdOrderBomOrderColumns, tablePermissionFieldsFor, tablePermissionActions, tableResourceRegistry } from "@kdos/contracts";
+import { isTableResourceModuleAdmin, administrableModuleRegistry, presetPermissionGroupTypes, presetTableActionAllowed, presetTablePermissionMatrix, rdOrderBomDetailColumns, rdOrderBomDivisionColumns, rdOrderBomOrderColumns, tablePermissionFieldsFor, tablePermissionActions, tableResourceRegistry } from "@kdos/contracts";
 import { createOrganizationMembershipIndex } from "@kdos/permissions";
 import { MailService } from "./mail.service";
 
 export const PASSWORD_RULE_TEXT = "密码须为 8–64 位，至少包含一个字母和一个数字，不能包含空格，且不能与当前密码相同";
 const PASSWORD_PATTERN = /^(?=.{8,64}$)(?=.*[A-Za-z])(?=.*\d)\S+$/;
-const PORTAL_MODULE_IDS = ["cockpit", "project-task", "planning", "data", "finance", "marketing", "hr", "workflow", "rd", "knowledge", "system", "profile"] as const;
+const PORTAL_MODULE_IDS = ["cockpit", "project-task", "planning", "data", "finance", "marketing", "hr", "workflow", "abnormal-expense", "rd", "knowledge", "system", "profile"] as const;
 const TABLE_PREFERENCE_TYPES = ["DISPLAY", "PRINT"] as const;
 const TABLE_PREFERENCE_MAX_BYTES = 64 * 1024;
 
@@ -65,7 +65,10 @@ export class AuthService {
     ).map((subject) => subject.roleId));
     const effectivePermissionGroups = permissionGroupRoles.filter((role) => matchingPermissionGroupIds.has(role.id));
     const effectiveRoleIds = [...new Set([...roleIds, ...effectivePermissionGroups.map((role) => role.id)])];
-    const permissions = effectiveRoleIds.length ? await this.permissions.createQueryBuilder("p").where("p.roleId IN (:...ids)", { ids: effectiveRoleIds }).getMany() : [];
+    const storedPermissions = effectiveRoleIds.length ? await this.permissions.createQueryBuilder("p").where("p.roleId IN (:...ids)", { ids: effectiveRoleIds }).getMany() : [];
+    // Retained custom grants on the former display-name field keep the same
+    // rights on its stable-code representation; stored permission rows survive.
+    const permissions = storedPermissions.map(permission=>permission.resource==='abnormal-expense-categories'&&permission.fieldKey==='major_category'?{...permission,fieldKey:'major_category_code'}:permission);
     const scopes = roleIds.length ? await this.scopes.createQueryBuilder("s").where("s.roleId IN (:...ids)", { ids: roleIds }).getMany() : [];
     const organizationScopes = allOrganizationScopes.filter((scope) => roleIds.includes(scope.roleId));
     const organizationUnits = organizationScopes.length ? allOrganizationUnits : [];
@@ -95,7 +98,7 @@ export class AuthService {
     // 事业部计划组不需要逐张订单配置范围：它的范围就是本人所属事业部。
     if (isDivisionPlanningGroup && user.division) divisions.add(user.division);
     const hasFullDataScope = isSystemAdmin || isGroupAdmin;
-    const moduleAdminResources = tableResourceRegistry.filter((resource) => moduleAdminCodes.includes(resource.moduleCode));
+    const moduleAdminResources = tableResourceRegistry.filter((resource) => isTableResourceModuleAdmin(resource.code,moduleAdminCodes));
     const moduleAdminPermissions = moduleAdminResources.flatMap((resource) => tablePermissionActions.map((action) => `${resource.code}:*:${action}`));
     // Preset permission groups represent a fixed policy, not a frozen copy of
     // the field catalog at the time the group was created. Derive field-level
@@ -130,7 +133,7 @@ export class AuthService {
       return operation?.read && presetTableActionAllowed(resource, typedGroup, "export") ? [`${resource}:*:export`] : [];
     });
     const moduleAdminTableScopes = moduleAdminResources.map((resource) => ({
-      resource: resource.code, groupId: `module-admin:${resource.moduleCode}`, scope: "ALL", match: "ALL", rules: [], actions: [...tablePermissionActions]
+      resource: resource.code, groupId: `module-admin:${moduleAdminCodes.includes(resource.moduleCode)?resource.moduleCode:"workflow"}`, scope: "ALL", match: "ALL", rules: [], actions: [...tablePermissionActions]
     }));
     return {
       sub: user.id,

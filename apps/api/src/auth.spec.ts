@@ -96,6 +96,16 @@ describe("AuthService dynamic organization roles", () => {
     expect(claims.permissions).not.toContain("business-customer-mapping:*:update");
     expect(claims.permissions).not.toContain("*");
   });
+  it('preserves workflow administration on migrated basics without granting the new abnormal workflow or history',async()=>{
+    const claims=await setup(true,{systemAdmin:false,moduleCodes:['workflow']}).service.claimsForEnabledUser('user-1');
+    for(const resource of ['incident-severity-levels','abnormal-expense-categories','abnormal-cost-orders','abnormal-cost-bearing-rules']){expect(claims.permissions).toContain(`${resource}:*:read`);expect(claims.tableDataScopes).toEqual(expect.arrayContaining([expect.objectContaining({resource,scope:'ALL',groupId:'module-admin:workflow'})]));}
+    for(const resource of ['extra-logistics-expenses','abnormal-department-responsibility-rules','abnormal-responsibility-history'])expect(claims.permissions).not.toContain(`${resource}:*:read`);
+  });
+  it('projects a retained category-name field grant onto the same stable major-category code field',async()=>{
+    const {service,permissions}=setup();permissions.createQueryBuilder.mockReturnValue(queryBuilder([{resource:'abnormal-expense-categories',fieldKey:'major_category',read:true,update:true}]));
+    const claims=await service.claimsForEnabledUser('user-1');expect(claims.permissions).toEqual(expect.arrayContaining(['abnormal-expense-categories:major_category_code:read','abnormal-expense-categories:major_category_code:update']));
+    expect(claims.permissions).not.toContain('abnormal-expense-categories:*:read');expect(claims.permissions).not.toContain('*');
+  });
 
   it("keeps the bearer token small and returns authorization only in the session body", async () => {
     const { service, user, jwt, refreshTokens } = setup(true, { systemAdmin: false, moduleCodes: ["planning"] });
@@ -255,7 +265,7 @@ describe("AuthService portal module preferences", () => {
   it("stores a normalized order for only the current user and audits the preference change", async () => {
     const { service, user, users, audits } = setup();
     await expect(service.updatePortalModuleOrder("user-1", ["profile", "planning", "profile"], "request-1"))
-      .resolves.toMatchObject({ order: ["profile", "planning", "cockpit", "project-task", "data", "finance", "marketing", "hr", "workflow", "rd", "knowledge", "system"] });
+      .resolves.toMatchObject({ order: ["profile", "planning", "cockpit", "project-task", "data", "finance", "marketing", "hr", "workflow", "abnormal-expense", "rd", "knowledge", "system"] });
     expect(user.portalModuleOrder.slice(0, 2)).toEqual(["profile", "planning"]);
     expect(users.save).toHaveBeenCalledWith(user);
     expect(audits.save).toHaveBeenCalledWith(expect.objectContaining({ actorId: "user-1", action: "portal.module_order.updated", requestId: "request-1" }));

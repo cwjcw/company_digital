@@ -1,6 +1,10 @@
+import { isAbnormalExpenseLoginTarget } from './modules/abnormal-expense/abnormal-expense-links';
+import { abnormalExpenseNavigation } from './modules/abnormal-expense/abnormal-expense-navigation';
+import { SalesDeliveriesPage } from './modules/data-center/SalesDeliveriesPage';
+import { ExtraLogisticsPage } from './modules/abnormal-expense/ExtraLogisticsPage';
+import { AbnormalExpenseBasicsPage } from './modules/abnormal-expense/AbnormalExpenseBasicsPage';
 import { PlmProjectProgressPage } from "./modules/rd/plm/PlmProjectProgressPage";
 import { AbnormalCostPage } from './modules/abnormal-cost/AbnormalCostPage';
-import { abnormalJudgmentNavigationItem } from './modules/abnormal-cost/abnormal-cost-navigation';
 import { LogisticsLedgerPage } from "./modules/marketing/LogisticsLedgerPage";
 import { FinanceMovements } from './modules/finance/FinanceMovements';
 import { ReviewDueDates } from './modules/master-plan-system/ReviewDueDates';
@@ -28,7 +32,7 @@ import {
 import dayjs from "dayjs";
 import { AllCommunityModule, ModuleRegistry } from "ag-grid-community";
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
-import { masterPlanResourceDefinitions, tableResourceRegistry } from "@kdos/contracts";
+import { isTableResourceModuleAdmin, abnormalExpenseBasicResources, masterPlanResourceDefinitions, tableResourceRegistry } from "@kdos/contracts";
 import { api, ApiError } from "./api";
 import type { AdvancedFilterGroup } from "./shared/advanced-filter";
 import { blankPlatformQuery, platformRowsKey, platformRowsUrl, type PlatformTablePage, type PlatformTableQuery } from "./shared/platform-table";
@@ -84,6 +88,8 @@ function MasterPlanResourceRoute() {
   return <MasterPlanResourcePage resource={resource} />;
 }
 
+function ExtraLogisticsRoute(){const {id}=useParams();return <ExtraLogisticsPage initialId={id}/>;}
+
 function Login({ onLogin }: { onLogin: () => void }) {
   const [loading, setLoading] = useState(false);
   const [loginError, setLoginError] = useState("");
@@ -96,8 +102,9 @@ function Login({ onLogin }: { onLogin: () => void }) {
       localStorage.setItem("accessToken", result.accessToken);
       localStorage.setItem("refreshToken", result.refreshToken);
       localStorage.setItem("sessionUser", JSON.stringify(result.user));
-      // Preserve only this workflow's validated internal detail targets after login.
-      if (!/^\/workflow\/abnormal-cost\/(?:requests|judgments)\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(window.location.pathname)) window.history.replaceState(null, "", "/");
+      // Notification and retained history targets survive login; the detail
+      // endpoint still rechecks the actual record/task/copy authorization.
+      if(!isAbnormalExpenseLoginTarget(window.location.pathname,window.location.search))window.history.replaceState(null,"","/");
       onLogin();
     } catch (error) {
       const errorMessage = error instanceof ApiError
@@ -166,6 +173,8 @@ function ForgotPasswordModal({ open, onClose }: { open: boolean; onClose: () => 
   </Modal>;
 }
 
+function LegacyAbnormalBasicRedirect({kind}:{kind:string}){const {id}=useParams();return <Navigate to={`/abnormal-expense/basics/${kind}${id?'/'+encodeURIComponent(id):''}`} replace/>;}
+
 function Shell({ logout }: { logout: () => void }) {
   const navigate = useNavigate();
   const location = useLocation();
@@ -182,7 +191,7 @@ function Shell({ logout }: { logout: () => void }) {
   const systemPaths = ["/master-data", "/data-operations", "/organization", "/audit", "/admin", "/users", "/administrators", "/contacts", "/api-keys", "/system/notifications"];
   const permissionResourceCode = location.pathname.startsWith("/permissions/") ? decodeURIComponent(location.pathname.slice("/permissions/".length)) : undefined;
   const permissionResource = tableResourceRegistry.find((resource) => resource.code === permissionResourceCode);
-  const canManagePermissionResource = Boolean(permissionResource && (isSystemAdmin || user.moduleAdminCodes?.includes(permissionResource.moduleCode)));
+  const canManagePermissionResource = Boolean(permissionResource && (isSystemAdmin || isTableResourceModuleAdmin(permissionResource.code,user.moduleAdminCodes)));
   const canReadPmcProgress = hasSessionResourcePermission(user, "pmc-rd-progress", "read");
   const canReadRdDuplicates = hasSessionResourcePermission(user, "rd-material-duplicates", "read");
   const canReadPlm = hasSessionResourcePermission(user, "rd-plm-project-progress", "read");
@@ -208,7 +217,8 @@ function Shell({ logout }: { logout: () => void }) {
     : location.pathname.startsWith("/hr") ? "hr"
     : location.pathname.startsWith("/knowledge") ? "knowledge"
     : location.pathname.startsWith("/rd/") ? "rd"
-    : location.pathname.startsWith("/workflow/abnormal-cost") || ["/development-requests", "/workflow-settings"].includes(location.pathname) ? "workflow"
+    : (location.pathname.startsWith("/abnormal-expense/") || location.pathname.startsWith("/workflow/abnormal-cost")) ? "abnormal-expense"
+    : ["/development-requests", "/workflow-settings"].includes(location.pathname) ? "workflow"
     : location.pathname === "/profile" ? "profile" : "system";
   const activeModule = portalModules.find((module) => module.id === moduleId)!;
   const pmcReports = [
@@ -216,9 +226,9 @@ function Shell({ logout }: { logout: () => void }) {
     ...(hasSessionResourcePermission(user, "mps-overview-dashboard", "read") ? [{ key: "/master-plan-reports", icon: <ReadOutlined />, label: "PMC分析明细报表" }] : []),
     ...(hasSessionResourcePermission(user, "mps-division-order-progress", "read") ? [{ key: "pmc-division-order-progress", icon: <FolderOpenOutlined />, label: "生产进度表", children: [{ key: "/pmc/division-order-progress/fourth", icon: <ReadOutlined />, label: "事业四部" }] }] : [])
   ];
-  const abnormalJudgmentMenu = abnormalJudgmentNavigationItem(user);
   const navigationByModule: Record<string, any[]> = {
     knowledge: [],
+    "abnormal-expense": abnormalExpenseNavigation(user).map(item=>({...item,icon: item.children?<FolderOpenOutlined/>:<FileExcelOutlined/>,...(item.children?{children:item.children.map(child=>({...child,icon:<DatabaseOutlined/>}))}:{})})),
     finance: [
       ...((hasSessionResourcePermission(user,"finance-customer-mappings","read")||hasSessionResourcePermission(user,"finance-customer-mappings","create"))?[{key:"finance-base-data",label:"基础数据",icon:<FolderOpenOutlined/>,children:[{key:"/finance/base-data/customer-mappings",label:"客户对应表",icon:<DatabaseOutlined/>}]}]:[]),
       {key:'finance-orders',label:'销售订单统计',icon:<FolderOpenOutlined/>,children:[
@@ -267,6 +277,7 @@ function Shell({ logout }: { logout: () => void }) {
       ] }
     ],
     data: [{ key: "data-root", label: "数据中心", children: [
+      { key: "/data-center/sales-deliveries", icon: <FileExcelOutlined />, label: "销货表" },
       { key: "/data-center/sales-orders", icon: <FileExcelOutlined />, label: "订单表" },
       { key: "/data-center/inbound", icon: <DatabaseOutlined />, label: "入库表" },
       { key: "/data-center/outbound", icon: <DatabaseOutlined />, label: "出库表" },
@@ -294,14 +305,7 @@ function Shell({ logout }: { logout: () => void }) {
         { key: "/development-requests", icon: <BulbOutlined />, label: "需求提报与审批" },
         { key: "/workflow-settings", icon: <SettingOutlined />, label: "审批流程配置" }
       ] },
-      { key: 'workflow-abnormal', label: '异常费用', icon: <FolderOpenOutlined/>, children: [
-        { key: 'workflow-abnormal-base',label:'基础资料',icon:<FolderOpenOutlined/>,children:[
-          ...([['abnormal-categories','categories','异常类别'],['incident-severity-levels','severities','事故级别'],['abnormal-expense-categories','expense-categories','异常费用分类'],['abnormal-cost-bearing-rules','bearing-rules','费用承担规则']] as const).filter(([code])=>hasSessionResourcePermission(user,code,'read')||hasSessionResourcePermission(user,code,'create')).map(([,kind,label])=>({key:`/workflow/abnormal-cost/${kind}`,label,icon:<DatabaseOutlined/>})),
-          ...(hasSessionResourcePermission(user,'abnormal-cost-orders','read')?[{key:'/workflow/abnormal-cost/orders',label:'订单表',icon:<DatabaseOutlined/>}]:[])
-        ] },
-        ...(hasSessionResourcePermission(user,'abnormal-responsibility-requests','read')||hasSessionResourcePermission(user,'abnormal-responsibility-requests','create')?[{key:'/workflow/abnormal-cost/requests',label:'发起异常责任判定',icon:<FileExcelOutlined/>}]:[]),
-        ...(abnormalJudgmentMenu?[{...abnormalJudgmentMenu,icon:<AuditOutlined/>}]:[])
-      ] }
+
     ],
     rd: [{ key: "rd-root", label: "研发中心", children: [
       { key: "/rd/items", icon: <DatabaseOutlined />, label: "物料数据" },
@@ -328,8 +332,9 @@ function Shell({ logout }: { logout: () => void }) {
       { key: "/profile", icon: <UserOutlined />, label: "账户资料与安全" }
     ] }]
   };
+  const expenseBasicPage = abnormalExpenseBasicResources.find(entry=>location.pathname===`/abnormal-expense/basics/${entry.kind}`);
   const masterPlanPage = masterPlanResourceDefinitions.find((entry) => location.pathname === `/master-plan-system/${entry.code}`);
-  const pageTitle = permissionResource ? `${permissionResource.label} · 权限管理` : masterPlanPage ? masterPlanPage.label : ({
+  const pageTitle = permissionResource ? `${permissionResource.label} · 权限管理` : masterPlanPage ? masterPlanPage.label : expenseBasicPage?expenseBasicPage.label:({
       "/master-plan-system/order-allocation-notification-config": "订单分配通知配置",
       "/sales-summary-dashboard": "销售接单汇总大屏",
       "/project-task/help/how-to": "如何使用", "/project-task/help/flow": "项目流程图",
@@ -341,6 +346,8 @@ function Shell({ logout }: { logout: () => void }) {
       "/workflow/abnormal-cost/orders":"订单表", "/workflow/abnormal-cost/expense-categories":"异常费用分类", "/workflow/abnormal-cost/categories":"异常类别", "/workflow/abnormal-cost/severities":"事故级别", "/workflow/abnormal-cost/requests":"发起异常责任判定", "/workflow/abnormal-cost/judgments":"责任判定表",
       "/development-requests": "需求提报与审批", "/workflow-settings": "审批流程配置",
       "/master-data": "基础资料维护", "/data-operations": "基础资料维护", "/finished-goods-inbound": "成品入库",
+      "/abnormal-expense/extra-logistics": "额外运杂费",
+      "/data-center/sales-deliveries": "销货表",
       "/data-center/sales-orders": "订单表", "/data-center/inbound": "入库表", "/data-center/outbound": "出库表",
       "/data-center/supply-chain/suppliers": "供应商清单",
       "/marketing/logistics-ledger": "物流台账", "/marketing/business-customers": "业务人员与客户对应表", "/marketing/order-schedule": "订单排期",
@@ -397,12 +404,18 @@ function Shell({ logout }: { logout: () => void }) {
           <Route path="/master-plan-system/order-allocation-notification-config" element={isSystemAdmin || user.moduleAdminCodes?.includes("planning") ? <OrderAllocationNotificationConfig /> : <Navigate to="/" replace />} />
           <Route path="/master-plan-system/:resource" element={<MasterPlanResourceRoute />} />
           <Route path="/development-requests" element={<DevelopmentRequestsPage />} />
+          <Route path="/abnormal-expense/extra-logistics" element={<ExtraLogisticsRoute/>}/>
+          <Route path="/abnormal-expense/extra-logistics/:id" element={<ExtraLogisticsRoute/>}/>
+          <Route path="/abnormal-expense/basics/:kind" element={<AbnormalExpenseBasicsPage/>}/>
+          <Route path="/abnormal-expense/basics/:kind/:id" element={<AbnormalExpenseBasicsPage/>}/>
+          {([['severities','severities'],['expense-categories','expense-categories'],['orders','orders'],['bearing-rules','nature-rules']] as const).flatMap(([oldKind,newKind])=>[<Route key={oldKind} path={`/workflow/abnormal-cost/${oldKind}`} element={<LegacyAbnormalBasicRedirect kind={newKind}/>}/>,<Route key={oldKind+'-detail'} path={`/workflow/abnormal-cost/${oldKind}/:id`} element={<LegacyAbnormalBasicRedirect kind={newKind}/>}/>])}
           <Route path="/workflow/abnormal-cost/:kind" element={<AbnormalCostPage/>}/>
           <Route path="/workflow/abnormal-cost/:kind/:id" element={<AbnormalCostPage/>}/>
           <Route path="/workflow-settings" element={<ApprovalFlowSettingsPage />} />
           <Route path="/master-data" element={<DataOperations />} />
           <Route path="/data-operations" element={<DataOperations />} />
           <Route path="/finished-goods-inbound" element={<Navigate to="/data-center/inbound" replace />} />
+          <Route path="/data-center/sales-deliveries" element={<SalesDeliveriesPage />} />
           <Route path="/data-center/sales-orders" element={<SalesOrdersPage />} />
           <Route path="/data-center/inbound" element={<FinishedGoodsInboundPage />} />
           <Route path="/data-center/outbound" element={<FinishedGoodsOutboundPage />} />

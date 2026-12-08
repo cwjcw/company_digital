@@ -3,7 +3,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { Alert, App as AntApp, Button, Checkbox, Drawer, Dropdown, Flex, Input, Modal, Space, Spin, Table, Tag, Tooltip, Typography } from "antd";
 import { DeleteOutlined, DownloadOutlined, DownOutlined, EditOutlined, EyeOutlined, LogoutOutlined, PrinterOutlined, ReloadOutlined, SafetyCertificateOutlined, SearchOutlined, UpOutlined } from "@ant-design/icons";
 import type { ColumnType, ColumnsType, TableProps } from "antd/es/table";
-import { isTableFieldFilterable, tablePermissionFieldsFor, tableResourceRegistry } from "@kdos/contracts";
+import { isTableResourceModuleAdmin, isTableFieldFilterable, tablePermissionFieldsFor, tableResourceRegistry } from "@kdos/contracts";
 import type { TablePermissionFieldDefinition, TableResourceCode } from "@kdos/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
@@ -36,9 +36,8 @@ export function useKdosTableEditMode() {
 
 export function hasSessionResourcePermission(session: { permissions?: string[]; isSystemAdmin?: boolean; moduleAdminCodes?: string[] } | null | undefined, resource: string, action: string) {
   const permissions = session?.permissions ?? [];
-  const definition = tableResourceRegistry.find((item) => item.code === resource);
   return session?.isSystemAdmin === true || permissions.includes("*")
-    || Boolean(definition && session?.moduleAdminCodes?.includes(definition.moduleCode))
+    || isTableResourceModuleAdmin(resource,session?.moduleAdminCodes)
     || permissions.includes(`${resource}:*:${action}`);
 }
 
@@ -53,9 +52,8 @@ export function hasResourcePermission(resource: string, action: string) {
 export function hasFieldPermission(resource: string, field: string, action: "read" | "update") {
   try {
     const session = JSON.parse(localStorage.getItem("sessionUser") ?? "{}");
-    const definition = tableResourceRegistry.find((item) => item.code === resource);
     return session.isSystemAdmin === true || session.permissions?.includes("*")
-      || (definition && session.moduleAdminCodes?.includes(definition.moduleCode))
+      || isTableResourceModuleAdmin(resource,session.moduleAdminCodes)
       || session.permissions?.includes(`${resource}:${field}:${action}`);
   } catch {
     return false;
@@ -89,6 +87,9 @@ export function hasKdosTableFieldReadPermission(resource: string, field: string,
   /* The progress status is derived only from demand and verified net inbound; access follows both source fields. */
   if (resource === "mps-division-order-progress" && field === "productionStatus") {
     return hasFieldPermission(resource, "orderQuantity", "read") && hasFieldPermission(resource, "inboundQuantity", "read");
+  }
+  if ((resource === "extra-logistics-approval-tasks" || resource === "extra-logistics-archive-copies") && !hasResourcePermission(resource,"read")) {
+    try { const session=JSON.parse(localStorage.getItem("sessionUser")??"{}");return Boolean(session.sub)&&tablePermissionFieldsFor(resource).some(definition=>definition.key===field); } catch { return false; }
   }
   return hasFieldPermission(resource, field, "read");
 }
@@ -187,8 +188,7 @@ export function canManageTablePermissions(resource?: string) {
   try {
     const session = JSON.parse(localStorage.getItem("sessionUser") ?? "{}");
     if (session.isSystemAdmin === true || session.permissions?.includes("*")) return true;
-    const definition = tableResourceRegistry.find((item) => item.code === resource);
-    return Boolean(definition && session.moduleAdminCodes?.includes(definition.moduleCode));
+    return resource?isTableResourceModuleAdmin(resource,session.moduleAdminCodes):false;
   } catch {
     return false;
   }

@@ -20,6 +20,7 @@ const moduleIcons = {
   marketing: <ShopOutlined />,
   hr: <UserOutlined />,
   workflow: <ApartmentOutlined />,
+  "abnormal-expense": <ApartmentOutlined />,
   rd: <DatabaseOutlined />,
   knowledge: <ReadOutlined />,
   system: <SettingOutlined />,

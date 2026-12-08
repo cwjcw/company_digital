@@ -1,6 +1,7 @@
+import { legacyCostFields } from './abnormal-cost.policy';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import ExcelJS from 'exceljs';
-import { tablePermissionFieldsFor, type AbnormalCostResource } from '@kdos/contracts';
+import { type AbnormalCostResource } from '@kdos/contracts';
 import { SqlFilterCompiler } from '../../common/filtering/sql-filter.compiler';
 import { assertSpreadsheetNotEncrypted } from '../../spreadsheet-upload';
 import { AbnormalCostApplicationService } from './abnormal-cost.application.service';
@@ -14,7 +15,7 @@ export class AbnormalCostSpreadsheetService {
   async template(code:AbnormalCostResource,mode:string,query:Record<string,unknown>,actor:AbnormalActor){
     if(!['abnormal-categories','incident-severity-levels','abnormal-expense-categories','abnormal-cost-bearing-rules'].includes(code))return this.graph.template(code,mode,query,actor);
     this.basic(code);costAssert(actor,code,'import');if(!['CREATE','UPDATE'].includes(mode))throw new BadRequestException('模板模式无效');
-    const fields=tablePermissionFieldsFor(code).filter(f=>f.editable&&(mode==='CREATE'?(costField(actor,code,f.key,'read')||costField(actor,code,f.key,'update')||!costCan(actor,code,'read')):costField(actor,code,f.key,'read')&&costField(actor,code,f.key,'update')));
+    const fields=legacyCostFields(code).filter(f=>f.editable&&(mode==='CREATE'?(costField(actor,code,f.key,'read')||costField(actor,code,f.key,'update')||!costCan(actor,code,'read')):costField(actor,code,f.key,'read')&&costField(actor,code,f.key,'update')));
     const book=new ExcelJS.Workbook(),sheet=book.addWorksheet(costResource(code).label);
     sheet.columns=[{header:'记录ID',key:'id',width:38},{header:'版本',key:'version',width:12},...fields.map(f=>({header:f.label,key:f.key,width:24}))];
     sheet.getColumn(1).numFmt='@';for(const f of fields)if(f.type!=='number')sheet.getColumn(f.key).numFmt='@';
@@ -22,7 +23,7 @@ export class AbnormalCostSpreadsheetService {
       costAssert(actor,code,'read');costAssert(actor,code,'update');costAssert(actor,code,'batch_update');
       await this.app.transaction(actor,async m=>{
         const params:unknown[]=[actor.tenantId],clauses=[costScope(actor,code,'read',params),costScope(actor,code,'update',params),costScope(actor,code,'import',params),costScope(actor,code,'batch_update',params),'record.tenant_id=$1'];
-        if(query.filterGroup)clauses.push(new SqlFilterCompiler(tablePermissionFieldsFor(code),Object.fromEntries(Object.entries(costColumns(code)).map(([k,v])=>[k,`record.${v}`])),key=>costField(actor,code,key,'read')).compile(query.filterGroup,params));
+        if(query.filterGroup)clauses.push(new SqlFilterCompiler(legacyCostFields(code),Object.fromEntries(Object.entries(costColumns(code)).map(([k,v])=>[k,`record.${v}`])),key=>costField(actor,code,key,'read')).compile(query.filterGroup,params));
         if(query.search){params.push(`%${String(query.search)}%`);const searchable=fields.filter(f=>costField(actor,code,f.key,'read'));clauses.push(searchable.length?`(${searchable.map(f=>`record.${f.key}::text ILIKE $${params.length}`).join(' OR ')})`:'false');}
         const rows=await m.query(`SELECT record.* FROM ${costResource(code).table} record WHERE ${clauses.map(c=>`(${c})`).join(' AND ')} ORDER BY record.created_at DESC,record.id LIMIT 5001`,params);
         if(rows.length>5000)throw new BadRequestException('更新模板超过5000行，请缩小查询范围');rows.forEach((row:CostRow)=>sheet.addRow(row));
@@ -36,7 +37,7 @@ export class AbnormalCostSpreadsheetService {
     this.basic(code);costAssert(actor,code,'import');assertSpreadsheetNotEncrypted(buffer);
     const book=new ExcelJS.Workbook();try{await book.xlsx.load(buffer as never);}catch{throw new BadRequestException('无效Excel文件');}
     const sheet=book.worksheets[0];if(!sheet||sheet.rowCount>5001)throw new BadRequestException('文件必须包含不超过5000行的数据');
-    const definitions=tablePermissionFieldsFor(code).filter(f=>f.editable),keys:string[]=[];
+    const definitions=legacyCostFields(code).filter(f=>f.editable),keys:string[]=[];
     sheet.getRow(1).eachCell({includeEmpty:true},cell=>{const h=cell.text.trim(),key=h==='记录ID'?'id':h==='版本'?'expectedVersion':definitions.find(f=>f.label===h)?.key;if(!key||keys.includes(key))throw new BadRequestException(`表头无效或重复：${h}`);keys.push(key);});
     if(!keys.includes('id')||!keys.includes('expectedVersion')||keys.length<3)throw new BadRequestException('请使用正式Excel模板');
     const rows:CostRow[]=[],errors:Array<{row:number;reason:string}>=[],ids=new Set<string>();

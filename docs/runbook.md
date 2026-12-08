@@ -273,3 +273,26 @@ P0仅改变异常费用提报与责任判定及其基础资料，不改变ERP抽
 ## 订单BOM明细批量维护及Excel更新（Migration 1796180752904）
 
 此发布仅为`rd_allocation_bom_state`增加研发预计日期专属乐观锁版本，并增加租户隔离的模板/导入预览暂存表；不改BOM来源、订单分配、ERP同步、状态字段、既有权限组授权或标准工序。执行前按本runbook备份并通过`verify:release`的main祖先门禁。使用唯一入口`pnpm --filter @tracker/api db:migrate:rd-bom-bulk-maintenance`（部署镜像内为`node dist/migrate-rd-expected-bom-bulk-maintenance.js`），只运行`1796180752904-RdExpectedBomBulkMaintenance`；不得使用通用pending迁移。入口会拒绝前置表/列缺失及迁移账本与结构不一致，异常时停止核对，不手改账本。迁移完成后部署API/Web，验证健康状态、版本SHA、三个明细视图、权限隐藏/403、模板下载和导入预览/取消；生产浏览器验收只读，不确认导入、不执行批量或单条日期写入。回退应用时保留版本列、预览暂存、日期和审计，不执行down或恢复备份覆盖发布后的业务数据。
+
+## 异常费用V5.1后台消费者（2026-12-08，待正式发布）
+
+本次新增abnormal-ai-worker组合根/镜像目标，无HTTP入口。API保留原node用户与既有上传权限，显式observer不消费AI任务；Worker默认关闭业务消费但持续心跳，正式启用须完成本任务Migration、配置与验证。中央密钥为uid1001、600，Worker同UID只读挂载providers.yaml和kdos-abnormal-cost.env；不复制密钥、不挂整个secret目录、不放宽权限、不挂ERP凭据。中央文件属主改变时先核对KDOS_AI_READ_UID/GID与实际文件，不得以chmod放宽解决。模型/密钥不能自动替换。
+
+发布继续main/GitHub同步、完整验证、备份、白名单迁移及版本祖先门禁；deploy.sh api/all同时构建并启动API、Document Worker和Abnormal AI Worker，校验后台健康与AI Worker SHA；web范围仍只部署Web。关闭新AI/证据消费分别使用KDOS_ABNORMAL_AI_WORKER_ENABLED=false、KDOS_ABNORMAL_EVIDENCE_WORKER_ENABLED=false，保留全部原件、AI输入/结果、责任修订和审计。只针对新Worker回滚，不停止既有ERP、通知及知识库任务；不执行down恢复备份覆盖新数据。当前实现未完成正式发布，不以本节描述推断已运行。
+
+
+### V5.1异常费用运行配置（代码准备，尚未生产执行）
+
+在完整测试、GitHub同步、备份及全部V5.1迁移后，用已部署API镜像执行 `docker compose exec -T api node dist/extra-logistics-configure-ai-cli.js`。用户明确AI使用本项目`.env`里的admin；命令仅读取环境ADMIN_USERNAME、唯一匹配现有同租户启用system_admin，再调用正常Application配置AI_ANALYST，输出只有configured/changed。不得运行seed、打印/复制初始密码、创建新用户或扩大原授权。重复配置不改版本；缺失/停用/无实际管理员授权非零失败。Worker运行时新鲜授权转为必要资源只读投影，模型不能保存原单或签署审批。
+
+新超时唯一拟用n8n入口 `data-operations/extra-logistics/process-timeouts.sh DUE`；中断仅补偿 `REPORT_INTERRUPTED`。正式创建/激活前再次核对完整任务台账、原运维失败通知目标和实际当前运行状态，先做获权真实成功运行，保留证据。新销货与超时日程未激活、AI/证据开关未打开前不得宣称自动运行已交付。所有既有任务保持原状。
+
+
+首次流程角色映射另用 `docker compose exec -T api node dist/extra-logistics-initialize-roles-cli.js PLAN` 预览，最终获授权发布步骤显式APPLY仅创建缺失的12项配置，不覆盖已配置或已停用项。完整路径消除同名组织歧义；五名固定审批/抄送人员唯一解析后持久ID。所有计划先校验，任一缺失/歧义或审计失败整批回滚。事业四部缺负责人保留告警，不代任。
+
+
+### V5.1 六项白名单迁移与新任务故障回调
+
+发布镜像使用 `node dist/migrate-abnormal-expense-v51.js`，仅包含1796622000000/2060000/2120000/2180000/2240000/2300000六项；会核对前置表、迁移账本连续前缀和对应结构，拒绝不一致，不运行通用pending集合。租户无关结构以数据库会话锁防并行，整组事务，锁等待5秒/语句120秒/事务300秒。遇旧通知PROCESSING时安全中止，待该原投递完成后复查，不强停Dispatcher。隔离prepare实际执行编译入口，首次六项、重复零项，再运行20套PG；不把单元Mock当迁移证明。
+
+n8n生成器同时准备两个周期任务及一个无日程的Error Trigger `KdosAbnormalScheduleErrorV1`。仅两个新任务的settings.errorWorkflow引用它，不修改既有工作流。回调先白名单核对任务ID及纯数字执行ID，经已有SSH Credential调用 `report-scheduler-failure.sh` → 正式CLI `REPORT_SCHEDULER`。服务器不接收远程错误正文/SQL/业务字段；按任务与执行ID加锁、审计/outbox同事务、重试幂等。沿用独立运行失败事件的现有运维收件人，不发给业务审批人。SSH连接失败回调最多重试3次；若宿主/API/数据库整体不可达，回调同样可能失败，n8n保留失败执行，恢复后须核对并补报，不能称为独立灾备报警。两周期任务保持唯一n8n来源，Error Trigger不激活周期任务、不执行审批或同步。

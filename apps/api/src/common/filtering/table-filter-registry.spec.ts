@@ -1,3 +1,9 @@
+import { SalesDeliveryQuery } from '../../modules/sales-deliveries/sales-delivery.query';
+import { ExtraLogisticsArchiveQuery } from '../../modules/extra-logistics/extra-logistics-archive.query';
+import { ExtraLogisticsApprovalQuery } from '../../modules/extra-logistics/extra-logistics-approval.query';
+import { ResponsibilityHistoryFilterSource } from '../../modules/abnormal-responsibility/responsibility-history.filter-source';
+import { AbnormalExpenseBasicsFilterSource } from '../../modules/extra-logistics/abnormal-expense-basics.filter-source';
+import { ExtraLogisticsQuery } from '../../modules/extra-logistics/extra-logistics.query';
 import { FinanceMovementsQueryService } from '../../modules/finance/finance-movements.query.service';
 import { FinanceOrdersQueryService } from '../../modules/finance/finance-orders.query.service';
 import { FinanceFilterSourceProvider } from "../../modules/finance/finance.filter-sources";
@@ -27,6 +33,12 @@ import { AbnormalCostFilterSources } from "../../modules/abnormal-cost/abnormal-
  */
 function buildRegistry() {
   const registry = new TableFilterRegistry();
+  new SalesDeliveryQuery({} as never,registry).onModuleInit();
+  new ExtraLogisticsArchiveQuery({} as never,registry,{} as never,{} as never).onModuleInit();
+  new ExtraLogisticsApprovalQuery({} as never,registry,{} as never,{} as never).onModuleInit();
+  new ResponsibilityHistoryFilterSource(registry,{} as never).onModuleInit();
+  new AbnormalExpenseBasicsFilterSource(registry,{} as never,{} as never).onModuleInit();
+  new ExtraLogisticsQuery({} as never,registry,{} as never,{} as never).onModuleInit();
   new FinanceMovementsQueryService({query:async()=>[]} as never,registry).onModuleInit();
   new FinanceOrdersQueryService({query:async()=>[]} as never,registry).onModuleInit();
   new FinanceFilterSourceProvider(registry, { query: async () => [] } as never).onModuleInit();

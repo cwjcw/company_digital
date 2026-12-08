@@ -9,6 +9,8 @@ export const abnormalCostResources = [
   { code: 'abnormal-responsibility-requests', label: '发起异常责任判定', table: 'abnormal_responsibility_requests', kind: 'requests' },
   { code: 'abnormal-responsibility-judgments', label: '责任判定表', table: 'abnormal_responsibility_judgments', kind: 'judgments' }
 ] as const;
+export const retiredAbnormalCostResources=['abnormal-responsibility-requests','abnormal-responsibility-judgments','abnormal-categories'] as const;
+export const isRetiredAbnormalCostResource=(code:string)=>(retiredAbnormalCostResources as readonly string[]).includes(code);
 export type AbnormalCostResource = typeof abnormalCostResources[number]['code'];
 export const abnormalSeverityOptions = ['特大', '重大', '严重', '一般'].map(value => ({ value, label: value }));
 export const abnormalPersonnelOptions = ['管理/职能岗', '一线员工', '公司'].map(value => ({ value, label: value }));

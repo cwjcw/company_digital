@@ -6,6 +6,8 @@ import {
   EQUIPMENT_RESPONSIBLE_RECIPIENT_RULE,
   ABNORMAL_JUDGE_RECIPIENT_RULE,
   FIXED_USERS_RECIPIENT_RULE,
+  EXTRA_LOGISTICS_EVENT,
+  EXTRA_LOGISTICS_RECIPIENT_RULE,
   notificationEventDefinition
 } from "./notification-event.registry";
 import type {
@@ -152,6 +154,11 @@ export class NotificationService {
       const rows = this.rowsOf(await manager.query(this.claimSql(), [tenantId, workerId, this.normalizeLimit(limit), this.normalizeTimeout(lockTimeoutSeconds)]));
       const claims: NotificationClaim[] = [];
       for (const outbox of rows as Array<Record<string, unknown>>) {
+        // Retired legacy records remain readable; old assignments never become
+        // live tasks again by re-enabling a notification rule or retrying a row.
+        if(outbox.event_type==='workflow.abnormal.judgment_assigned'&&(await manager.query("SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('abnormal_responsibility_requests') AND tgname='tr_legacy_abnormal_readonly' AND tgenabled<>'D' LIMIT 1")).length){
+          await this.quarantine(manager,tenantId,outbox,workerId,'LEGACY_ABNORMAL_COST_RETIRED','旧版异常费用流程已退役；历史数据仍可按原权限查看，请在新流程办理。');continue;
+        }
         if (outbox.event_type === "notification.group_webhook.test") {
           const directClaims=await this.prepareDirectGroupWebhookTest(manager, tenantId, outbox);
           claims.push(...directClaims);
@@ -191,6 +198,9 @@ export class NotificationService {
           continue;
         }
         const users = rule ? await this.resolveRecipients(manager, tenantId, rule, eventDefinition, payload) : [];
+        if(eventDefinition.eventType===EXTRA_LOGISTICS_EVENT&&(!users.length||users.some((user:Record<string,unknown>)=>user.enabled!==true||!String(user.wechatUserId??'').trim()))){
+          await this.quarantine(manager,tenantId,outbox,workerId,'EXTRA_LOGISTICS_NOT_DELIVERABLE','异常单或任务状态已变化、接收人停用或未配置企业微信身份；请复核后在通知中心重试');continue;
+        }
         if (rule && eventDefinition.eventType === "finance.monthly.daily_summary" && payload.financeReportFormat === 1) {
           await manager.query("SAVEPOINT finance_file_delivery");
           try {
@@ -408,6 +418,7 @@ export class NotificationService {
   private async resolveRecipients(manager: EntityManager, tenantId: string, rule: NotificationRuleRow, eventDefinition: NotificationEventDefinition, payload: Record<string, unknown>) {
     const recipientRule = String(rule.recipient_rule ?? "");
     if (!eventDefinition.allowedRecipientRules.includes(recipientRule)) throw new ConflictException("通知事件不允许使用该接收人规则");
+    if(recipientRule===EXTRA_LOGISTICS_RECIPIENT_RULE)return this.resolveExtraLogisticsRecipient(manager,tenantId,payload);
     if (recipientRule === ABNORMAL_JUDGE_RECIPIENT_RULE) {
       const judgmentId=this.requiredPayloadText(payload.judgmentId,'judgmentId');
       return manager.query(`SELECT u.id "userId",COALESCE(NULLIF(u.display_name,''),u.username) "displayName",u.wechat_user_id "wechatUserId",u.enabled "enabled"
@@ -419,6 +430,22 @@ export class NotificationService {
     if (recipientRule === EQUIPMENT_RESPONSIBLE_RECIPIENT_RULE) return this.resolveEquipmentResponsible(manager, tenantId, payload);
     if (recipientRule === FIXED_USERS_RECIPIENT_RULE) return this.resolveConfiguredRecipients(manager, this.recipientTargets(rule.config), tenantId);
     throw new ConflictException("通知接收人解析器未实现");
+  }
+
+  private async resolveExtraLogisticsRecipient(manager:EntityManager,tenantId:string,payload:Record<string,unknown>){
+    const validId=(value:unknown)=>typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+    if(!validId(payload.expenseId)||!validId(payload.recipientId)||!Number.isInteger(payload.contentVersion)||Number(payload.contentVersion)<1||!['ASSIGNED','RECONFIRM','AI_RETURNED','RETURNED','COMPLETED','CC','CONFIG_ERROR','RETRACTED'].includes(String(payload.kind)))return [];
+    return manager.query(`SELECT u.id "userId",COALESCE(NULLIF(u.display_name,''),u.username) "displayName",u.wechat_user_id "wechatUserId",u.enabled
+      FROM extra_logistics_expenses e JOIN users u ON u.tenant_id=e.tenant_id AND u.id=$3::uuid
+      WHERE e.tenant_id=$1 AND e.id=$2::uuid AND e.deleted_at IS NULL AND e.content_version=$4 AND (
+        ($5 IN('ASSIGNED','RECONFIRM') AND e.status='APPROVING' AND EXISTS(SELECT 1 FROM extra_logistics_approval_tasks task WHERE task.tenant_id=e.tenant_id AND task.expense_id=e.id AND task.id=$6::uuid AND task.assignee_id=u.id AND task.workflow_instance_id=e.workflow_instance_id AND task.stage_key=e.current_stage AND task.content_version=e.content_version AND task.status='PENDING' AND task.due_at>now()))
+        OR ($5='AI_RETURNED' AND e.status='AI_RETURNED' AND e.initiator_id=u.id)
+        OR ($5='RETRACTED' AND e.status IN('WITHDRAWN','VOID') AND e.initiator_id=u.id)
+        OR ($5='RETURNED' AND e.status='RETURNED' AND e.initiator_id=u.id)
+        OR ($5='COMPLETED' AND e.status IN('ARCHIVED','PENDING_REVIEW') AND e.initiator_id=u.id)
+        OR ($5='CC' AND e.status='ARCHIVED' AND COALESCE(e.workflow_definition_snapshot->'ccUserIds','[]'::jsonb) ? u.id::text)
+        OR ($5='CONFIG_ERROR' AND e.status='CONFIG_ERROR' AND (EXISTS(SELECT 1 FROM administrator_grants grant_row WHERE grant_row.tenant_id=e.tenant_id AND grant_row.user_id=u.id AND (grant_row.system_admin OR grant_row.module_codes ? 'abnormal-expense')) OR EXISTS(SELECT 1 FROM abnormal_workflow_roles role_row WHERE role_row.tenant_id=e.tenant_id AND role_row.role_code='CONFIG_ADMIN' AND role_row.is_enabled AND role_row.deleted_at IS NULL AND role_row.user_ids ? u.id::text)))
+      )`,[tenantId,payload.expenseId,payload.recipientId,payload.contentVersion,payload.kind,validId(payload.taskId)?payload.taskId:null]);
   }
 
   private async resolveEquipmentResponsible(manager: EntityManager, tenantId: string, payload: Record<string, unknown>) {

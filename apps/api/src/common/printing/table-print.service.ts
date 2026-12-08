@@ -4,7 +4,7 @@ import { BadRequestException, ConflictException, ForbiddenException, Injectable,
 import { DataSource } from "typeorm";
 import ExcelJS from "exceljs";
 import {
-  formatAuditActor, isAuditActorField, isTablePrintFieldPrintable, isTablePrintFieldSafe, tablePermissionFieldsFor, tablePrintResourceCapabilityOf, tableResourceRegistry,
+  isTableResourceModuleAdmin, formatAuditActor, isAuditActorField, isTablePrintFieldPrintable, isTablePrintFieldSafe, tablePermissionFieldsFor, tablePrintResourceCapabilityOf, tableResourceRegistry,
   orderedPrintHeaderGroups, type TablePermissionFieldDefinition, type TableResourceCode
 } from "@kdos/contracts";
 import { SqlFilterCompiler } from "../filtering/sql-filter.compiler";
@@ -289,9 +289,8 @@ export class TablePrintService {
 
   private hasExportPermission(actor: TableFilterActor, resource: string) {
     const permissions = actor.permissions ?? [];
-    const definition = tableResourceRegistry.find((item) => item.code === resource);
     return actor.isSystemAdmin === true || permissions.includes("*")
-      || Boolean(definition && actor.moduleAdminCodes?.includes(definition.moduleCode))
+      || isTableResourceModuleAdmin(resource,actor.moduleAdminCodes)
       || permissions.includes(`${resource}:*:export`) || permissions.includes(`${resource}:*:*`);
   }
 
@@ -306,16 +305,14 @@ export class TablePrintService {
   private canReadResource(actor: TableFilterActor, source: TableFilterSource) {
     if (actor.isSystemAdmin === true || (actor.permissions ?? []).includes("*")) return true;
     const permissions = actor.permissions ?? [];
-    const definition = tableResourceRegistry.find((item) => item.code === source.code);
-    return Boolean(definition && actor.moduleAdminCodes?.includes(definition.moduleCode))
+    return isTableResourceModuleAdmin(source.code,actor.moduleAdminCodes)
       || permissions.includes(`${source.code}:*:read`);
   }
 
   private canReadField(actor: TableFilterActor, resource: string, key: string) {
     const permissions = actor.permissions ?? [];
-    const definition = tableResourceRegistry.find((item) => item.code === resource);
     return actor.isSystemAdmin === true || permissions.includes("*")
-      || Boolean(definition && actor.moduleAdminCodes?.includes(definition.moduleCode))
+      || isTableResourceModuleAdmin(resource,actor.moduleAdminCodes)
       || permissions.includes(`${resource}:${key}:read`);
   }
 

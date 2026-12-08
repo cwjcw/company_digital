@@ -10,6 +10,7 @@ export class AbnormalCostFilterSources implements OnModuleInit {
   constructor(private readonly registry:TableFilterRegistry,private readonly db:DataSource,private readonly app:AbnormalCostApplicationService){}
   onModuleInit(){for(const resource of abnormalCostResources){
     const code=resource.code;
+    if(['incident-severity-levels','abnormal-expense-categories','abnormal-cost-bearing-rules'].includes(code))continue;
     // Lists display the allocation count only. Monetary child values are read
     // through the authorized detail projection, never through the list JSON.
     const columns=costColumns(code);if(code==='abnormal-responsibility-judgments')delete columns.responsibility_allocations;

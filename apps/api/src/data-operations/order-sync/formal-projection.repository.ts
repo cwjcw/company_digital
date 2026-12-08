@@ -1,9 +1,12 @@
+import { validatedSalesDelivery } from '../../integrations/sales-deliveries/sales-delivery.facts';
 import { Injectable } from "@nestjs/common";
 import { DataSource, EntityManager } from "typeorm";
 import type { ProjectionRecord, SyncActor } from "./order-sync.types";
 
 const tenant = () => process.env.KDOS_DEFAULT_TENANT_CODE ?? "KAINAN";
-const supportedConsumers = new Set(["sales-orders-v1", "finished-goods-inbound-v1", "finished-goods-outbound-v1"]);
+const originalConsumers = ["sales-orders-v1", "finished-goods-inbound-v1", "finished-goods-outbound-v1"];
+const deliveryConsumers = ["sales-deliveries-e10-main-v1","sales-deliveries-tplus-kainan-v1","sales-deliveries-tplus-kejia-v1"];
+const supportedConsumers = new Set([...originalConsumers,...deliveryConsumers]);
 
 @Injectable()
 export class FormalProjectionRepository {
@@ -30,14 +33,14 @@ export class FormalProjectionRepository {
       await manager.query(`UPDATE erp_projection_consumers SET enabled=true,status='IDLE',last_event_created_at=NULL,last_event_id=NULL,
         lease_token=NULL,lease_expires_at=NULL,in_flight_event_created_at=NULL,in_flight_event_id=NULL,retry_count=0,next_retry_at=NULL,
         last_error=NULL,updated_by=$2,updated_at=now(),version=version+1
-        WHERE tenant_id=$1 AND consumer_key=ANY($3::varchar[])`, [tenant(), actor.displayName, [...supportedConsumers]]);
+        WHERE tenant_id=$1 AND consumer_key=ANY($3::varchar[])`, [tenant(), actor.displayName, originalConsumers]);
       const totals = await manager.query(`SELECT record_type,count(*)::integer count FROM erp_change_events
         WHERE tenant_id=$1 AND record_type=ANY($2::varchar[]) GROUP BY record_type ORDER BY record_type`, [tenant(),
         ["ORDER_HEADER", "ORDER_LINE", "DELIVERY_PLAN", "INBOUND_LINE", "OUTBOUND_LINE"]]);
       await manager.query(`INSERT INTO audit_logs(actor_id,actor_name,resource,record_id,action,before_json,after_json,request_id,source,created_by,updated_by)
         VALUES($1::uuid,$2,'erp-formal-projection',NULL,'projection.initialized',NULL,$3::jsonb,$4,$5,$1::uuid,$1::text)`,
-      [actor.userId,actor.displayName,JSON.stringify({inserted,totals,consumers:[...supportedConsumers]}),actor.requestId,actor.source.toLowerCase()]);
-      return { inserted, totals, consumers: [...supportedConsumers] };
+      [actor.userId,actor.displayName,JSON.stringify({inserted,totals,consumers:originalConsumers,...(actor.source==='SYSTEM'?{executionSource:'system'}:{})}),actor.requestId,actor.source==='WEB'?'web':'api']);
+      return { inserted, totals, consumers: originalConsumers };
     });
   }
 
@@ -45,14 +48,16 @@ export class FormalProjectionRepository {
     if (!supportedConsumers.has(consumerKey)) throw new Error(`不支持的正式投影 ${consumerKey}`);
     return this.dataSource.transaction(async (manager) => {
       await this.scope(manager);
-      const result = consumerKey === "sales-orders-v1"
+      const result = deliveryConsumers.includes(consumerKey)
+        ? await this.applySalesDeliveries(manager,records,actor,consumerKey)
+        : consumerKey === "sales-orders-v1"
         ? await this.applySalesOrders(manager, records, actor)
         : consumerKey === "finished-goods-inbound-v1"
           ? await this.applyInbound(manager, records, actor)
           : await this.applyOutbound(manager, records, actor);
       await manager.query(`INSERT INTO audit_logs(actor_id,actor_name,resource,record_id,action,before_json,after_json,request_id,source,created_by,updated_by)
         VALUES($1::uuid,$2,'erp-formal-projection',$3,'projection.batch.committed',NULL,$4::jsonb,$5,$6,$1::uuid,$1::text)`,
-      [actor.userId,actor.displayName,consumerKey,JSON.stringify({events:records.length,...result}),actor.requestId,actor.source.toLowerCase()]);
+      [actor.userId,actor.displayName,consumerKey,JSON.stringify({events:records.length,...result,...(actor.source==='SYSTEM'?{executionSource:'system'}:{})}),actor.requestId,actor.source==='WEB'?'web':'api']);
       return result;
     });
   }
@@ -268,4 +273,31 @@ export class FormalProjectionRepository {
     ) SELECT count(*)::integer count FROM upserted`, [JSON.stringify(records),tenant(),actor.userId,actor.displayName]);
     return { outboundRows:Number(result[0]?.count??0) };
   }
+  private async applySalesDeliveries(manager:EntityManager,records:ProjectionRecord[],actor:SyncActor,consumerKey:string){
+    if(records.some(record=>record.recordType!=='SALES_DELIVERY_LINE'))throw Error('SALES_DELIVERY_EVENT_TYPE_INVALID');
+    const sourceRows=await manager.query(`SELECT raw.id,raw.source_system,raw.source_database,raw.source_table,raw.source_id,raw.raw_payload,raw.content_hash FROM erp_staging_raw_records raw
+      WHERE raw.tenant_id=$1 AND raw.record_type='SALES_DELIVERY_LINE' AND EXISTS(SELECT 1 FROM jsonb_to_recordset($2::jsonb) AS requested("sourceSystem" text,"sourceDatabase" text,"sourceTable" text,"sourceId" text)
+        WHERE requested."sourceSystem"=raw.source_system AND requested."sourceDatabase"=raw.source_database AND requested."sourceTable"=raw.source_table AND requested."sourceId"=raw.source_id)`,[tenant(),JSON.stringify(records)]);
+    if(sourceRows.length!==new Set(records.map(record=>[record.sourceSystem,record.sourceDatabase,record.sourceTable,record.sourceId].join('|'))).size)throw Error('SALES_DELIVERY_STAGING_INCOMPLETE');
+    const values=sourceRows.map((raw:any)=>{const row=validatedSalesDelivery(raw.raw_payload);if(consumerKey!==`sales-deliveries-${row.sourceKey}-v1`||row.sourceSystem!==raw.source_system||row.sourceDatabase!==raw.source_database||row.sourceTable!==raw.source_table||row.sourceLineId!==raw.source_id)throw Error('SALES_DELIVERY_STAGING_IDENTITY_MISMATCH');return {...row,stagingId:raw.id,contentHash:raw.content_hash};});
+    for(const sourceKey of [...new Set(values.map((row:any)=>row.sourceKey))]){
+      const [lock]=await manager.query('SELECT pg_try_advisory_xact_lock_shared(hashtextextended($1,0)) acquired',[`sales-delivery-sync:${tenant()}:${sourceKey}`]);if(!lock.acquired)throw Error('SALES_DELIVERY_SOURCE_SYNCING');
+      const [ready]=await manager.query("SELECT id FROM erp_sync_sources WHERE tenant_id=$1 AND source_key=$2 AND status='ACTIVE' AND last_sync_at IS NOT NULL",[tenant(),'sales-delivery-'+sourceKey]);if(!ready)throw Error('SALES_DELIVERY_SOURCE_UNVERIFIED');
+    }
+    const written=await manager.query(`WITH payload AS(SELECT * FROM jsonb_to_recordset($2::jsonb) AS value(
+      "stagingId" uuid,"sourceKey" text,"sourceSystem" text,"sourceDatabase" text,"sourceTable" text,"sourceDocumentId" text,"sourceLineId" text,"lineNumber" text,"documentNo" text,
+      "businessKind" text,"businessCode" text,"customerCode" text,"customerName" text,"orderCustomerCode" text,"sourceOrderId" text,"sourceOrderLineId" text,"orderNumber" text,"itemCode" text,"itemName" text,
+      "nativeQuantity" numeric,"quantity" numeric,"documentOn" date,"shippingOn" date,"modifiedAt" timestamptz,"sourceStatus" text,"sourcePresent" boolean,"orderLinkVerified" boolean,"originalDocumentNo" text,"headerState" text,"lineState" text,"settlementState" text,"contentHash" text))
+      INSERT INTO sales_delivery_lines(tenant_id,staging_record_id,source_key,source_system,source_database,source_table,source_document_id,source_line_id,line_number,document_no,business_kind,business_code,customer_code,customer_name,order_customer_code,source_order_id,source_order_line_id,order_number,item_code,item_name,native_quantity,quantity,document_on,shipping_on,source_modified_at,source_status,source_present,order_link_verified,original_document_no,header_state,line_state,settlement_state,content_hash,created_by,updated_by)
+      SELECT $1,"stagingId","sourceKey","sourceSystem","sourceDatabase","sourceTable","sourceDocumentId","sourceLineId","lineNumber","documentNo","businessKind","businessCode","customerCode","customerName","orderCustomerCode","sourceOrderId","sourceOrderLineId","orderNumber","itemCode","itemName","nativeQuantity",quantity,"documentOn","shippingOn","modifiedAt","sourceStatus","sourcePresent","orderLinkVerified","originalDocumentNo","headerState","lineState","settlementState","contentHash",$3::uuid,$3::text FROM payload
+      ON CONFLICT(tenant_id,source_system,source_database,source_table,source_line_id) DO UPDATE SET
+        staging_record_id=excluded.staging_record_id,source_document_id=excluded.source_document_id,line_number=excluded.line_number,document_no=excluded.document_no,business_kind=excluded.business_kind,business_code=excluded.business_code,
+        customer_code=excluded.customer_code,customer_name=excluded.customer_name,order_customer_code=excluded.order_customer_code,source_order_id=excluded.source_order_id,source_order_line_id=excluded.source_order_line_id,
+        order_number=excluded.order_number,item_code=excluded.item_code,item_name=excluded.item_name,native_quantity=excluded.native_quantity,quantity=excluded.quantity,document_on=excluded.document_on,shipping_on=excluded.shipping_on,
+        source_modified_at=excluded.source_modified_at,source_status=excluded.source_status,source_present=excluded.source_present,order_link_verified=excluded.order_link_verified,original_document_no=excluded.original_document_no,
+        header_state=excluded.header_state,line_state=excluded.line_state,settlement_state=excluded.settlement_state,content_hash=excluded.content_hash,updated_by=excluded.updated_by,updated_at=now(),synced_at=now(),version=sales_delivery_lines.version+1
+      WHERE sales_delivery_lines.content_hash<>excluded.content_hash RETURNING (xmax=0) inserted`,[tenant(),JSON.stringify(values),actor.userId]);
+    return {inserted:written.filter((row:any)=>row.inserted).length,updated:written.filter((row:any)=>!row.inserted).length,unchanged:values.length-written.length};
+  }
+
 }

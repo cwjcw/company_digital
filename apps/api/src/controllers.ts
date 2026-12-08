@@ -13,7 +13,7 @@ import { Request, Response } from "express";
 import bcrypt from "bcryptjs";
 import { DataSource, IsNull, Repository } from "typeorm";
 import { dictionarySeeds } from "@tracker/shared";
-import { tableResourceRegistry } from "@kdos/contracts";
+import { isTableResourceModuleAdmin, tableResourceRegistry } from "@kdos/contracts";
 import { AuthGuard, AuthService } from "./auth";
 import {
   ApiKey, AuditLog, DictionaryType, DictionaryValue, FinishedGoodsInbound, FinishedGoodsOutbound, Permission,
@@ -86,7 +86,7 @@ function requireSystemAdmin(req: UserRequest) {
 function requireTableAdministrator(req: UserRequest, resourceCode: string) {
   const resource = tableResourceRegistry.find((item) => item.code === resourceCode);
   if (!resource) throw new BadRequestException("表单资源不存在");
-  if (req.user.isSystemAdmin === true || req.user.moduleAdminCodes?.includes(resource.moduleCode)) return;
+  if (req.user.isSystemAdmin === true || isTableResourceModuleAdmin(resource.code,req.user.moduleAdminCodes)) return;
   throw new ForbiddenException("仅当前模块管理员可以管理此表权限");
 }
 

@@ -1,0 +1,17 @@
+.expense-basic-modal .ant-modal-content{display:flex;flex-direction:column;max-height:calc(100dvh - 48px)}
+.expense-basic-modal .ant-modal-body{overflow-y:auto;min-height:0;padding:8px 0}
+.expense-basic-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0 20px}
+.expense-basic-wide{grid-column:1/-1}
+.expense-basic-shares{display:flex;flex-direction:column;align-items:flex-start;gap:8px}
+.expense-main-modal .ant-modal-content{display:flex;flex-direction:column;max-height:calc(100dvh - 48px)}
+.expense-main-modal .ant-modal-body{overflow-y:auto;min-height:0;padding:8px 0}
+.expense-children-scroll{overflow-x:auto;margin-bottom:16px;padding-bottom:8px}
+.expense-children{border-collapse:collapse;width:100%;min-width:1050px;margin-bottom:10px}
+.expense-children th,.expense-children td{border:1px solid #e5e7eb;padding:8px;text-align:center;vertical-align:top;min-width:110px}
+.expense-children th:first-child,.expense-children td:first-child{min-width:48px;position:relative}
+.expense-children .ant-form-item{margin-bottom:0}
+.expense-children .ant-select{width:100%;min-width:190px}
+.expense-row-remove{opacity:0;position:absolute;left:0;top:0}
+.expense-children tr:hover .expense-row-remove,.expense-row-remove:focus-visible{opacity:1}
+@media(max-width:1100px){.expense-basic-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:640px){.expense-basic-grid{grid-template-columns:minmax(0,1fr)}.expense-basic-modal .ant-modal-content{max-height:calc(100dvh - 24px)}}

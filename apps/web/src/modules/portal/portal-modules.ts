@@ -1,5 +1,5 @@
 export type PortalModule = {
-  id: "cockpit" | "project-task" | "planning" | "finance" | "data" | "marketing" | "hr" | "workflow" | "rd" | "knowledge" | "system" | "profile";
+  id: "cockpit" | "project-task" | "planning" | "finance" | "data" | "marketing" | "hr" | "workflow" | "abnormal-expense" | "rd" | "knowledge" | "system" | "profile";
   title: string;
   englishTitle: string;
   description: string;
@@ -28,7 +28,7 @@ export const portalModules: PortalModule[] = [
   {
     id: "data", title: "数据中心", englishTitle: "DATA CENTER",
     description: "集中管理订单与入库基础业务数据，为计划与分析提供统一来源。",
-    features: ["订单表", "入库表", "出库表"], path: "/data-center/sales-orders", tone: "cyan"
+    features: ["订单表", "入库表", "出库表", "销货表"], path: "/data-center/sales-orders", tone: "cyan"
   },
   {id:"finance",title:"财务中心",englishTitle:"FINANCE CENTER",description:"维护财务基础资料与客户分类。",features:["基础数据","客户对应表"],path:"/finance",tone:"cyan"},
   {
@@ -46,6 +46,7 @@ export const portalModules: PortalModule[] = [
     description: "承载公司业务需求、审批流转与开发过程协同。",
     features: ["需求提报与审批", "审批流程配置"], path: "/development-requests", tone: "orange"
   },
+  { id: "abnormal-expense", title: "异常费用", englishTitle: "ABNORMAL EXPENSES", description: "处理额外运杂费、责任核实及审批，统一维护相关基础规则。", features: ["额外运杂费", "基础表格"], path: "/abnormal-expense/extra-logistics", tone: "rose" },
   { id: "knowledge", title: "知识库", englishTitle: "KNOWLEDGE BASE", description: "统一沉淀公司制度、流程、规范与业务知识。", features: ["分类浏览", "知识搜索", "在线阅读"], path: "/knowledge", tone: "teal" },
   { id: "rd", title: "研发中心", englishTitle: "R&D CENTER", description: "统一管理 E10 物料资料与一物多码辅助检测。", features: ["物料数据", "一物多码检测"], path: "/rd/items", tone: "violet" },
   {

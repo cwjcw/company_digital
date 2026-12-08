@@ -89,3 +89,9 @@
 .abnormal-request-info-grid .ant-select { width: 100%; }
 
 .abnormal-parent-context .ant-collapse-content-box { container-type: inline-size; }
+
+/* Frozen legacy details: labels above saved values, no form/edit controls. */
+.legacy-abnormal-field { min-width: 0; padding: 8px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.legacy-abnormal-field > div { margin-top: 6px; }
+.legacy-abnormal-wide { grid-column: 1 / -1; overflow-x: auto; }
+.legacy-abnormal-modal .ant-modal-body { container-type: inline-size; }

@@ -1,10 +1,10 @@
-import { BadRequestException, Injectable, Logger } from "@nestjs/common";
+import { BadRequestException, ForbiddenException, Injectable, Logger } from "@nestjs/common";
 import { OrderSyncRepository } from "./order-sync.repository";
 import { FormalProjectionRepository } from "./formal-projection.repository";
 import type { CommitSyncBatch, ConfigureProjectionConsumer, StartSyncRun, SyncActor } from "./order-sync.types";
 import { NotificationService } from "../../modules/notifications/notification.service";
 
-const recordTypes = new Set(["ORDER_HEADER","ORDER_LINE","DELIVERY_PLAN","OUTBOUND_LINE","INBOUND_LINE","INVENTORY"]);
+const recordTypes = new Set(["ORDER_HEADER","ORDER_LINE","DELIVERY_PLAN","OUTBOUND_LINE","INBOUND_LINE","INVENTORY","SALES_DELIVERY_LINE"]);
 const tenantId = () => process.env.KDOS_DEFAULT_TENANT_CODE ?? "KAINAN";
 
 export function formatShanghaiTimestamp(value: unknown): string {
@@ -20,14 +20,19 @@ export class OrderSyncApplicationService {
   private readonly logger = new Logger(OrderSyncApplicationService.name);
   constructor(private readonly repository: OrderSyncRepository, private readonly formalProjection: FormalProjectionRepository,
     private readonly notifications: NotificationService) {}
+  private internalSales(actor:SyncActor,key:string,records:CommitSyncBatch['records']=[]){
+    if(actor.source!=='SYSTEM'&&((typeof key==='string'&&(key.startsWith('sales-delivery-')||key.startsWith('sales-deliveries-')))||records.some(row=>row&&typeof row==='object'&&(row.recordType==='SALES_DELIVERY_LINE'||['SALES_DELIVERY_D','SALES_RETURN_D','SA_SaleDelivery_b'].includes(row.sourceTable)))))throw new ForbiddenException('统一销货只能由可信服务命令核验和发布，不能通过普通客户端写入或确认完整性');
+  }
 
   start(input: StartSyncRun, actor: SyncActor) {
+    this.internalSales(actor,input?.sourceKey??'');
     if (!input?.sourceKey || !input.sourceSystem || !input.sourceDatabase || !input.sourceAccountName) throw new BadRequestException("来源配置不完整");
     if (!input.fieldMapping?.businessDate || !input.fieldMapping?.modifiedAt || !input.fieldMapping?.primaryKey) throw new BadRequestException("必须明确业务日期、修改时间和主键字段映射");
     return this.repository.startRun(input, actor);
   }
 
   commit(input: CommitSyncBatch, actor: SyncActor) {
+    this.internalSales(actor,input?.sourceKey??'',Array.isArray(input?.records)?input.records:[]);
     if (!input?.idempotencyKey || input.idempotencyKey.length > 200) throw new BadRequestException("批次幂等键无效");
     if (!Array.isArray(input.records) || input.records.length > 1000) throw new BadRequestException("每批最多1000条");
     if (input.batchFull !== (input.records.length === 1000)) throw new BadRequestException("batchFull必须与实际记录数一致");
@@ -53,6 +58,7 @@ export class OrderSyncApplicationService {
   }
 
   async complete(runId: string, sourceKey: string, metrics: unknown, actor: SyncActor) {
+    this.internalSales(actor,sourceKey);
     const completed = await this.repository.completeRun(runId, sourceKey, metrics, actor);
     if (!completed?.recovered || !completed.recovery) return completed;
     const recovery = completed.recovery as Record<string, unknown>;
@@ -81,6 +87,7 @@ export class OrderSyncApplicationService {
   }
 
   async fail(runId: string, sourceKey: string, errorMessage: string, retryCount: number, actor: SyncActor, nextExpectedAt?: string | null) {
+    this.internalSales(actor,sourceKey);
     if (!sourceKey || !errorMessage || !Number.isInteger(retryCount) || retryCount < 0) throw new BadRequestException("失败记录参数无效");
     const failed = await this.repository.failRun(runId,sourceKey,errorMessage,retryCount,actor,nextExpectedAt);
     if (!failed) return null;
@@ -110,9 +117,11 @@ export class OrderSyncApplicationService {
   }
 
   configureProjection(consumerKey: string, input: ConfigureProjectionConsumer, actor: SyncActor) {
+    this.internalSales(actor,consumerKey);
     if (!/^[a-z0-9][a-z0-9-]{2,79}$/.test(consumerKey) || !/^[a-z0-9][a-z0-9-_]{2,99}$/.test(input?.targetResource ?? "")) {
       throw new BadRequestException("投影订阅标识或目标资源无效");
     }
+    if(input.sourceFilter!==undefined&&input.sourceFilter!==null&&(!input.sourceFilter||Object.keys(input.sourceFilter).some(key=>!['sourceSystem','sourceDatabase'].includes(key))||[input.sourceFilter.sourceSystem,input.sourceFilter.sourceDatabase].some(value=>typeof value!=='string'||!value.trim()||value.length>100)))throw new BadRequestException('投影来源隔离配置无效');
     const types = [...new Set(input.recordTypes ?? [])];
     if (!types.length || types.some((value) => !recordTypes.has(value))) throw new BadRequestException("投影记录类型无效");
     const batchSize = input.batchSize ?? 1000;
@@ -122,16 +131,19 @@ export class OrderSyncApplicationService {
   }
 
   claimProjection(consumerKey: string, actor: SyncActor) {
+    this.internalSales(actor,consumerKey);
     if (!/^[a-z0-9][a-z0-9-]{2,79}$/.test(consumerKey)) throw new BadRequestException("投影订阅标识无效");
     return this.repository.claimProjectionBatch(consumerKey, actor);
   }
 
   completeProjection(consumerKey: string, leaseToken: string, actor: SyncActor) {
+    this.internalSales(actor,consumerKey);
     if (!leaseToken) throw new BadRequestException("投影租约不能为空");
     return this.repository.completeProjectionBatch(consumerKey, leaseToken, actor);
   }
 
   failProjection(consumerKey: string, leaseToken: string, errorMessage: string, actor: SyncActor) {
+    this.internalSales(actor,consumerKey);
     if (!leaseToken || !errorMessage) throw new BadRequestException("投影失败参数不完整");
     return this.repository.failProjectionBatch(consumerKey, leaseToken, errorMessage, actor);
   }
@@ -141,6 +153,7 @@ export class OrderSyncApplicationService {
   }
 
   async projectFormalBatch(consumerKey: string, actor: SyncActor) {
+    this.internalSales(actor,consumerKey);
     if (!/^[a-z0-9][a-z0-9-]{2,79}$/.test(consumerKey)) throw new BadRequestException("投影订阅标识无效");
     const claimed = await this.repository.claimProjectionBatch(consumerKey, actor);
     if (!claimed.leaseToken || !claimed.records.length) return { consumerKey, processed: 0, drained: true };

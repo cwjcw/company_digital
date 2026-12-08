@@ -1,5 +1,18 @@
-import { abnormalCostResources, abnormalCostFields } from './abnormal-cost';
+import { salesDeliveryFields, salesDeliveryResource } from './sales-deliveries';
+export * from './sales-deliveries';
+import { extraLogisticsArchiveResource, extraLogisticsArchiveFields } from './extra-logistics-archive';
+import { extraLogisticsApprovalResource, extraLogisticsApprovalFields } from './extra-logistics-approval';
+export * from './extra-logistics-approval';
+import { extraLogisticsResource, extraLogisticsFields } from './extra-logistics';
+export * from './extra-logistics';
+import { abnormalExpenseBasicResources, abnormalExpenseConfigurationResources, abnormalExpenseNewBasicFields } from './abnormal-expense-basics';
+export * from './abnormal-expense-policy';
+export * from './abnormal-expense-basics';
+import { responsibilityHistorySummaryFields, responsibilityHistoryDetailFields, responsibilityHistoryFactFields } from './abnormal-responsibility-history';
+export * from './abnormal-responsibility-history';
+import { abnormalCostResources, abnormalCostFields, retiredAbnormalCostResources, isRetiredAbnormalCostResource } from './abnormal-cost';
 export * from './abnormal-cost';
+export * from './extra-logistics-ai';
 import { mpsDemandLinkCapability } from './master-plan-demand-links';
 import { mpsLifecycleCapabilities, mpsLifecycleResources, mpsPlanLifecycleOptions } from "./master-plan-lifecycle";
 export * from "./master-plan-lifecycle";
@@ -74,6 +87,7 @@ export const presetTablePermissionMatrix: Record<PresetPermissionGroupType, Read
  */
 export function presetTableActionAllowed(resource: string, groupType: PresetPermissionGroupType, action: TablePermissionAction) {
   const matrix = presetTablePermissionMatrix[groupType];
+  if(isRetiredAbnormalCostResource(resource)&&!["read","export","batch_print"].includes(action))return false;
   if (matrix[action]) return true;
   return resource === "rd-order-bom-report" && action === "export" && matrix.read;
 }
@@ -92,6 +106,7 @@ export const administrableModuleRegistry = [
   { code: "marketing", label: "营销中心" },
   { code: "hr", label: "人力资源" },
   { code: "workflow", label: "流程审批" },
+  { code: "abnormal-expense", label: "异常费用" },
   { code: "rd", label: "研发中心" },
   { code: "knowledge", label: "知识库" }
 ] as const;
@@ -185,6 +200,7 @@ export const tableResourceRegistry = [
   { code: "supervision-projects", label: "督办项目", module: "项目与任务", moduleCode: "project-task" },
   { code: "supervision-tasks", label: "督办任务", module: "项目与任务", moduleCode: "project-task" },
   { code: "supervision-task-progress", label: "任务进展记录", module: "项目与任务", moduleCode: "project-task" },
+  { code: salesDeliveryResource, label: "销货表", module: "数据中心", moduleCode: "data" },
   { code: "sales-orders", label: "订单表", module: "数据中心", moduleCode: "data" },
   { code: "finished-goods-inbound", label: "入库表", module: "数据中心", moduleCode: "data" },
   { code: "finished-goods-outbound", label: "出库表", module: "数据中心", moduleCode: "data" },
@@ -200,7 +216,14 @@ export const tableResourceRegistry = [
   { code: "equipment-dashboard", label: "集团设备大屏", module: "PMC中心", moduleCode: "planning" },
   ...[...mpsLifecycleCapabilities, mpsDemandLinkCapability].map(({code,label})=>({code,label,module:"PMC中心" as const,moduleCode:"planning" as const})),
   ...masterPlanResourceDefinitions.map(({ code, label }) => ({ code, label, module: "PMC中心" as const, moduleCode: "planning" as const })),
-  ...abnormalCostResources.map(({code,label})=>({code,label,module:"流程审批" as const,moduleCode:"workflow" as const})),
+  { code: extraLogisticsArchiveResource, label: "额外运杂费归档抄送", module: "异常费用", moduleCode: "abnormal-expense" },
+  { code: extraLogisticsApprovalResource, label: "额外运杂费审批任务", module: "异常费用", moduleCode: "abnormal-expense" },
+  { code: extraLogisticsResource, label: "额外运杂费", module: "异常费用", moduleCode: "abnormal-expense" },
+  { code: "abnormal-responsibility-history", label: "历史责任统计", module: "异常费用", moduleCode: "abnormal-expense" },
+  { code: "abnormal-responsibility-history-details", label: "历史责任明细", module: "异常费用", moduleCode: "abnormal-expense" },
+  { code: "abnormal-responsibility-history-facts", label: "历史责任事实", module: "异常费用", moduleCode: "abnormal-expense" },
+  ...[...abnormalExpenseBasicResources,...abnormalExpenseConfigurationResources].map(({code,label})=>({code,label,module:"异常费用" as const,moduleCode:"abnormal-expense" as const})),
+  ...abnormalCostResources.filter(resource=>!abnormalExpenseBasicResources.some(basic=>basic.code===resource.code)).map(({code,label})=>({code,label,module:"流程审批" as const,moduleCode:"workflow" as const})),
   { code: "development-requests", label: "需求提报与审批", module: "流程审批", moduleCode: "workflow" },
   { code: "approval-flow-configs", label: "审批流程配置", module: "流程审批", moduleCode: "workflow" },
   { code: "dictionaries", label: "字典", module: "系统管理", moduleCode: "system" },
@@ -302,7 +325,14 @@ const fields = (items: Array<[string, string, TablePermissionFieldType?, boolean
 
 /** Server-validated field identities used by the per-table permission editor. */
 export const tablePermissionFieldRegistry: Partial<Record<TableResourceCode, TablePermissionFieldDefinition[]>> = {
-  ...Object.fromEntries(abnormalCostResources.map(r=>[r.code,[...abnormalCostFields[r.code],...auditPermissionFields]])),
+  [extraLogisticsArchiveResource]: extraLogisticsArchiveFields,
+  [extraLogisticsApprovalResource]: [...extraLogisticsApprovalFields,...auditPermissionFields],
+  [extraLogisticsResource]: [...extraLogisticsFields,...auditPermissionFields],
+  "abnormal-responsibility-history": responsibilityHistorySummaryFields,
+  "abnormal-responsibility-history-details": [...responsibilityHistoryDetailFields,...auditPermissionFields],
+  "abnormal-responsibility-history-facts": responsibilityHistoryFactFields,
+  ...Object.fromEntries(abnormalCostResources.map(r=>[r.code,[...abnormalCostFields[r.code].map(field=>isRetiredAbnormalCostResource(r.code)?{...field,editable:false}:field),...auditPermissionFields]])),
+  ...Object.fromEntries(Object.entries(abnormalExpenseNewBasicFields).map(([code,fields])=>[code,[...fields,...auditPermissionFields]])),
   "notification-recipient-group": [],
   "mps-review-due-dates": reviewDueDateFields,
   "knowledge-spaces": fields([
@@ -417,6 +447,7 @@ export const tablePermissionFieldRegistry: Partial<Record<TableResourceCode, Tab
     ["proposedDueDate", "申请调整后的截止日期", "date", false], ["changeReason", "变更原因", "text", false], ["attachments", "附件", "attachment", false]
   ]),
   /* 数据中心三张表 metadata 必须与实体列/页面列一致（KN-FILTER-001 第四轮校正）。 */
+  [salesDeliveryResource]: [...salesDeliveryFields,...auditPermissionFields],
   "sales-orders": fields([
     ["sourceSystem", "来源系统", "text", false], ["sourceDatabase", "来源数据库/账套", "text", false], ["sourceKey", "来源主键", "text", false],
     ["documentDate", "单据日期", "date"], ["orderDate", "订单日期", "date"], ["orderNumber", "订单编号", "text", true, true],
@@ -937,6 +968,13 @@ const mpsFilterCapabilities = Object.fromEntries(
 );
 
 export const tableFilterResourceCapabilities: Record<string, TableFilterResourceCapability> = {
+  [extraLogisticsArchiveResource]: { status: "REGISTERED_AND_FILTERABLE" },
+  [extraLogisticsApprovalResource]: { status: "REGISTERED_AND_FILTERABLE" },
+  [extraLogisticsResource]: { status: "REGISTERED_AND_FILTERABLE" },
+  "abnormal-responsibility-history": { status: "NOT_APPLICABLE", reason: "按已选择主体批量计算双指标，明细使用独立历史责任明细资源。" },
+  "abnormal-responsibility-history-details": { status: "REGISTERED_AND_FILTERABLE" },
+  "abnormal-responsibility-history-facts": { status: "NOT_APPLICABLE", reason: "获权历史单据下按已选择责任主体读取的事实子记录，不提供脱离主体上下文的独立表格查询。" },
+  ...Object.fromEntries([...abnormalExpenseBasicResources,...abnormalExpenseConfigurationResources].map(r=>[r.code,{status:"REGISTERED_AND_FILTERABLE" as const}])),
   ...Object.fromEntries(abnormalCostResources.map(r=>[r.code,{status:"REGISTERED_AND_FILTERABLE" as const}])),
   ...Object.fromEntries([...mpsLifecycleCapabilities, mpsDemandLinkCapability].map(c=>[c.code,{status:"NOT_APPLICABLE" as const,reason:"计划专用命令能力，数据范围由原计划资源校验，不是第二套业务表。"}])),
   "notification-group-webhook": { status: "NOT_APPLICABLE", reason: "群机器人管理是带权限控制的系统配置页，不展示可供标准业务表筛选的记录集。" },
@@ -952,6 +990,7 @@ export const tableFilterResourceCapabilities: Record<string, TableFilterResource
   "supervision-employee-dashboard": { status: "NOT_APPLICABLE", reason: "员工待办大屏按当前认证用户实时聚合本周任务，明细复用督办任务正式资源，不存在独立持久记录集。" },
   "supervision-owner-report": { status: "NOT_APPLICABLE", reason: "责任人完成报表按统计周期实时聚合督办任务，汇总行不是持久业务记录，明细由同一 Query Service 下钻。" },
   /* 数据中心：订单、成品入库/出库为真实业务记录表，本轮接入平台 FilterCompiler。 */
+  [salesDeliveryResource]: { status: "REGISTERED_AND_FILTERABLE" },
   "sales-orders": { status: "REGISTERED_AND_FILTERABLE" },
   "finished-goods-inbound": { status: "REGISTERED_AND_FILTERABLE" },
   "finished-goods-outbound": { status: "REGISTERED_AND_FILTERABLE" },
@@ -1011,6 +1050,8 @@ export type TablePrintResourceStatus = "PRINTABLE" | "NOT_APPLICABLE";
 export interface TablePrintResourceCapability { status: TablePrintResourceStatus; reason?: string }
 
 const printNotApplicable: Record<string, string> = {
+  "abnormal-responsibility-history": "历史责任双指标为上下文批量聚合；具体责任单据使用独立历史明细打印。",
+  "abnormal-responsibility-history-facts": "责任事实是获权历史单据的主体子记录，仅随授权历史快照读取，不提供独立批量打印。",
   "rd-plm-project-progress": "PLM快照大屏不生成标准打印，明细使用受控服务端Excel。",
   ...Object.fromEntries([...mpsLifecycleCapabilities, mpsDemandLinkCapability].map(c=>[c.code,"计划专用命令能力，不提供独立打印。"])),
   "notification-group-webhook": "群机器人管理属于系统配置页面，Webhook 凭据为敏感信息，不提供标准业务打印。",
@@ -1063,6 +1104,10 @@ export type TableExcelResourceCapability = {
 };
 
 const excelNotApplicableReasons: Record<string, string> = {
+  ...Object.fromEntries(retiredAbnormalCostResources.map(code=>[code,"旧版异常费用已退役，原数据及附件只读留存；新增、修改和Excel写入统一使用新流程，旧模板及写入入口不再开放。"])),
+  [salesDeliveryResource]: "销货/退货明细为ERP权威只读投影，只能由核验后的集成Application Commands维护，禁止手工新增、修改、删除或Excel导入。",
+  [extraLogisticsArchiveResource]: "归档抄送是已完成正式流程的不可变只读快照，仅实际收件人或显式获权范围可读，不接受Excel或人工写入。",
+  [extraLogisticsApprovalResource]: "审批任务由正式流程独占生成，人工操作通过带版本的审批命令执行，不允许Excel新增或覆盖任务。",
   "rd-plm-project-progress": "A1-PLM权威只读派生报表，仅服务端明细导出，不允许人工创建/编辑/导入。",
   ...Object.fromEntries([...mpsLifecycleCapabilities, mpsDemandLinkCapability].map(c => [c.code, "计划专用命令能力，没有独立业务记录或Excel导入导出。"])),
   "sales-orders": "ERP订单镜像由E10/T+作为权威来源，业务页面只读，不允许Excel回写。",
@@ -1086,6 +1131,9 @@ const excelNotApplicableReasons: Record<string, string> = {
   "rd-material-duplicates": "一物多码检测结果由全量计算产生，resource update 用于重新计算而非维护行字段。",
   "finished-goods-inbound": "入库事实由正式入库流程产生，不允许通过Excel覆盖库存事实。",
   "finished-goods-outbound": "出库事实由正式出库流程产生，不允许通过Excel覆盖库存事实。",
+  "abnormal-responsibility-history": "历史责任双指标为只读计算结果，不接受Excel写入。",
+  "abnormal-responsibility-history-details": "历史责任来自正式确认事实及受控核验，不开放Excel导入。",
+  "abnormal-responsibility-history-facts": "历史责任主体事实由正式归档/核验命令维护，不提供独立Excel导入或模板。",
   "abnormal-cost-orders": "异常费用独立ERP只读订单表与系统固定行，禁止人工Excel覆盖。",
   "supplier-list": "供应商清单是T+同步只读投影，只允许集成适配器维护。",
   "audit-logs": "审计日志是不可变系统记录，不提供新增或更新导入。",
@@ -1107,6 +1155,8 @@ const excelNotApplicableReasons: Record<string, string> = {
   "notification-route": "消息路由由专用管理服务维护，尚未接入双向模板适配器。"
 };
 const excelSpecializedResources = new Set([
+  extraLogisticsResource,
+  ...abnormalExpenseBasicResources.filter(r=>r.code!=="abnormal-cost-orders").map(r=>r.code),...abnormalExpenseConfigurationResources.map(r=>r.code),
   ...abnormalCostResources.filter(r=>r.code!=="abnormal-cost-orders").map(r=>r.code),
   "mps-review-due-dates", "mps-order-allocations", "mps-process-reports", "mps-data-exceptions",
   "mps-three-day-work-orders", "mps-technical-reports", "mps-weekly-process-plans", "mps-outsourcing-reports",
@@ -1296,3 +1346,15 @@ export * from "./master-plan-demand-links";
 export * from "./master-plan-demand-quantity";
 
 export * from "./master-plan-review-applications";
+
+export * from './extra-logistics-archive';
+
+/** Preserve only the four previously workflow-owned basic resources. This
+ * compatibility does not grant authority over any new abnormal expense table. */
+export const migratedAbnormalBasicResourceCodes:readonly string[]=['incident-severity-levels','abnormal-expense-categories','abnormal-cost-orders','abnormal-cost-bearing-rules'];
+export function isTableResourceModuleAdmin(resource:string,moduleCodes:readonly string[]|undefined){
+  const definition=tableResourceRegistry.find(entry=>entry.code===resource);
+  return Boolean(definition&&(moduleCodes?.includes(definition.moduleCode)||migratedAbnormalBasicResourceCodes.includes(resource)&&moduleCodes?.includes('workflow')));
+}
+
+export { retiredAbnormalCostResources,isRetiredAbnormalCostResource } from './abnormal-cost';

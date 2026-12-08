@@ -1,8 +1,9 @@
+import { legacyCostFields } from './abnormal-cost.policy';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import ExcelJS from 'exceljs';
 import { createHash } from 'node:crypto';
 import type { EntityManager } from 'typeorm';
-import { tablePermissionFieldsFor, type AbnormalCostResource } from '@kdos/contracts';
+import { type AbnormalCostResource } from '@kdos/contracts';
 import { OrganizationDirectoryService } from '../organization-directory/organization-directory.service';
 import { SqlFilterCompiler } from '../../common/filtering/sql-filter.compiler';
 import { assertSpreadsheetNotEncrypted } from '../../spreadsheet-upload';
@@ -45,7 +46,7 @@ export class AbnormalCostGraphSpreadsheetService {
       result.category_id=this.unique(result.category_id,catalog.categories,['category_name'],'异常类别');result.judgment_department_id=department(result.judgment_department_id);result.judge_user_id=user(result.judge_user_id);return result;
     };
     for(const [key,value] of Object.entries(input)){
-      const f=tablePermissionFieldsFor(code).find(field=>field.key===key)!;
+      const f=legacyCostFields(code).find(field=>field.key===key)!;
       if(value!==null&&f.type==='member')input[key]=user(value);
       if(value!==null&&f.type==='department')input[key]=department(value);
       if(['item_codes','sub_categories'].includes(key)&&value!==null)input[key]=this.jsonNames(value,f.label);
@@ -81,16 +82,16 @@ export class AbnormalCostGraphSpreadsheetService {
   }
   async template(code:AbnormalCostResource,mode:string,query:CostRow,actor:AbnormalActor){
     costAssert(actor,code,'import');if(!['CREATE','UPDATE'].includes(mode))throw new BadRequestException('模板模式无效');
-    const fields=tablePermissionFieldsFor(code).filter(f=>f.editable&&(mode==='CREATE'?(costField(actor,code,f.key,'update')||costField(actor,code,f.key,'read')||!costCan(actor,code,'read')):costField(actor,code,f.key,'read')&&costField(actor,code,f.key,'update'))&&!(code===REQUEST&&mode==='UPDATE'&&f.key==='responsibility_judgments')&&!(code===JUDGMENT&&mode==='CREATE'&&['responsibility_allocations','judgment_evidence','loss_type','bearing_rule_id'].includes(f.key)));
+    const fields=legacyCostFields(code).filter(f=>f.editable&&(mode==='CREATE'?(costField(actor,code,f.key,'update')||costField(actor,code,f.key,'read')||!costCan(actor,code,'read')):costField(actor,code,f.key,'read')&&costField(actor,code,f.key,'update'))&&!(code===REQUEST&&mode==='UPDATE'&&f.key==='responsibility_judgments')&&!(code===JUDGMENT&&mode==='CREATE'&&['responsibility_allocations','judgment_evidence','loss_type','bearing_rule_id'].includes(f.key)));
     const book=new ExcelJS.Workbook(),sheet=book.addWorksheet(costResource(code).label);
     sheet.columns=[{header:'记录ID',key:'id',width:38},{header:'版本',key:'version',width:10},...(code===JUDGMENT&&mode==='CREATE'?[{header:'主表异常单号',key:'parentNo',width:30}]:[]),...fields.map(f=>({header:f.label,key:f.key,width:f.type==='structured'?65:25}))];
     sheet.getColumn(1).numFmt='@';for(const f of fields)if(f.type!=='number')sheet.getColumn(f.key).numFmt='@';if(code===JUDGMENT&&mode==='CREATE')sheet.getColumn('parentNo').numFmt='@';
     if(mode==='UPDATE')await this.app.transaction(actor,async m=>{
       costAssert(actor,code,'read');costAssert(actor,code,'update');costAssert(actor,code,'batch_update');
       const params:unknown[]=[actor.tenantId],clauses=['record.tenant_id=$1',...['read','update','import','batch_update'].map(action=>costScope(actor,code,action,params))];
-      const compiler=new SqlFilterCompiler(tablePermissionFieldsFor(code),Object.fromEntries(Object.entries(costColumns(code)).map(([k,v])=>[k,`record.${v}`])),key=>costField(actor,code,key,'read'));
+      const compiler=new SqlFilterCompiler(legacyCostFields(code),Object.fromEntries(Object.entries(costColumns(code)).map(([k,v])=>[k,`record.${v}`])),key=>costField(actor,code,key,'read'));
       if(query.filterGroup)clauses.push(compiler.compile(query.filterGroup,params));
-      if(query.search){params.push(`%${String(query.search)}%`);const searchable=tablePermissionFieldsFor(code).filter(f=>costField(actor,code,f.key,'read')&&f.type==='text');clauses.push(searchable.length?`(${searchable.map(f=>`record.${f.key}::text ILIKE $${params.length}`).join(' OR ')})`:'false');}
+      if(query.search){params.push(`%${String(query.search)}%`);const searchable=legacyCostFields(code).filter(f=>costField(actor,code,f.key,'read')&&f.type==='text');clauses.push(searchable.length?`(${searchable.map(f=>`record.${f.key}::text ILIKE $${params.length}`).join(' OR ')})`:'false');}
       if(code===JUDGMENT&&query.requestId){params.push(costUuid(query.requestId));clauses.push(`record.request_id=$${params.length}::uuid`);}
       const records:CostRow[]=await m.query(`SELECT record.* FROM ${costResource(code).table} record WHERE ${clauses.map(c=>`(${c})`).join(' AND ')} ORDER BY record.created_at DESC,record.id LIMIT 5001`,params);if(records.length>5000)throw new BadRequestException('更新模板超过5000行，请缩小查询范围');
       const catalog=await this.catalog(m,actor),member=(id:string)=>catalog.users.find(u=>u.id===id)?.username,department=(id:string)=>catalog.departments.find(d=>d.id===id)?.label;
@@ -118,7 +119,7 @@ export class AbnormalCostGraphSpreadsheetService {
   async preview(code:AbnormalCostResource,buffer:Buffer,actor:AbnormalActor){
     costAssert(actor,code,'import');assertSpreadsheetNotEncrypted(buffer);const book=new ExcelJS.Workbook();try{await book.xlsx.load(buffer as never);}catch{throw new BadRequestException('无效Excel文件');}
     const sheet=book.worksheets[0];if(!sheet||sheet.rowCount>5001)throw new BadRequestException('文件必须包含不超过5000行的数据');
-    const definitions=tablePermissionFieldsFor(code).filter(f=>f.editable),keys:string[]=[];
+    const definitions=legacyCostFields(code).filter(f=>f.editable),keys:string[]=[];
     sheet.getRow(1).eachCell({includeEmpty:true},cell=>{const h=cell.text.trim(),key=h==='记录ID'?'id':h==='版本'?'expectedVersion':h==='主表异常单号'&&code===JUDGMENT?'parentNo':h==='承担费用比例'&&code===JUDGMENT?'expense_bearing_ratio':definitions.find(f=>f.label===h)?.key;if(!key||keys.includes(key))throw new BadRequestException(`表头无效或重复：${h}`);keys.push(key);});
     if(!keys.includes('id')||!keys.includes('expectedVersion')||keys.length<3)throw new BadRequestException('请使用正式模板');
     const rows:CostRow[]=[],commands:CostRow[]=[],errors:Array<{row:number;reason:string}>=[],ids=new Set<string>(),hash=createHash('sha256').update(buffer).digest('hex');

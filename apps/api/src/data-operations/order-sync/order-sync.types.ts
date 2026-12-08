@@ -1,8 +1,8 @@
-export type SyncActor = { userId: string; displayName: string; requestId: string; source: "API" | "WEB" };
+export type SyncActor = { userId: string; displayName: string; requestId: string; source: "API" | "WEB" | "SYSTEM" };
 
 export type RawStagingRecord = {
   sourceSystem: string; sourceDatabase: string; sourceTable: string; sourceId: string;
-  recordType: "ORDER_HEADER" | "ORDER_LINE" | "DELIVERY_PLAN" | "OUTBOUND_LINE" | "INBOUND_LINE" | "INVENTORY";
+  recordType: "ORDER_HEADER" | "ORDER_LINE" | "DELIVERY_PLAN" | "OUTBOUND_LINE" | "INBOUND_LINE" | "INVENTORY" | "SALES_DELIVERY_LINE";
   sourceOrderId?: string | null; sourceOrderLineId?: string | null; orderNumber?: string | null;
   businessDate?: string | null; modifiedAt?: string | null; customerCode?: string | null; customerName?: string | null;
   itemCode?: string | null; itemName?: string | null; quantity?: string | number | null;
@@ -28,6 +28,7 @@ export type CommitSyncBatch = {
 
 export type ConfigureProjectionConsumer = {
   targetResource: string;
+  sourceFilter?: {sourceSystem:string;sourceDatabase:string}|null;
   recordTypes: RawStagingRecord["recordType"][];
   enabled: boolean;
   batchSize?: number;

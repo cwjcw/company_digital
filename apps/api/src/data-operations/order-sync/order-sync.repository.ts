@@ -219,7 +219,7 @@ export class OrderSyncRepository {
   async projectionConsumers() {
     return this.dataSource.transaction(async (manager) => {
       await this.scope(manager);
-      return manager.query(`SELECT consumer_key "consumerKey",target_resource "targetResource",record_types "recordTypes",enabled,status,
+      return manager.query(`SELECT consumer_key "consumerKey",target_resource "targetResource",record_types "recordTypes",source_filter "sourceFilter",enabled,status,
         batch_size "batchSize",last_event_created_at "lastEventCreatedAt",last_event_id "lastEventId",lease_expires_at "leaseExpiresAt",
         retry_count "retryCount",next_retry_at "nextRetryAt",last_error "lastError",last_success_at "lastSuccessAt",version,updated_at "updatedAt"
         FROM erp_projection_consumers WHERE tenant_id=$1 ORDER BY consumer_key`, [tenant()]);
@@ -234,17 +234,17 @@ export class OrderSyncRepository {
       if (before && before.version !== input.expectedVersion) throw new Error("投影订阅已被其他管理员修改，请刷新后重试");
       if (before) {
         await manager.query(`UPDATE erp_projection_consumers SET target_resource=$3,record_types=$4::varchar[],enabled=$5,
-          status=CASE WHEN $5 THEN 'IDLE' ELSE 'DISABLED' END,batch_size=$6,updated_by=$7,updated_at=now(),version=version+1
-          WHERE tenant_id=$1 AND consumer_key=$2`, [tenant(),consumerKey,input.targetResource,input.recordTypes,input.enabled,input.batchSize ?? 1000,actor.displayName]);
+          status=CASE WHEN $5 THEN 'IDLE' ELSE 'DISABLED' END,batch_size=$6,source_filter=CASE WHEN $8::boolean THEN $9::jsonb ELSE source_filter END,updated_by=$7,updated_at=now(),version=version+1
+          WHERE tenant_id=$1 AND consumer_key=$2`, [tenant(),consumerKey,input.targetResource,input.recordTypes,input.enabled,input.batchSize ?? 1000,actor.displayName,Object.hasOwn(input,'sourceFilter'),JSON.stringify(input.sourceFilter??null)]);
       } else {
-        await manager.query(`INSERT INTO erp_projection_consumers(tenant_id,consumer_key,target_resource,record_types,enabled,status,batch_size,created_by,updated_by)
-          VALUES($1,$2,$3,$4::varchar[],$5,CASE WHEN $5 THEN 'IDLE' ELSE 'DISABLED' END,$6,$7,$8)`,
-          [tenant(),consumerKey,input.targetResource,input.recordTypes,input.enabled,input.batchSize ?? 1000,actor.userId,actor.displayName]);
+        await manager.query(`INSERT INTO erp_projection_consumers(tenant_id,consumer_key,target_resource,record_types,enabled,status,batch_size,created_by,updated_by,source_filter)
+          VALUES($1,$2,$3,$4::varchar[],$5,CASE WHEN $5 THEN 'IDLE' ELSE 'DISABLED' END,$6,$7,$8,$9::jsonb)`,
+          [tenant(),consumerKey,input.targetResource,input.recordTypes,input.enabled,input.batchSize ?? 1000,actor.userId,actor.displayName,JSON.stringify(input.sourceFilter??null)]);
       }
       const [after] = await manager.query(`SELECT * FROM erp_projection_consumers WHERE tenant_id=$1 AND consumer_key=$2`, [tenant(), consumerKey]);
       await manager.query(`INSERT INTO audit_logs(actor_id,actor_name,resource,record_id,action,before_json,after_json,request_id,source,created_by,updated_by)
         VALUES($1::uuid,$2,'erp-projection-consumer',$3,'projection.configured',$4::jsonb,$5::jsonb,$6,$7,$1::uuid,$1::text)`,
-        [actor.userId,actor.displayName,consumerKey,JSON.stringify(before),JSON.stringify(after),actor.requestId,actor.source.toLowerCase()]);
+        [actor.userId,actor.displayName,consumerKey,JSON.stringify(before),JSON.stringify({...after,...(actor.source==='SYSTEM'?{executionSource:'system'}:{})}),actor.requestId,actor.source==='WEB'?'web':'api']);
       return after;
     });
   }
@@ -267,9 +267,10 @@ export class OrderSyncRepository {
         r.link_rule "linkRule",r.raw_payload "rawPayload",r.version "recordVersionCurrent"
         FROM erp_change_events e JOIN erp_staging_raw_records r ON r.id=e.raw_record_id AND r.tenant_id=e.tenant_id
         WHERE e.tenant_id=$1 AND e.record_type=ANY($2::varchar[])
+          AND ($6::jsonb IS NULL OR (e.source_system=($6::jsonb->>'sourceSystem') AND e.source_database=($6::jsonb->>'sourceDatabase')))
           AND (e.created_at>COALESCE($3::timestamptz,'epoch'::timestamptz)
             OR (e.created_at=COALESCE($3::timestamptz,'epoch'::timestamptz) AND e.id>COALESCE($4::uuid,'00000000-0000-0000-0000-000000000000'::uuid)))
-        ORDER BY e.created_at,e.id LIMIT $5`, [tenant(),consumer.record_types,consumer.last_event_created_at_exact,consumer.last_event_id,consumer.batch_size]);
+        ORDER BY e.created_at,e.id LIMIT $5`, [tenant(),consumer.record_types,consumer.last_event_created_at_exact,consumer.last_event_id,consumer.batch_size,consumer.source_filter??null]);
       if (!events.length) {
         await manager.query(`UPDATE erp_projection_consumers SET status='IDLE',lease_token=NULL,lease_expires_at=NULL,
           in_flight_event_created_at=NULL,in_flight_event_id=NULL,updated_by=$3,updated_at=now(),version=version+1

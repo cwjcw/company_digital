@@ -237,7 +237,7 @@ export class TableFilterController {
 
   private actor(request: FilterRequest): TableFilterActor {
     return {
-      tenantId: process.env.KDOS_DEFAULT_TENANT_CODE ?? "KAINAN",
+      tenantId: request.user?.tenantId ?? process.env.KDOS_DEFAULT_TENANT_CODE ?? "KAINAN",
       userId: request.user?.sub ?? null,
       displayName: request.user?.displayName ?? undefined,
       username: request.user?.username ?? undefined,

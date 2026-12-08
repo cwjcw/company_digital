@@ -1,5 +1,6 @@
 /** Dedicated process entry; never bootstrap the API or its unrelated scheduled jobs. */
 import "reflect-metadata";
+import { ExtraLogisticsEvidenceJobs } from "../extra-logistics/extra-logistics.evidence";
 import fs from "node:fs/promises";
 import { createWriteStream, createReadStream } from "node:fs";
 import path from "node:path";
@@ -161,6 +162,7 @@ async function main() {
   await source.initialize();
   const jobs = new KnowledgePreviewJobs(source),
     storage = new LocalObjectStorage();
+  const evidenceJobs = process.env.KDOS_ABNORMAL_EVIDENCE_WORKER_ENABLED === "true" ? new ExtraLogisticsEvidenceJobs(source,storage) : null;
   let stopping = false;
   process.on("SIGTERM", () => {
     stopping = true;
@@ -181,7 +183,8 @@ async function main() {
           storage,
           timeoutSeconds * 1000,
         );
-      else await new Promise((resolve) => setTimeout(resolve, 2000));
+      const evidenceProcessed = evidenceJobs ? await evidenceJobs.processNext(tenant) : false;
+      if (!job && !evidenceProcessed) await new Promise((resolve) => setTimeout(resolve, 2000));
     } catch {
       console.error(
         "Knowledge worker unavailable; retrying without affecting API.",

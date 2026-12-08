@@ -1,3 +1,6 @@
+import { SalesDeliveryModule } from './modules/sales-deliveries/sales-delivery.module';
+import { ResponsibilityHistoryModule } from './modules/abnormal-responsibility/responsibility-history.module';
+import { AbnormalExpenseModule } from './modules/extra-logistics/abnormal-expense.module';
 import { AbnormalCostModule } from './modules/abnormal-cost/abnormal-cost.module';
 import { Module } from "@nestjs/common";
 import { ConfigModule } from "@nestjs/config";
@@ -55,7 +58,7 @@ import { FinanceModule } from "./modules/finance/finance.module";
     ScheduleModule.forRoot(),
     StorageModule,
     ApprovalFlowConfigModule,
-    AbnormalCostModule,
+    AbnormalCostModule, ResponsibilityHistoryModule, AbnormalExpenseModule,
     MarketingModule,
     OrganizationDirectoryModule,
     DevelopmentRequestModule,
@@ -65,6 +68,7 @@ import { FinanceModule } from "./modules/finance/finance.module";
     EquipmentModule,
     OrderSyncModule,
     SupplyChainModule,
+    SalesDeliveryModule,
     FinanceModule,
     MasterPlanSystemModule,
     NotificationsModule,

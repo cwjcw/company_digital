@@ -1,42 +1,36 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, Res, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
-import { FileInterceptor } from '@nestjs/platform-express';
+import { Controller, Delete, Get, GoneException, Param, Patch, Post, Req, Res, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
 import { AuthGuard } from '../../auth';
 import { AbnormalCostApplicationService } from './abnormal-cost.application.service';
 import { AbnormalCostQueryService } from './abnormal-cost.query.service';
-import { AbnormalCostSpreadsheetService } from './abnormal-cost.spreadsheet.service';
-import { costResource, type AbnormalActor, type CostRow } from './abnormal-cost.policy';
+import { costResource, type AbnormalActor } from './abnormal-cost.policy';
 type CostRequest=Request&{user:any;requestId:string};
-@ApiTags('流程审批·异常费用')
+@ApiTags('异常费用·旧版历史只读')
 @ApiBearerAuth()
 @UseGuards(AuthGuard)
 @Controller('abnormal-cost')
 export class AbnormalCostController {
-  constructor(private readonly app:AbnormalCostApplicationService,private readonly queries:AbnormalCostQueryService,private readonly spreadsheets:AbnormalCostSpreadsheetService){}
+  constructor(private readonly app:AbnormalCostApplicationService,private readonly queries:AbnormalCostQueryService){}
+  private retired():never{throw new GoneException('旧版异常费用已改为历史只读，请使用 /abnormal-expense/extra-logistics；基础表格请使用 /abnormal-expense/basics。');}
   private actor(req:CostRequest):AbnormalActor{return {tenantId:req.user?.tenantId??process.env.KDOS_DEFAULT_TENANT_CODE??'KAINAN',userId:req.user?.sub??null,displayName:req.user?.displayName,username:req.user?.username,permissions:req.user?.permissions??[],isSystemAdmin:req.user?.isSystemAdmin===true,moduleAdminCodes:req.user?.moduleAdminCodes??[],tableDataScopes:req.user?.tableDataScopes??[],requestId:req.requestId};}
-  @Get('order-options') orderOptions(@Query() query:CostRow,@Req() req:CostRequest){return this.queries.orderOptions(query,this.actor(req));}
+  @Get('order-options') orderOptions(){return this.retired();}
   @Get('order-status') orderStatus(@Req() req:CostRequest){return this.queries.orderStatus(this.actor(req));}
   @Get('options') options(@Req() req:CostRequest){return this.queries.options(this.actor(req));}
-  @Post('attachments')
-  @UseInterceptors(FileInterceptor('file',{limits:{fileSize:20*1024*1024,files:1}}))
-  upload(@UploadedFile() file:Express.Multer.File,@Query('purpose') purpose:string,@Req() req:CostRequest){return this.app.upload(file?{...file,originalname:typeof req.body?.originalName==='string'?req.body.originalName:file.originalname}:file,purpose,this.actor(req));}
-  @Get('resources/:resource/template') async template(@Param('resource') code:string,@Query() query:CostRow,@Req() req:CostRequest,@Res() res:Response){return this.xlsx(res,await this.spreadsheets.template(costResource(code).code,String(query.mode??'CREATE'),query,this.actor(req)),'abnormal_import_template.xlsx');}
-  @Post('resources/:resource/import-preview')
-  @UseInterceptors(FileInterceptor('file',{limits:{fileSize:20*1024*1024,files:1}}))
-  preview(@Param('resource') code:string,@UploadedFile() file:Express.Multer.File,@Req() req:CostRequest){return this.spreadsheets.preview(costResource(code).code,file?.buffer,this.actor(req));}
-  @Post('resources/:resource/import-confirm') confirm(@Param('resource') code:string,@Body() body:CostRow,@Req() req:CostRequest){return this.spreadsheets.confirm(costResource(code).code,body.previewId,this.actor(req));}
+  @Post('attachments') upload(){return this.retired();}
+  @Get('resources/:resource/template') template(){return this.retired();}
+  @Post('resources/:resource/import-preview') preview(){return this.retired();}
+  @Post('resources/:resource/import-confirm') confirm(){return this.retired();}
   @Get('resources/:resource/:id') detail(@Param('resource') code:string,@Param('id') id:string,@Req() req:CostRequest){return this.app.detail(costResource(code).code,id,this.actor(req));}
   @Get('resources/:resource/:id/attachments/:attachmentId') async attachment(@Param('resource') code:string,@Param('id') id:string,@Param('attachmentId') attachmentId:string,@Req() req:CostRequest,@Res() res:Response){
     const file=await this.app.attachment(costResource(code).code,id,attachmentId,this.actor(req));res.setHeader('Content-Type','application/octet-stream');res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Content-Disposition',`attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`);res.send(file.content);
   }
   @Get('resources/:resource/:id/attachment-preview/:attachmentId') async attachmentPreview(@Param('resource') code:string,@Param('id') id:string,@Param('attachmentId') attachmentId:string,@Req() req:CostRequest){const file=await this.app.attachment(costResource(code).code,id,attachmentId,this.actor(req));return {rows:file.parsedRows};}
-  @Post('requests') createRequest(@Body() body:CostRow,@Req() req:CostRequest){return this.app.createRequest(body,req.headers['idempotency-key'],this.actor(req));}
-  @Post('requests/:id/judgments') addJudgment(@Param('id') id:string,@Body() body:CostRow,@Req() req:CostRequest){return this.app.addJudgment(id,body,req.headers['idempotency-key'],this.actor(req));}
-  @Patch('requests/:id') updateRequest(@Param('id') id:string,@Body() body:CostRow,@Req() req:CostRequest){return this.app.updateRequest(id,body,this.actor(req),undefined,req.headers['idempotency-key']);}
-  @Patch('judgments/:id') updateJudgment(@Param('id') id:string,@Body() body:CostRow,@Req() req:CostRequest){return this.app.updateJudgment(id,body,this.actor(req));}
-  @Post('resources/:resource') createBasic(@Param('resource') code:string,@Body() body:CostRow,@Req() req:CostRequest){return this.app.saveBasic(costResource(code).code,null,body,this.actor(req));}
-  @Patch('resources/:resource/:id') updateBasic(@Param('resource') code:string,@Param('id') id:string,@Body() body:CostRow,@Req() req:CostRequest){return this.app.saveBasic(costResource(code).code,id,body,this.actor(req));}
-  @Delete('resources/:resource/:id') remove(@Param('resource') code:string,@Param('id') id:string,@Query('expectedVersion') version:string,@Req() req:CostRequest){return this.app.remove(costResource(code).code,id,version,this.actor(req));}
-  private xlsx(res:Response,buffer:Buffer,name:string){res.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');res.setHeader('Content-Disposition',`attachment; filename="${name}"`);res.send(buffer);}
+  @Post('requests') createRequest(){return this.retired();}
+  @Post('requests/:id/judgments') addJudgment(){return this.retired();}
+  @Patch('requests/:id') updateRequest(){return this.retired();}
+  @Patch('judgments/:id') updateJudgment(){return this.retired();}
+  @Post('resources/:resource') createBasic(){return this.retired();}
+  @Patch('resources/:resource/:id') updateBasic(){return this.retired();}
+  @Delete('resources/:resource/:id') remove(){return this.retired();}
 }

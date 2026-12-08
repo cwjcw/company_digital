@@ -64,6 +64,8 @@ services:
       RD_E10_PYTHON: /usr/bin/python3
       RD_E10_READER: /app/data-operations/e10/rd_reader.py
       TPLUS_BOM_SQL_SOCKET: /app/data/tplus-bom-proxy/tplus.sock
+      KDOS_ABNORMAL_AI_WORKER_ENABLED: ${KDOS_ABNORMAL_AI_WORKER_ENABLED:-false}
+      KDOS_ABNORMAL_AI_CONSUMER_ROLE: observer
       UPLOAD_DIR: /app/data/uploads
     volumes:
       - ./data/uploads:/app/data/uploads
@@ -83,6 +85,51 @@ services:
       interval: 10s
       timeout: 5s
       retries: 12
+      start_period: 20s
+    networks:
+      - internal
+
+  abnormal-ai-worker:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+      target: abnormal-ai-worker
+      args:
+        KDOS_BUILD_SHA: ${KDOS_BUILD_SHA:-unknown}
+        KDOS_AI_READ_UID: ${KDOS_AI_READ_UID:-1001}
+        KDOS_AI_READ_GID: ${KDOS_AI_READ_GID:-1000}
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      DATABASE_HOST: postgres
+      DATABASE_PORT: 5432
+      DATABASE_NAME: ${DATABASE_NAME:?DATABASE_NAME is required}
+      DATABASE_USER: ${DATABASE_USER:?DATABASE_USER is required}
+      DATABASE_PASSWORD: ${DATABASE_PASSWORD:?DATABASE_PASSWORD is required}
+      KDOS_DEFAULT_TENANT_CODE: ${KDOS_DEFAULT_TENANT_CODE:-KAINAN}
+      KDOS_ABNORMAL_AI_CONSUMER_ROLE: worker
+      KDOS_ABNORMAL_AI_WORKER_ENABLED: ${KDOS_ABNORMAL_AI_WORKER_ENABLED:-false}
+      KDOS_AI_KEY_ROOT: /data/work/APIKEY/AI_KEY
+    volumes:
+      # Metadata and this project key only; never the complete secret directory.
+      - /data/work/APIKEY/AI_KEY/providers.yaml:/data/work/APIKEY/AI_KEY/providers.yaml:ro
+      - /data/work/APIKEY/AI_KEY/secrets/deepseek/kdos-abnormal-cost.env:/data/work/APIKEY/AI_KEY/secrets/deepseek/kdos-abnormal-cost.env:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=67108864,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: 0.75
+    mem_limit: 768m
+    pids_limit: 64
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "const f=require('fs');process.exit(Date.now()-Number(f.readFileSync('/tmp/kdos-abnormal-ai-worker-health','utf8'))<30000?0:1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
       start_period: 20s
     networks:
       - internal
@@ -108,6 +155,7 @@ services:
       KDOS_DEFAULT_TENANT_CODE: ${KDOS_DEFAULT_TENANT_CODE:-KAINAN}
       UPLOAD_DIR: /app/data/uploads
       KNOWLEDGE_CONVERSION_TIMEOUT_SECONDS: ${KNOWLEDGE_CONVERSION_TIMEOUT_SECONDS:-120}
+      KDOS_ABNORMAL_EVIDENCE_WORKER_ENABLED: ${KDOS_ABNORMAL_EVIDENCE_WORKER_ENABLED:-false}
     volumes:
       - ./data/uploads:/app/data/uploads
     # Docker embedded DNS resolves postgres; other DNS is restricted to loopback.

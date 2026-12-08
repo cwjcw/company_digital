@@ -1,3 +1,4 @@
+import { KDOS_SYSTEM_TASK_USER_ID } from '../../common/system-job-identity';
 import { RdAllocationBomService } from '../rd/rd-allocation-bom.service';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, Optional } from "@nestjs/common";
 import { Interval } from "@nestjs/schedule";
@@ -19,7 +20,7 @@ import { reconcileMonthlyBasePlans } from "./master-plan.monthly-base";
 import { MasterPlanExceptionNotificationService } from "./master-plan-exception-notification.service";
 
 import { MasterPlanSyncRunner, type SyncRunType as RunType, type SyncScope, type SyncOutcome } from "./master-plan.sync-runner";
-export const MASTER_PLAN_SYSTEM_USER_ID = "0199e000-0000-7000-8000-000000000001";
+export const MASTER_PLAN_SYSTEM_USER_ID = KDOS_SYSTEM_TASK_USER_ID;
 const LEGACY_RECOVERY_SCOPE_SENTINEL = "ffffffff-ffff-7fff-bfff-ffffffffffff";
 
 /** Inbound allocation protects plan identity, but does not prove an internal process route was initialized. */
