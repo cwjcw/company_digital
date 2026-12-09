@@ -10,7 +10,7 @@ export type RawStagingRecord = {
   deliveryDate?: string | null; statusCode?: string | null; statusLabel?: string | null;
   isCancelled?: boolean | null; isClosed?: boolean | null; isCompleted?: boolean | null;
   orderLinkStable?: boolean | null; linkRule?: string | null; rawPayload: Record<string, unknown>; contentHash: string;
-  overlapReplay?: boolean;
+  overlapReplay?: boolean; sourceActive?: boolean;
 };
 
 export type StartSyncRun = {

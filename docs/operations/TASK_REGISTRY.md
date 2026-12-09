@@ -685,3 +685,14 @@ V5.1运行记录入口：本节以上带日期的“未启用/拟用”均为当
 - 首次CLI设成功不留存，仅得到实时成功输出，技术执行条目随后按n8n自身清理；现已保留最小汇总成功/失败执行，正式验收使用后续持久success，未手改执行表。SSH成功输出仅固定状态和受限日志路径，ERP原行留在应用数据库，不送入n8n执行输出。
 - 回滚仅关闭新日程/消费flag并保留业务/事实/历史/审计；不停止或迁移既有任务。旧业务写保护的回退条件见旧历史docskill，不恢复备份覆盖新增业务。
 - 证据：`outputs/CODEX_PROGRESS.md`、`outputs/ABNORMAL_EXPENSE_V51_FINAL_REPORT.md`及`outputs/logs/2026-12-08/abnormal-cost-v51/`。已登录生产页面验收当前受admin初始密码失效影响，已请求服务器安全凭据/会话；匿名深链、实际新鲜IAM/Query、来源/后台/私有文件保全已核验。不把该范围标记为已验收。
+
+
+## ERP-001 / ERP-005 E10生产入库扩展（2026-12-09，合同与运行证据入口）
+
+- 范围：原e10-main新增inbound_detail及一次性独立bootstrap/有界轮转核对；原finished-goods-inbound-v1增加E10事实，不新建业务表/投影消费者/日程。
+- 实时盘点：2026-12-09 23:10系统和user Timer、cron数量、Docker摘要已读取；原3采集Timer每30分钟、原3投影Timer05/35分均enabled，E10 23:00成功。n8n SQLite只读确认26定义/21active；科加cfxCKnLl0YqRZYDj仍激活并调用sync-kejia-orders.sh，既有异常费用订单采集单独保留。未新增/停用/迁移任何入口。
+- 仓库定义增量：新Timer/cron/n8n/消费者0；服务器启用逻辑任务增量0。现有ERP相关6个user Timer和上述既有n8n调用关系保持，n8n全量26/21不是KDOS ERP任务总数。
+- 运行身份：原同步API key/受保护Application批次命令，源连接basic_code.MSSQLDatabase只读、READ COMMITTED；租户/系统/账套/表/源ID幂等。原flock与run持久游标防并发；独立补跑亦必须持相同/tmp/kdos-erp-order-sync-e10-main.lock。
+- 新流开关KDOS_E10_INBOUND_ENABLED默认false，防止工作区脚本早于API发布运行；严格迁移/API部署后手工inbound补跑，仅新增流2026-01-01起历史，然后既有消费者排空并对账，最后启用原入口新增流。实际新增流启用时刻、最近运行/水位、备份与发布SHA统一记录在本机受限验收报告，不从代码存在推断运行PASS。
+- 增量：联合头/行/关联/流水修改时间＋UUID、2分钟重叠；每轮至多2000既有身份重读，覆盖无CT子表/引用删除，约ceil(有效及保留来源行/2000)×30分钟完成一轮；上轮完成时间存e10_inbound_reconcile.cursor_after.cycleCompletedAt。失败不推进对应批次水位，不将失败扫描当删除；失败/恢复沿原运行审计及现有告警，不新增收件人/业务消息。
+- 补偿/回滚：保留bootstrap snapshotAt/complete及页游标，修复后按原锁/原命令续传；关闭新增流开关，部署上版应用，保留原始/事件/正式ID，不回退覆盖数据库或重置T+任务。负责人沿用ERP-001/005运行维护。上线证据及最终状态入口：`outputs/KDOS_E10_FINISHED_GOODS_INBOUND_ACCEPTANCE.md`（本机受限，含真实ERP统计，不提交Git）。

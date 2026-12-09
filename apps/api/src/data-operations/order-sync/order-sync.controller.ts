@@ -13,15 +13,29 @@ const assertImport = (req: UserRequest) => {
   if (!(permissions.includes("*") || permissions.includes("erp-order-staging:*:import") || permissions.includes("customer-data-import:*:import") || permissions.includes("tplus-sales-orders:*:import"))) throw new ForbiddenException("没有ERP staging同步权限");
 };
 
+const assertE10InboundIntegration=(req:UserRequest)=>{
+  assertImport(req);
+  if(req.user.isSystemAdmin===true)return;
+  const permissions=req.user.permissions??[];
+  if(!req.user.apiKeyId||!(permissions.includes('*')||permissions.includes('erp-order-staging:*:import')))
+    throw new ForbiddenException('E10入库原始证据仅供已授权ERP集成或系统管理员访问');
+};
+
 @ApiTags("ERP订单staging同步") @ApiBearerAuth() @UseGuards(AuthGuard)
 @Controller("data-operations/order-sync")
 export class OrderSyncController {
   constructor(private readonly application: OrderSyncApplicationService, private readonly repository: OrderSyncRepository) {}
+  @Get("e10-inbound/checkpoints") e10InboundCheckpoints(@Req() req:UserRequest) { assertE10InboundIntegration(req);return this.application.e10InboundCheckpoints(); }
+  @Post("e10-inbound/reconciliation-page") e10InboundReconciliationPage(@Body() body:{after:string},@Req() req:UserRequest) {
+    assertE10InboundIntegration(req);return this.application.e10InboundReconciliationPage(body?.after);
+  }
   @Get("sources") state(@Req() req: UserRequest) { assertImport(req); return this.repository.state(); }
   @Get("sources/:sourceKey/running-run") runningRun(@Param("sourceKey") sourceKey: string, @Req() req: UserRequest) { assertImport(req); return this.repository.latestRunningRun(sourceKey); }
   @Get("sources/:sourceKey") sourceState(@Param("sourceKey") sourceKey: string, @Req() req: UserRequest) { assertImport(req); return this.repository.state(sourceKey); }
   @Post("runs") start(@Body() body: StartSyncRun, @Req() req: UserRequest) { assertImport(req); return this.application.start(body, actor(req)); }
-  @Post("batches") commit(@Body() body: CommitSyncBatch, @Req() req: UserRequest) { assertImport(req); return this.application.commit(body, actor(req)); }
+  @Post("batches") commit(@Body() body: CommitSyncBatch, @Req() req: UserRequest) { assertImport(req);
+    if(Array.isArray(body?.records)&&body.records.some(row=>row?.sourceSystem==='E10'&&row?.recordType==='INBOUND_LINE'))assertE10InboundIntegration(req);
+    return this.application.commit(body, actor(req)); }
   @Post("runs/:runId/complete") complete(@Param("runId") runId: string, @Body() body: { sourceKey: string; metrics?: unknown }, @Req() req: UserRequest) { assertImport(req); return this.application.complete(runId, body.sourceKey, body.metrics, actor(req)); }
   @Post("runs/:runId/fail") fail(@Param("runId") runId:string,@Body() body:{sourceKey:string;errorMessage:string;retryCount:number;nextExpectedAt?:string|null},@Req() req:UserRequest) { assertImport(req); return this.application.fail(runId,body.sourceKey,body.errorMessage,body.retryCount,actor(req),body.nextExpectedAt); }
   @Get("report") report(@Req() req:UserRequest) { assertImport(req); return this.repository.report(); }

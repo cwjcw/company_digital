@@ -25,6 +25,35 @@ export class OrderSyncRepository {
     });
   }
 
+  /** E10-only technical recovery state; no ERP payload is exposed to table APIs. */
+  async e10InboundCheckpoints() {
+    return this.dataSource.transaction(async manager => {
+      await this.scope(manager);
+      const rows=await manager.query(`SELECT DISTINCT ON(b.stream) b.stream,b.cursor_after
+        FROM erp_sync_batches b JOIN erp_sync_sources s ON s.tenant_id=b.tenant_id AND s.id=b.source_id
+        WHERE b.tenant_id=$1 AND s.source_key='e10-main' AND s.source_system='E10'
+          AND b.stream IN ('e10_inbound_bootstrap','e10_inbound_reconcile') AND b.status='COMMITTED'
+        ORDER BY b.stream,b.created_at DESC,b.id DESC`,[tenant()]);
+      return Object.fromEntries(rows.map((row:any)=>[row.stream,row.cursor_after]));
+    });
+  }
+
+  async e10InboundReconciliationPage(after:string) {
+    return this.dataSource.transaction(async manager => {
+      await this.scope(manager);
+      const rows=await manager.query(`SELECT r.* FROM erp_staging_raw_records r
+        JOIN erp_sync_sources s ON s.tenant_id=r.tenant_id AND s.source_system=r.source_system AND s.source_database=r.source_database
+        WHERE r.tenant_id=$1 AND s.source_key='e10-main' AND r.source_system='E10'
+          AND r.source_table='MO_RECEIPT_D' AND r.record_type='INBOUND_LINE'
+          AND r.source_id>$2 ORDER BY r.source_id LIMIT 1000`,[tenant(),after]);
+      return rows.map((r:any)=>({sourceSystem:r.source_system,sourceDatabase:r.source_database,sourceTable:r.source_table,sourceId:r.source_id,
+        recordType:r.record_type,sourceActive:r.source_active,sourceOrderId:r.source_order_id,sourceOrderLineId:r.source_order_line_id,orderNumber:r.order_number,
+        businessDate:r.business_date,modifiedAt:r.modified_at,customerCode:r.customer_code,customerName:r.customer_name,
+        itemCode:r.item_code,itemName:r.item_name,quantity:r.quantity,statusCode:r.status_code,isCancelled:r.is_cancelled,
+        orderLinkStable:r.order_link_stable,linkRule:r.link_rule,rawPayload:r.raw_payload,contentHash:r.content_hash}));
+    });
+  }
+
   async latestRunningRun(sourceKey: string) {
     return this.dataSource.transaction(async (manager) => {
       await this.scope(manager);
@@ -72,6 +101,8 @@ export class OrderSyncRepository {
       if (!runRows[0]) throw new Error("同步运行不存在或已经结束");
       const unique = new Map<string, (typeof input.records)[number]>();
       for (const row of input.records) unique.set(`${row.sourceSystem}\u0000${row.sourceDatabase}\u0000${row.sourceTable}\u0000${row.sourceId}`, row);
+      if(input.records.some(row=>row.sourceSystem!==source.source_system||row.sourceDatabase!==source.source_database))
+        throw new Error('批次来源身份与同步来源不一致');
       const trueDuplicateCount = input.records.length - unique.size;
       const rows = [...unique.values()].map((row) => ({ ...row, tenantId: tenant(), actorId: actor.userId, actorName: actor.displayName }));
       let inserted = 0; let updated = 0;
@@ -83,14 +114,14 @@ export class OrderSyncRepository {
             "customerCode" varchar,"customerName" varchar,"itemCode" varchar,"itemName" varchar,"quantity" numeric,
             "deliveredQuantity" numeric,"outstandingQuantity" numeric,"deliveryDate" date,"statusCode" varchar,"statusLabel" varchar,
             "isCancelled" boolean,"isClosed" boolean,"isCompleted" boolean,"orderLinkStable" boolean,"linkRule" varchar,
-            "rawPayload" jsonb,"contentHash" varchar,"actorId" uuid,"actorName" varchar)
+            "rawPayload" jsonb,"contentHash" varchar,"actorId" uuid,"actorName" varchar,"sourceActive" boolean)
         ), upserted AS (INSERT INTO erp_staging_raw_records(
           tenant_id,source_system,source_database,source_table,source_id,record_type,source_order_id,source_order_line_id,order_number,
           business_date,modified_at,customer_code,customer_name,item_code,item_name,quantity,delivered_quantity,outstanding_quantity,
-          delivery_date,status_code,status_label,is_cancelled,is_closed,is_completed,order_link_stable,link_rule,raw_payload,content_hash,created_by,updated_by)
+          delivery_date,status_code,status_label,is_cancelled,is_closed,is_completed,order_link_stable,link_rule,raw_payload,content_hash,created_by,updated_by,source_active)
         SELECT "tenantId","sourceSystem","sourceDatabase","sourceTable","sourceId","recordType","sourceOrderId","sourceOrderLineId","orderNumber",
           "businessDate","modifiedAt","customerCode","customerName","itemCode","itemName","quantity","deliveredQuantity","outstandingQuantity",
-          "deliveryDate","statusCode","statusLabel","isCancelled","isClosed","isCompleted","orderLinkStable","linkRule","rawPayload","contentHash","actorId","actorName" FROM payload
+          "deliveryDate","statusCode","statusLabel","isCancelled","isClosed","isCompleted","orderLinkStable","linkRule","rawPayload","contentHash","actorId","actorName",COALESCE("sourceActive",true) FROM payload
         ON CONFLICT(tenant_id,source_system,source_database,source_table,source_id) DO UPDATE SET
           record_type=EXCLUDED.record_type,source_order_id=EXCLUDED.source_order_id,source_order_line_id=EXCLUDED.source_order_line_id,
           order_number=EXCLUDED.order_number,business_date=EXCLUDED.business_date,modified_at=EXCLUDED.modified_at,
@@ -98,9 +129,9 @@ export class OrderSyncRepository {
           quantity=EXCLUDED.quantity,delivered_quantity=EXCLUDED.delivered_quantity,outstanding_quantity=EXCLUDED.outstanding_quantity,
           delivery_date=EXCLUDED.delivery_date,status_code=EXCLUDED.status_code,status_label=EXCLUDED.status_label,is_cancelled=EXCLUDED.is_cancelled,
           is_closed=EXCLUDED.is_closed,is_completed=EXCLUDED.is_completed,order_link_stable=EXCLUDED.order_link_stable,link_rule=EXCLUDED.link_rule,
-          raw_payload=EXCLUDED.raw_payload,content_hash=EXCLUDED.content_hash,source_active=true,
+          raw_payload=EXCLUDED.raw_payload,content_hash=EXCLUDED.content_hash,source_active=EXCLUDED.source_active,
           version=erp_staging_raw_records.version+1,updated_by=EXCLUDED.updated_by,updated_at=now()
-        WHERE erp_staging_raw_records.content_hash<>EXCLUDED.content_hash
+        WHERE erp_staging_raw_records.content_hash<>EXCLUDED.content_hash OR erp_staging_raw_records.source_active IS DISTINCT FROM EXCLUDED.source_active
         RETURNING id,tenant_id,source_system,source_database,source_table,source_id,record_type,version,content_hash,modified_at,(xmax=0) AS inserted
         ), outboxed AS (
           INSERT INTO erp_change_events(tenant_id,raw_record_id,source_system,source_database,source_table,source_id,record_type,operation,record_version,content_hash,source_modified_at)

@@ -80,3 +80,6 @@ pnpm verify:release
 
 
 2026-12-08 V5.1发布候选全量验证通过：lint/typecheck、Contracts15文件61项、API197套1665项、Web90文件711项、ERP Node3项/Python82项、隔离PG原8套147项及扩展20套352项、workspace build、diff检查。常规API28套505项条件skip，均在后续隔离PG的8+20套实际执行，共28套499项，不把skip加为通过。实际编译V5.1六项白名单迁移首次6项/重复0项通过；含旧只读保护及调度失败回调事务/并发去重。独立Chrome12场景通过，全部合成HTTP，不向生产写测试单或发测试业务通知。发布preflight、生产迁移与上线结果另按运行证据登记，不由本段推断。验证入口仍为verify.sh，新增n8n离线4项已纳入full。
+
+
+2026-12-09 E10入库扩展：新增`e10-inbound.postgres.spec.ts`使用原ABNORMAL_V51_TEST_PG_SOCKET隔离实例、唯一schema，真实执行staging/event/正式投影、精度/租户复合外键、重放/撤销/失效/恢复及三账套隔离。扩展runner登记由20增为21套，强制发现且实际通过；额外Python测试由原order-sync的test*.py自动纳入full，不读取ERP/.env。最新执行结果以任务日志为准，登记测试不表示已通过或已上线。

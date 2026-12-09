@@ -220,6 +220,12 @@ export class FormalProjectionRepository {
   }
 
   private async applyInbound(manager: EntityManager, records: ProjectionRecord[], actor: SyncActor) {
+    await manager.query("SELECT set_config('app.erp_inbound_projection','on',true)");
+    const conflicts=await manager.query(`SELECT 1 FROM finished_goods_inbound f JOIN jsonb_to_recordset($1::jsonb)
+      AS r("sourceSystem" text,"sourceDatabase" text,"sourceId" text) ON f.source_system=r."sourceSystem"
+      AND f.source_database=r."sourceDatabase" AND f.source_key=r."sourceId"
+      WHERE r."sourceSystem"='E10' AND f.tenant_id IS NOT NULL AND f.tenant_id<>$2 LIMIT 1`,[JSON.stringify(records),tenant()]);
+    if(conflicts.length)throw new Error('E10入库正式身份已属于其他租户');
     const result = await manager.query(`WITH requested AS (
       SELECT DISTINCT "sourceSystem" source_system,"sourceDatabase" source_database,"sourceTable" source_table,"sourceId" source_id
       FROM jsonb_to_recordset($1::jsonb) AS row("sourceSystem" varchar,"sourceDatabase" varchar,"sourceTable" varchar,"sourceId" varchar)
@@ -231,17 +237,37 @@ export class FormalProjectionRepository {
       LEFT JOIN finished_goods_inbound existing ON existing.source_system=r.source_system AND existing.source_database=r.source_database AND existing.source_key=r.source_id
       WHERE r.record_type='INBOUND_LINE' AND r.item_code IS NOT NULL
     ), upserted AS (
-      INSERT INTO finished_goods_inbound(source_system,source_database,source_key,category_number,sales_order_number,document_full_name,document_date,inbound_date,
-        document_number,business_type,warehouse_code,warehouse,inbound_category,inventory_code,inventory_name,relation_info,received_quantity,category,created_by,updated_by)
-      SELECT source_system,source_database,source_id,source_system,order_number,source_system||'入库单',business_date,business_date,
+      INSERT INTO finished_goods_inbound(id,source_system,source_database,source_key,category_number,sales_order_number,document_full_name,document_date,inbound_date,
+        document_number,business_type,warehouse_code,warehouse,inbound_category,inventory_code,inventory_name,relation_info,received_quantity,category,created_by,updated_by,unit,work_order_number,line_number,remark,tenant_id,staging_record_id)
+      SELECT uuidv7(),source_system,source_database,source_id,source_system,order_number,COALESCE(NULLIF(raw_payload->>'document_name',''),source_system||'入库单'),business_date,business_date,
         COALESCE(existing_document_number,NULLIF(raw_payload->>'document_number',''),source_table||'-'||source_id),source_system||'入库',
         existing_warehouse_code,existing_warehouse,'ERP入库',item_code,item_name,
-        COALESCE(existing_relation_info,source_database||'|'||source_table||'|'||source_id),quantity,source_system||'入库',$3::uuid,$4
+        COALESCE(existing_relation_info,source_database||'|'||source_table||'|'||source_id),
+        CASE WHEN source_system='E10' AND (NOT source_active OR COALESCE(is_cancelled,false) OR status_code IS DISTINCT FROM 'Y') THEN 0 ELSE quantity END,
+        source_system||'入库',$3::uuid,$4,
+        CASE WHEN source_system='E10' THEN raw_payload->>'unit' END,
+        CASE WHEN source_system='E10' THEN raw_payload->>'manufacturing_order_code' END,
+        CASE WHEN source_system='E10' THEN NULLIF(raw_payload->>'line_number','')::integer END,
+        CASE WHEN source_system='E10' AND (NOT source_active OR status_code IS DISTINCT FROM 'Y') THEN '来源失效或有效入库未核实' END,
+        CASE WHEN source_system='E10' THEN tenant_id END,CASE WHEN source_system='E10' THEN id END
       FROM source_rows
       ON CONFLICT(source_system,source_database,source_key) WHERE source_key IS NOT NULL DO UPDATE SET
         sales_order_number=EXCLUDED.sales_order_number,document_date=EXCLUDED.document_date,inbound_date=EXCLUDED.inbound_date,
         inventory_code=EXCLUDED.inventory_code,inventory_name=EXCLUDED.inventory_name,received_quantity=EXCLUDED.received_quantity,
-        version=finished_goods_inbound.version+1,updated_at=now(),updated_by=$4 RETURNING id
+        tenant_id=CASE WHEN EXCLUDED.source_system='E10' THEN EXCLUDED.tenant_id ELSE finished_goods_inbound.tenant_id END,
+        staging_record_id=CASE WHEN EXCLUDED.source_system='E10' THEN EXCLUDED.staging_record_id ELSE finished_goods_inbound.staging_record_id END,
+        unit=CASE WHEN EXCLUDED.source_system='E10' THEN EXCLUDED.unit ELSE finished_goods_inbound.unit END,
+        work_order_number=CASE WHEN EXCLUDED.source_system='E10' THEN EXCLUDED.work_order_number ELSE finished_goods_inbound.work_order_number END,
+        line_number=CASE WHEN EXCLUDED.source_system='E10' THEN EXCLUDED.line_number ELSE finished_goods_inbound.line_number END,
+        remark=CASE WHEN EXCLUDED.source_system='E10' THEN EXCLUDED.remark ELSE finished_goods_inbound.remark END,
+        version=finished_goods_inbound.version+1,updated_at=now(),updated_by=$4
+      WHERE EXCLUDED.source_system<>'E10' OR
+        (finished_goods_inbound.sales_order_number,finished_goods_inbound.document_date,finished_goods_inbound.inventory_code,
+         finished_goods_inbound.inventory_name,finished_goods_inbound.received_quantity,finished_goods_inbound.unit,
+         finished_goods_inbound.work_order_number,finished_goods_inbound.line_number,finished_goods_inbound.remark,finished_goods_inbound.tenant_id,finished_goods_inbound.staging_record_id)
+        IS DISTINCT FROM
+        (EXCLUDED.sales_order_number,EXCLUDED.document_date,EXCLUDED.inventory_code,EXCLUDED.inventory_name,EXCLUDED.received_quantity,
+         EXCLUDED.unit,EXCLUDED.work_order_number,EXCLUDED.line_number,EXCLUDED.remark,EXCLUDED.tenant_id,EXCLUDED.staging_record_id) RETURNING id
     ) SELECT count(*)::integer count FROM upserted`, [JSON.stringify(records),tenant(),actor.userId,actor.displayName]);
     return { inboundRows:Number(result[0]?.count??0) };
   }

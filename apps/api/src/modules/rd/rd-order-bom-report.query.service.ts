@@ -537,7 +537,25 @@ export class RdOrderBomReportQueryService {
       // order/items supplied here. Prevent catastrophic nested-loop joins between
       // that under-estimated target set and the equally sized origin/demand sets.
       await manager.query('SET LOCAL enable_nestloop = off');
-      return manager.query(`WITH targets AS (
+      return manager.query(`WITH e10_coverage AS MATERIALIZED (
+          SELECT s.source_system,s.source_database FROM erp_sync_sources s
+          JOIN erp_projection_consumers consumer ON consumer.tenant_id=s.tenant_id AND consumer.consumer_key='finished-goods-inbound-v1'
+            AND consumer.enabled AND consumer.status='IDLE' AND consumer.lease_token IS NULL
+          JOIN LATERAL(SELECT b.created_at FROM erp_sync_batches b
+            WHERE b.tenant_id=s.tenant_id AND b.source_id=s.id AND b.stream='e10_inbound_bootstrap'
+              AND b.status='COMMITTED' AND b.cursor_after->>'complete'='true'
+            ORDER BY b.created_at DESC,b.id DESC LIMIT 1) bootstrap ON true
+          WHERE s.tenant_id=$1 AND s.source_key='e10-main' AND s.status='ACTIVE'
+            AND NOT EXISTS(SELECT 1 FROM erp_change_events event WHERE event.tenant_id=s.tenant_id
+              AND event.source_system=s.source_system AND event.source_database=s.source_database AND event.record_type='INBOUND_LINE'
+              AND (event.created_at>COALESCE(consumer.last_event_created_at,'epoch'::timestamptz)
+                OR (event.created_at=COALESCE(consumer.last_event_created_at,'epoch'::timestamptz)
+                  AND event.id>COALESCE(consumer.last_event_id,'00000000-0000-0000-0000-000000000000'::uuid))))
+            AND NOT EXISTS(SELECT 1 FROM erp_sync_runs active WHERE active.tenant_id=s.tenant_id AND active.source_id=s.id AND active.status='RUNNING')
+            AND EXISTS(SELECT 1 FROM erp_sync_runs verified WHERE verified.tenant_id=s.tenant_id AND verified.source_id=s.id
+              AND verified.status='COMPLETED' AND verified.completed_at>=bootstrap.created_at
+              AND verified.metrics->'streams'->'inbound_detail'->>'status'='COMPLETED')
+        ), targets AS (
           SELECT DISTINCT input.order_number,input.item_code FROM jsonb_to_recordset($2::jsonb) input(order_number text,item_code text)
         ), demand AS (
           SELECT a.order_number,a.item_code,SUM(a.allocated_quantity)::numeric demand
@@ -562,13 +580,20 @@ export class RdOrderBomReportQueryService {
         ), receipts AS (
           SELECT o.order_number,o.item_code,SUM(COALESCE(i.quantity,0))::numeric received
           FROM origin_counts o JOIN LATERAL (
-            SELECT i.quantity
+            SELECT f.received_quantity quantity
             FROM erp_staging_raw_records i
+            JOIN finished_goods_inbound f ON f.source_system=i.source_system AND f.source_database=i.source_database AND f.source_key=i.source_id
+              AND f.inventory_code=i.item_code AND f.received_quantity=i.quantity
             WHERE i.tenant_id=$1 AND i.source_system=o.source_system AND i.source_database=o.source_database
               AND i.record_type='INBOUND_LINE' AND i.source_active AND i.order_link_stable
               AND i.source_order_id=o.source_order_id AND i.item_code=o.item_code
               AND COALESCE(i.is_cancelled,false)=false
-              AND (i.source_system<>'T+' OR i.status_code='189')
+              AND ((i.source_system='T+' AND i.status_code='189') OR
+                (i.source_system='E10' AND f.tenant_id=i.tenant_id AND f.staging_record_id=i.id
+                  AND i.status_code='Y' AND i.source_table='MO_RECEIPT_D'
+                  AND EXISTS(SELECT 1 FROM e10_coverage coverage WHERE coverage.source_system=i.source_system AND coverage.source_database=i.source_database)
+                  AND i.raw_payload->>'coverage_start'='2026-01-01'
+                  AND i.raw_payload->>'source_order_date'>='2026-01-01'))
           ) i ON true
           GROUP BY o.order_number,o.item_code
         )

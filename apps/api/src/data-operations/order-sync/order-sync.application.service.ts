@@ -24,6 +24,13 @@ export class OrderSyncApplicationService {
     if(actor.source!=='SYSTEM'&&((typeof key==='string'&&(key.startsWith('sales-delivery-')||key.startsWith('sales-deliveries-')))||records.some(row=>row&&typeof row==='object'&&(row.recordType==='SALES_DELIVERY_LINE'||['SALES_DELIVERY_D','SALES_RETURN_D','SA_SaleDelivery_b'].includes(row.sourceTable)))))throw new ForbiddenException('统一销货只能由可信服务命令核验和发布，不能通过普通客户端写入或确认完整性');
   }
 
+  e10InboundCheckpoints() { return this.repository.e10InboundCheckpoints(); }
+  e10InboundReconciliationPage(after:unknown) {
+    if(typeof after!=='string'||(after!==''&&!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(after)))
+      throw new BadRequestException('E10入库核对游标无效');
+    return this.repository.e10InboundReconciliationPage(after);
+  }
+
   start(input: StartSyncRun, actor: SyncActor) {
     this.internalSales(actor,input?.sourceKey??'');
     if (!input?.sourceKey || !input.sourceSystem || !input.sourceDatabase || !input.sourceAccountName) throw new BadRequestException("来源配置不完整");
@@ -38,6 +45,8 @@ export class OrderSyncApplicationService {
     if (input.batchFull !== (input.records.length === 1000)) throw new BadRequestException("batchFull必须与实际记录数一致");
     for (const row of input.records) {
       if (!row.sourceSystem || !row.sourceDatabase || !row.sourceTable || !row.sourceId || !row.contentHash) throw new BadRequestException("记录缺少来源幂等字段");
+      if(row.sourceActive!==undefined&&(typeof row.sourceActive!=='boolean'||row.sourceSystem!=='E10'||row.sourceTable!=='MO_RECEIPT_D'||row.recordType!=='INBOUND_LINE'))
+        throw new BadRequestException('来源失效标记只支持已核验E10入库事实');
       if (row.sourceTable !== input.sourceTable) throw new BadRequestException("批次中混入其他来源表");
     }
     if (input.phase === "INCREMENTAL" && input.records.length) {

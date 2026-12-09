@@ -77,7 +77,7 @@ export KDOS_DEFAULT_TENANT_CODE=KAINAN
 node -e 'const {Client}=require("pg");(async()=>{const c=new Client({host:process.env.DATABASE_HOST,port:+process.env.DATABASE_PORT,user:process.env.DATABASE_USER,password:process.env.DATABASE_PASSWORD,database:"postgres"});await c.connect();await c.query("CREATE DATABASE kdos_mps_integration");await c.query("CREATE DATABASE monthly_base_test");await c.end()})().catch(e=>{console.error(e);process.exit(1)})'
 node scripts/prepare-postgres-integration.mjs
 
-echo "Running the 20 PostgreSQL integration suites (including abnormal expense V5.1)."
+echo "Running the 21 PostgreSQL integration suites (including abnormal expense V5.1)."
 env -u DATABASE_URL \
   KDOS_POSTGRES_INTEGRATION=true \
   KDOS_SYNC_RELIABILITY_TEST_SOCKET="$ROOT/test/mps_sync_reliability/pg_socket" \
@@ -104,6 +104,7 @@ env -u DATABASE_URL \
     src/modules/abnormal-responsibility/responsibility-history.postgres.spec.ts \
     src/modules/extra-logistics/abnormal-expense-foundation.postgres.spec.ts \
     src/data-operations/order-sync/sales-delivery-sync.postgres.spec.ts \
+    src/data-operations/order-sync/e10-inbound.postgres.spec.ts \
     src/modules/marketing/logistics.postgres.spec.ts \
     src/modules/rd/plm-progress.postgres.spec.ts \
     src/modules/rd/rd-allocation-bom.postgres.spec.ts \
@@ -121,7 +122,7 @@ const expected = [
   'master-plan.shipping-window.postgres.spec.ts', 'master-plan.allocation-division-transfer.postgres.spec.ts',
   'master-plan.dashboard-gaps.postgres.spec.ts', 'master-plan.order-progress.postgres.spec.ts',
   'supervision.task-creation.postgres.spec.ts', 'supervision.delete.postgres.spec.ts',
-  'responsibility-history.postgres.spec.ts', 'abnormal-expense-foundation.postgres.spec.ts', 'sales-delivery-sync.postgres.spec.ts',
+  'responsibility-history.postgres.spec.ts', 'abnormal-expense-foundation.postgres.spec.ts', 'sales-delivery-sync.postgres.spec.ts', 'e10-inbound.postgres.spec.ts',
   'abnormal-cost.postgres.spec.ts', 'logistics.postgres.spec.ts', 'plm-progress.postgres.spec.ts',
   'rd-allocation-bom.postgres.spec.ts', 'tplus-bom-sync.postgres.spec.ts',
   'rd-bom-master-index-sync.postgres.spec.ts', 'equipment-register-edit.postgres.spec.ts',

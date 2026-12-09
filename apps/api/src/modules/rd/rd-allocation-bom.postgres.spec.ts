@@ -54,6 +54,12 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
     CREATE TABLE users(id uuid PRIMARY KEY);
     CREATE TABLE idempotency_keys(key varchar PRIMARY KEY,request_hash varchar NOT NULL,response_json jsonb NOT NULL);
     CREATE TABLE erp_staging_raw_records(id uuid PRIMARY KEY DEFAULT uuidv7(),tenant_id varchar NOT NULL,source_system varchar NOT NULL,source_database varchar NOT NULL,source_table varchar NOT NULL,source_id varchar NOT NULL,record_type varchar NOT NULL,source_order_id varchar,source_order_line_id varchar,order_number varchar,item_code varchar,quantity numeric,status_code varchar,order_link_stable boolean,is_cancelled boolean,is_closed boolean,is_completed boolean,source_active boolean NOT NULL DEFAULT true,raw_payload jsonb NOT NULL,content_hash varchar NOT NULL);
+    CREATE TABLE erp_projection_consumers(tenant_id text,consumer_key text,enabled boolean,status text,lease_token uuid,last_event_created_at timestamptz,last_event_id uuid);
+    CREATE TABLE erp_change_events(id uuid PRIMARY KEY DEFAULT uuidv7(),tenant_id text,source_system text,source_database text,record_type text,created_at timestamptz DEFAULT now());
+    CREATE TABLE erp_sync_sources(id uuid PRIMARY KEY,tenant_id text,source_key text,source_system text,source_database text,status text);
+    CREATE TABLE erp_sync_runs(id uuid PRIMARY KEY,tenant_id text,source_id uuid,status text,completed_at timestamptz,metrics jsonb);
+    CREATE TABLE erp_sync_batches(id uuid PRIMARY KEY DEFAULT uuidv7(),tenant_id text,source_id uuid,stream text,status text,cursor_after jsonb,created_at timestamptz DEFAULT now());
+    CREATE TABLE finished_goods_inbound(source_system text,source_database text,source_key text,inventory_code text,received_quantity numeric,tenant_id text,staging_record_id uuid);
     CREATE TABLE organization_units(id uuid PRIMARY KEY,name text);`);
   for(const id of [historical,unknown,late])await db.query(`INSERT INTO mps_order_allocations(id,tenant_id,division_id,order_number,item_code,order_date,order_status,created_at) VALUES($1,$2,$3,'OLD','OLD-Y','2026-11-20','已审核','2026-11-20T05:00:00Z')`,[id,tenant,division]);
   await db.query(`INSERT INTO audit_logs(tenant_id,resource,record_id,action,after_json)VALUES($1,'mps-order-allocations',$2,'mps-order-allocations.import_created',$3::jsonb)`,[tenant,historical,JSON.stringify({divisionId:division})]);
@@ -194,6 +200,7 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
     VALUES($1,'T+','synthetic','ORDER_LINE',$2,'ORDER_LINE','SOURCE-Y','LINE-Y','SAME-ORDER','VIEW-Y',1,'189',true,'{}','hash-y'),
           ($1,'T+','synthetic','INBOUND_LINE',$3,'INBOUND_LINE','SOURCE-Y','LINE-Y','SAME-ORDER','VIEW-Y',1,'189',true,'{}','hash-y-in'),
           ($1,'T+','synthetic','ORDER_LINE',$4,'ORDER_LINE','SOURCE-N','LINE-N','SAME-ORDER','VIEW-N',1,'189',true,'{}','hash-n')`,[tenant,...originIds]);
+  await db.query(`INSERT INTO finished_goods_inbound(source_system,source_database,source_key,inventory_code,received_quantity) VALUES('T+','synthetic',$1,'VIEW-Y',1)`,[originIds[1]]);
   const registry=new TableFilterRegistry(),reports=new RdOrderBomReportQueryService(db,registry,{} as never,{read:async()=>({enabled:true,match:createUnifiedBomMatcher([],true),syncText:'synthetic',warning:null})} as never);reports.onModuleInit();
   const controller=new TableFilterController(new FieldCandidateService(db),registry,{} as never,db),printing=new TablePrintService(registry,db);
   const permissions=['read','update','export','batch_print'].map(action=>`rd-order-bom-report:*:${action}`).concat(tablePermissionFieldsFor('rd-order-bom-report').map(f=>`rd-order-bom-report:${f.key}:read`),['rd-order-bom-report:rdExpectedDate:update']);
@@ -224,7 +231,49 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
   }finally{
    if(previous===undefined)delete runtimeEnv.KDOS_DEFAULT_TENANT_CODE;else runtimeEnv.KDOS_DEFAULT_TENANT_CODE=previous;
    await db.query('DELETE FROM rd_allocation_bom_history WHERE tenant_id=$1 AND allocation_id=ANY($2::uuid[])',[tenant,ids]);await db.query('DELETE FROM rd_allocation_bom_state WHERE tenant_id=$1 AND allocation_id=ANY($2::uuid[])',[tenant,ids]);await db.query('DELETE FROM mps_order_allocations WHERE tenant_id=$1 AND id=ANY($2::uuid[])',[tenant,ids]);
+   await db.query('DELETE FROM finished_goods_inbound WHERE source_key=ANY($1::text[])',[originIds]);
    await db.query('DELETE FROM erp_staging_raw_records WHERE tenant_id=$1 AND source_id=ANY($2::text[])',[tenant,originIds]);
+  }
+ });
+ it('counts E10 only with projected tenant lineage, approval, unique origin and historical coverage; returns reverse completion',async()=>{
+  const ids=[await add('E10-FACT'),await add('E10-FACT')],origin=randomUUID(),receipt=randomUUID(),negative=randomUUID(),syncSource=randomUUID(),syncRun=randomUUID();
+  const registry=new TableFilterRegistry(),reports=new RdOrderBomReportQueryService(db,registry,{} as never,{read:async()=>({enabled:true,match:createUnifiedBomMatcher([],true),syncText:'synthetic',warning:null})} as never);reports.onModuleInit();
+  const controller=new TableFilterController(new FieldCandidateService(db),registry,{} as never,db);
+  const actor:any={tenantId:tenant,userId:randomUUID(),permissions:['*'],isSystemAdmin:true};
+  const query=(preset:string)=>({resource:'rd-order-bom-report',search:'E10-FACT',context:JSON.stringify({view:'detail',detailView:preset}),page:'1',pageSize:'50'});
+  const count=async(preset:string)=>(await controller.rows(query(preset),{user:{...actor,sub:actor.userId}} as never)).total;
+  try{
+   await db.query('UPDATE mps_order_allocations SET allocated_quantity=1 WHERE id=ANY($1::uuid[])',[ids]);
+   await db.query(`INSERT INTO erp_staging_raw_records(tenant_id,source_system,source_database,source_table,source_id,record_type,source_order_id,order_number,item_code,quantity,status_code,order_link_stable,raw_payload,content_hash)
+     VALUES($1,'E10','SYNTHETIC','ORDER_LINE',$2,'ORDER_LINE','ORDER-E10','SAME-ORDER','E10-FACT',2,'Y',true,'{}','origin'),
+       ($1,'E10','SYNTHETIC','MO_RECEIPT_D',$3,'INBOUND_LINE','ORDER-E10','SAME-ORDER','E10-FACT',2,'Y',true,'{"coverage_start":"2026-01-01","source_order_date":"2026-01-01"}','receipt')`,[tenant,origin,receipt]);
+   expect(await count('completed')).toBe(0); // unprojected facts cannot claim completion
+   await db.query(`INSERT INTO finished_goods_inbound SELECT 'E10','SYNTHETIC',source_id,item_code,quantity,tenant_id,id FROM erp_staging_raw_records WHERE source_id=$1`,[receipt]);
+   expect(await count('completed')).toBe(0); // initialized coverage is required independently of a positive receipt
+   await db.query(`INSERT INTO erp_projection_consumers(tenant_id,consumer_key,enabled,status) VALUES($1,'finished-goods-inbound-v1',true,'IDLE')`,[tenant]);
+   await db.query(`INSERT INTO erp_sync_sources VALUES($1,$2,'e10-main','E10','SYNTHETIC','ACTIVE')`,[syncSource,tenant]);
+   await db.query(`INSERT INTO erp_sync_batches(tenant_id,source_id,stream,status,cursor_after) VALUES($2,$1,'e10_inbound_bootstrap','COMMITTED','{"complete":true}')`,[syncSource,tenant]);
+   await db.query(`INSERT INTO erp_sync_runs VALUES($1,$2,$3,'COMPLETED',clock_timestamp(),'{"streams":{"inbound_detail":{"status":"COMPLETED"}}}')`,[syncRun,tenant,syncSource]);
+   expect(await count('completed')).toBe(2); // two allocation rows, one receipt, total demand=2
+   await db.query("UPDATE erp_sync_runs SET status='RUNNING' WHERE id=$1",[syncRun]);expect(await count('completed')).toBe(0);await db.query("UPDATE erp_sync_runs SET status='COMPLETED' WHERE id=$1",[syncRun]);
+   await db.query(`UPDATE erp_staging_raw_records SET status_code='UNVERIFIED' WHERE source_id=$1`,[receipt]);expect(await count('completed')).toBe(0);
+   await db.query(`UPDATE erp_staging_raw_records SET status_code='Y',raw_payload=raw_payload||'{"source_order_date":"2025-12-31"}' WHERE source_id=$1`,[receipt]);expect(await count('completed')).toBe(0);
+   await db.query(`UPDATE erp_staging_raw_records SET raw_payload=raw_payload||'{"source_order_date":"2026-01-01"}',order_link_stable=false WHERE source_id=$1`,[receipt]);expect(await count('completed')).toBe(0);
+   await db.query('UPDATE erp_staging_raw_records SET order_link_stable=true WHERE source_id=$1',[receipt]);
+   await db.query(`INSERT INTO erp_staging_raw_records(tenant_id,source_system,source_database,source_table,source_id,record_type,source_order_id,order_number,item_code,quantity,status_code,order_link_stable,raw_payload,content_hash)
+     SELECT tenant_id,source_system,source_database,source_table,$2,record_type,source_order_id,order_number,item_code,-1,status_code,true,raw_payload,'return' FROM erp_staging_raw_records WHERE source_id=$1`,[receipt,negative]);
+   await db.query(`INSERT INTO finished_goods_inbound SELECT 'E10','SYNTHETIC',source_id,item_code,quantity,tenant_id,id FROM erp_staging_raw_records WHERE source_id=$1`,[negative]);
+   expect(await count('completed')).toBe(0);expect(await count('all')).toBe(await count('in-hand'));
+   await db.query('UPDATE erp_staging_raw_records SET source_active=false WHERE source_id=$1',[negative]);expect(await count('completed')).toBe(2);
+   await db.query(`INSERT INTO erp_change_events(tenant_id,source_system,source_database,record_type) VALUES($1,'E10','SYNTHETIC','INBOUND_LINE')`,[tenant]);expect(await count('completed')).toBe(0);
+   await db.query(`UPDATE erp_projection_consumers SET last_event_created_at=clock_timestamp()+interval '1 second' WHERE tenant_id=$1`,[tenant]);expect(await count('completed')).toBe(2);
+   await db.query("UPDATE finished_goods_inbound SET tenant_id='OTHER' WHERE source_key=$1",[receipt]);expect(await count('completed')).toBe(0);
+  }finally{
+   await db.query('DELETE FROM erp_projection_consumers WHERE tenant_id=$1',[tenant]);await db.query('DELETE FROM erp_change_events WHERE tenant_id=$1',[tenant]);
+   await db.query('DELETE FROM erp_sync_runs WHERE id=$1',[syncRun]);await db.query('DELETE FROM erp_sync_batches WHERE source_id=$1',[syncSource]);await db.query('DELETE FROM erp_sync_sources WHERE id=$1',[syncSource]);
+   await db.query('DELETE FROM finished_goods_inbound WHERE source_key=ANY($1::text[])',[[receipt,negative]]);
+   await db.query('DELETE FROM erp_staging_raw_records WHERE source_id=ANY($1::text[])',[[origin,receipt,negative]]);
+   await db.query('DELETE FROM rd_allocation_bom_history WHERE allocation_id=ANY($1::uuid[])',[ids]);await db.query('DELETE FROM rd_allocation_bom_state WHERE allocation_id=ANY($1::uuid[])',[ids]);await db.query('DELETE FROM mps_order_allocations WHERE id=ANY($1::uuid[])',[ids]);
   }
  });
  it('inserts before explicit activation remain historical and activation is idempotent',async()=>{

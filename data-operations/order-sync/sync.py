@@ -136,6 +136,9 @@ T_SCOPE="""((h.voucherdate>=%s AND h.voucherdate<=%s) OR (h.voucherdate<%s AND (
 def init_sql(source:Source,stream:str)->tuple[str,str,str]:
     scope=E10_SCOPE if source.adapter=="e10" else T_SCOPE; pk0=ZERO_UUID if source.adapter=="e10" else MIN_INT
     if source.adapter=="e10":
+        if stream=="inbound_detail":
+            import e10_inbound
+            return e10_inbound.TABLE,ZERO_UUID,e10_inbound.initial_sql()
         joins="LEFT JOIN dbo.CUSTOMER c ON c.CUSTOMER_BUSINESS_ID=h.CUSTOMER_ID"
         selections={
           "order_header":("SALES_ORDER_DOC","h.ORDER_DATE","h.SALES_ORDER_DOC_ID",f"SELECT TOP ({LIMIT}) h.SALES_ORDER_DOC_ID source_id,h.SALES_ORDER_DOC_ID source_order_id,CAST(NULL AS uniqueidentifier) source_order_line_id,h.DOC_NO order_number,h.ORDER_DATE business_date,h.LastModifiedDate modified_at,c.CUSTOMER_CODE customer_code,c.CUSTOMER_NAME customer_name,CAST(NULL AS nvarchar(100)) item_code,CAST(NULL AS nvarchar(200)) item_name,CAST(NULL AS decimal(28,6)) quantity,CAST(NULL AS decimal(28,6)) delivered_quantity,CAST(NULL AS datetime2) delivery_date,h.ApproveStatus status_code,h.[CLOSE] close_code FROM dbo.SALES_ORDER_DOC h {joins}"),
@@ -165,6 +168,7 @@ def init_sql(source:Source,stream:str)->tuple[str,str,str]:
     return "ST_NewCurrentStock",pk0,f"SELECT TOP ({LIMIT}) s.id source_id,CAST(NULL AS int) source_order_id,CAST(NULL AS int) source_order_line_id,CAST(NULL AS nvarchar(100)) order_number,CAST('19000101' AS datetime) business_date,s.updated modified_at,CAST(NULL AS nvarchar(100)) customer_code,CAST(NULL AS nvarchar(200)) customer_name,i.code item_code,i.name item_name,s.baseQuantity quantity,CAST(NULL AS decimal(28,6)) delivered_quantity,CAST(NULL AS datetime) delivery_date,CAST(NULL AS nvarchar(30)) status_code,CAST(NULL AS int) close_code FROM dbo.ST_NewCurrentStock s LEFT JOIN dbo.AA_InventoryEntity i ON i.id=s.idinventory WHERE s.id>%s ORDER BY s.id"
 
 def params_for_init(source:Source,stream:str,snapshot:datetime,cursor_date:datetime,cursor_pk:Any)->tuple:
+    if source.adapter=="e10" and stream=="inbound_detail":return (START,snapshot,cursor_date,cursor_date,cursor_pk)
     if stream=="inventory":return (cursor_pk,)
     base=(START,snapshot,START)
     if stream=="outbound_initial":return base+(START,snapshot,cursor_pk)
@@ -202,6 +206,9 @@ def incremental_sql(source:Source,stream:str)->tuple[str,str,str]:
     forever. Normalize E10 timestamps to ``datetime2(6)`` consistently in the
     projection, predicate and ordering so the returned cursor is exact.
     """
+    if source.adapter=="e10" and stream=="inbound_detail":
+        import e10_inbound
+        return e10_inbound.TABLE,ZERO_UUID,e10_inbound.incremental_sql()
     table,minimum,base=init_sql(source,stream)
     projection=select_projection_before_outer_where(base)
     alias={"order_header":"h","order_detail":"d","delivery_plan":"s","outbound_detail":"x" if source.adapter=="e10" else "d","inbound_detail":"d","inventory":"s"}[stream]
@@ -226,6 +233,18 @@ def record(source:Source,stream:str,table:str,row:dict,overlap=False)->dict:
     sid=str(row["source_id"]);qty=dec(row.get("quantity"));delivered=dec(row.get("delivered_quantity"));out=None
     if qty is not None and delivered is not None:out=str(max(Decimal(qty)-Decimal(delivered),Decimal(0)))
     closed=str(row.get("close_code") or "0") not in ("0","None","")
+    if source.adapter=="e10" and stream=="inbound_detail" and isinstance(row.get("modified_at"),datetime):
+        row=dict(row)
+        row["modified_at"]=row["modified_at"].replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+    if source.adapter=="e10" and stream=="inbound_detail" and int(row.get("candidate_order_count") or 0)>1:
+        row=dict(row)
+        row["association_candidates"]=source.query("""SELECT DISTINCT od.SALES_ORDER_DOC_ID order_id,od.SALES_ORDER_DOC_D_ID line_id,md.DEMAND_DOC_ROid schedule_id
+          FROM dbo.MO_DEMAND md JOIN dbo.SALES_ORDER_DOC_SD sd ON sd.SALES_ORDER_DOC_SD_ID=md.DEMAND_DOC_ROid
+          AND md.DEMAND_DOC_RTK=N'SALES_ORDER_DOC.SALES_ORDER_DOC_D.SALES_ORDER_DOC_SD'
+          JOIN dbo.SALES_ORDER_DOC_D od ON od.SALES_ORDER_DOC_D_ID=sd.SALES_ORDER_DOC_D_ID
+          JOIN dbo.MO_RECEIPT_D receipt ON receipt.MO_ID=md.MO_ID AND receipt.ITEM_ID=od.ITEM_ID
+          WHERE receipt.MO_RECEIPT_D_ID=CONVERT(uniqueidentifier,%s)""",(sid,),operation="保留E10入库多订单关联证据")
+        row["association_candidates"]=[{key:str(value) for key,value in candidate.items()} for candidate in row["association_candidates"]]
     payload={k:(iso(v) if isinstance(v,datetime) else str(v) if type(v).__name__=="Decimal" else v) for k,v in row.items()}
     return {"sourceSystem":source.system,"sourceDatabase":source.database,"sourceTable":table,"sourceId":sid,
       "recordType":{"order_header":"ORDER_HEADER","order_detail":"ORDER_LINE","delivery_plan":"DELIVERY_PLAN","outbound_detail":"OUTBOUND_LINE","outbound_initial":"OUTBOUND_LINE","inbound_detail":"INBOUND_LINE","inventory":"INVENTORY"}[stream],
@@ -263,14 +282,20 @@ def initialize(source:Source,api:Api):
         raise RuntimeError(error_message)
     api.call("POST",f"/data-operations/order-sync/runs/{run['id']}/complete",{"sourceKey":source.key,"metrics":metrics});incremental(source,api,"COMPENSATION",snapshot)
 
-def incremental(source:Source,api:Api,run_type="INCREMENTAL",snapshot:datetime|None=None):
+def incremental(source:Source,api:Api,run_type="INCREMENTAL",snapshot:datetime|None=None,only_inbound:bool=False):
     proposed_upper=source.now()
     start=api.call("POST","/data-operations/order-sync/runs",{"sourceKey":source.key,"sourceSystem":source.system,"sourceDatabase":source.database,"sourceAccountName":source.config["account_name"],"fieldMapping":source.config["field_mapping"],"runType":run_type,"sourceSnapshotAt":iso(snapshot) if snapshot else None,"scanUpperBound":iso(proposed_upper)});run=start["run"]
     upper=source_time(run.get("scan_upper_bound") or proposed_upper); state=api.call("GET",f"/data-operations/order-sync/sources/{source.key}"); cursors={(x["phase"],x["stream"]):x for x in (state or {}).get("cursors",[])}
     metrics={"streams":{}};streams=["order_header","order_detail"]+(["delivery_plan"] if source.adapter=="e10" else [])+["outbound_detail"]+(["inbound_detail"] if source.adapter=="tplus" else [])+["inventory"]
+    if source.adapter=="e10" and (only_inbound or os.getenv("KDOS_E10_INBOUND_ENABLED", "false").lower()=="true"):streams.append("inbound_detail")
+    if only_inbound:streams=["inbound_detail"]
     failures=[]
     for stream in streams:
         try:
+            if source.adapter=="e10" and stream=="inbound_detail":
+                import e10_inbound
+                metrics["streams"][stream]=e10_inbound.synchronize(source,api,run,upper,state,start.get("lastBatchByStream",{}),record)
+                continue
             table,minimum,sql=incremental_sql(source,stream); cur=cursors.get(("INCREMENTAL",stream),{}); overlap_boundary=source_time(cur.get("last_successful_scan_upper_bound") or snapshot or state.get("source_snapshot_at") or upper); anchor=overlap_boundary-OVERLAP
             resumed=bool(cur.get("active_run_id") and str(cur.get("active_run_id"))==str(run["id"]))
             page_time=source_time(cur.get("active_page_modified_at")) if resumed and cur.get("active_page_modified_at") else anchor
@@ -345,7 +370,7 @@ def report_unclosed_run(api:Api,source_key:str)->bool:
     return True
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument("command",choices=["initialize","incremental","run","fail-running"]);p.add_argument("--source",required=True,choices=[x["key"] for x in json.loads(CONFIG.read_text())["sources"]]);p.add_argument("--save-report",action="store_true",help="仅在人工验收时生成完整JSON/CSV，例行定时任务不生成");a=p.parse_args();api=Api();source=None;began=time.perf_counter()
+    p=argparse.ArgumentParser();p.add_argument("command",choices=["initialize","incremental","run","inbound","fail-running"]);p.add_argument("--source",required=True,choices=[x["key"] for x in json.loads(CONFIG.read_text())["sources"]]);p.add_argument("--save-report",action="store_true",help="仅在人工验收时生成完整JSON/CSV，例行定时任务不生成");a=p.parse_args();api=Api();source=None;began=time.perf_counter()
     def terminate(signum,frame): raise InterruptedError(f"sync process received signal {signum}")
     signal.signal(signal.SIGTERM,terminate)
     try:
@@ -354,7 +379,10 @@ def main():
             return
         source=load_source(a.source)
         state=api.call("GET",f"/data-operations/order-sync/sources/{source.key}")
-        if needs_initialization(a.command,state):initialize(source,api)
+        if a.command=="inbound":
+            if source.adapter!="e10":raise RuntimeError("独立入库补跑仅支持e10-main")
+            incremental(source,api,only_inbound=True)
+        elif needs_initialization(a.command,state):initialize(source,api)
         else:incremental(source,api)
         if a.save_report:save_reports(api,source)
         print(json.dumps({"event":"erp_sync_completed","source":source.key,"durationMs":round((time.perf_counter()-began)*1000,3),"fullReportSaved":a.save_report},ensure_ascii=False))

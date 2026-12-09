@@ -406,6 +406,8 @@ export class SalesOrder extends AuditedEntity {
 @Entity("finished_goods_inbound")
 @Unique(["documentNumber", "inventoryCode", "relationInfo"])
 export class FinishedGoodsInbound extends AuditedEntity {
+  @Column({ name: "tenant_id", type: "varchar", nullable: true }) tenantId!: string | null;
+  @Column({ name: "staging_record_id", type: "uuid", nullable: true }) stagingRecordId!: string | null;
   @PrimaryGeneratedColumn("uuid") id!: string;
   @Index() @Column({ name: "source_system", type: "varchar", nullable: true }) sourceSystem!: string | null;
   @Index() @Column({ name: "source_database", type: "varchar", nullable: true }) sourceDatabase!: string | null;
@@ -436,7 +438,7 @@ export class FinishedGoodsInbound extends AuditedEntity {
   @Column({ type: "varchar", nullable: true }) specification!: string | null;
   @Column({ type: "varchar", nullable: true }) unit!: string | null;
   @Index() @Column({ name: "relation_info" }) relationInfo!: string;
-  @Column({ name: "received_quantity", type: "numeric", precision: 18, scale: 4, nullable: true }) receivedQuantity!: string | null;
+  @Column({ name: "received_quantity", type: "numeric", precision: 28, scale: 6, nullable: true }) receivedQuantity!: string | null;
   @Column({ name: "unit_price", type: "numeric", precision: 18, scale: 6, nullable: true }) unitPrice!: string | null;
   @Column({ name: "total_amount", type: "numeric", precision: 18, scale: 6, nullable: true }) totalAmount!: string | null;
   @Column({ name: "voucher_word", type: "varchar", nullable: true }) voucherWord!: string | null;

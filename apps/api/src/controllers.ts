@@ -629,7 +629,7 @@ export class MasterDataController {
     });
     return { imported: prepared.length, skipped: 0, message: `全部校验通过，成功导入 ${prepared.length} 行` };
   }
-  private finishedGoodsRow(row: Record<string, unknown>): Omit<FinishedGoodsInbound, "id" | "createdBy" | "createdAt" | "updatedAt" | "updatedBy" | "version"> {
+  private finishedGoodsRow(row: Record<string, unknown>): Omit<FinishedGoodsInbound, "id" | "createdBy" | "createdAt" | "updatedAt" | "updatedBy" | "version" | "tenantId" | "stagingRecordId"> {
     const lineNumberValue = this.numeric(row.lineNumber ?? row["序号"]);
     const workOrderNumber = this.text(row.workOrderNumber ?? row["工单单号"]);
     return {

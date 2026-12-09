@@ -81,3 +81,10 @@ export function auditedDemandIdentityTransferMigrationFiles(directory: string): 
   if (files.length !== 1) throw new Error('Audited demand identity transfer requires exactly migration 128');
   return files;
 }
+
+/** Exact inbound precision migration only; no unrelated pending migrations. */
+export function e10InboundMigrationFiles(directory:string):string[] {
+  const files=discoverMigrationFiles(directory).filter(file=>/1796760300000-E10InboundPrecision\.(?:ts|js)$/.test(path.basename(file)));
+  if(files.length!==1)throw new Error('E10 inbound requires exactly migration 1796760300000');
+  return files;
+}

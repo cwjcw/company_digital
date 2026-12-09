@@ -45,3 +45,12 @@ ERP 采集层（本目录的 staging 同步与三个 canonical 投影消费者�
 | 入库口径 | 累计入库 / 欠数 / 完成率 / FIFO 分摊只统计科加账套 | `projectPlans` / `allocateInbound` |
 
 N8N 入口保持不变：仍然只有 `/data/automation/code/work/PMC/knweb/data-operations/order-sync/sync-kejia-orders.sh`；该脚本显式 fail closed，拒绝 `tplus-kejia` 以外的任何来源。
+
+
+## E10生产入库（独立流）
+
+E10新增`inbound_detail`复用原`e10-main`运行、ERP暂存、变化事件和`finished-goods-inbound-v1`。生产类别/审核/流水、工单到订单的唯一关联、业务单位、历史覆盖和删除核对合同见 [E10入库运行说明](../../docs/operations/E10_FINISHED_GOODS_INBOUND.md)。仅`MO_RECEIPT.DOC_DATE>=2026-01-01`，不按订单日期筛选源记录；同品号不能单独确认归属。
+
+新增流默认关闭。服务发布及严格Migration1796760300000通过后，用原E10锁执行`sync.py inbound --source e10-main`，只初始化新增入库流并补偿期间变化，不重置其他流/消费者游标。首次已完成标记、初始上界及断点保存在原批次cursor_after；后续不会重复全量初始化。正式投影/对账通过后，在本机受限.env启用`KDOS_E10_INBOUND_ENABLED=true`，原30分钟采集Timer自然接入，投影仍沿原05/35分入口。
+
+增量联合头/行/关联/库存流水修改时间与UUID，并保留两分钟重叠；每轮另有界重读2000条既有身份，覆盖未跟踪子表的硬删除/引用删除/失效，轮转游标持久化。源查询失败不得当作不存在。失效记录通过原批次写source_active=false、保留原载荷，正式E10有效数量归零，恢复后原ID继续使用。回滚关闭新增流开关并保留全部数据/事件/水位；不停止原任务，不启用源库CT或DDL，不新增通知。
