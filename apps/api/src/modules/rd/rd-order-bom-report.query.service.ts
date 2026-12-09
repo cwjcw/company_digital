@@ -533,6 +533,10 @@ export class RdOrderBomReportQueryService {
     const inboundCompletion=new Map<string,boolean>();
     const completionFacts=await this.dataSource.transaction(async manager=>{
       await manager.query("SELECT set_config('app.tenant_id',$1,true)",[query.actor.tenantId]);
+      // jsonb_to_recordset is estimated at 100 rows even for the 10k+ distinct
+      // order/items supplied here. Prevent catastrophic nested-loop joins between
+      // that under-estimated target set and the equally sized origin/demand sets.
+      await manager.query('SET LOCAL enable_nestloop = off');
       return manager.query(`WITH targets AS (
           SELECT DISTINCT input.order_number,input.item_code FROM jsonb_to_recordset($2::jsonb) input(order_number text,item_code text)
         ), demand AS (
