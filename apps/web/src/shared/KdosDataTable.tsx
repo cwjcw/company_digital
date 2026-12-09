@@ -748,6 +748,12 @@ export function KdosDataTable<RecordType extends DataRecord>({
         if (allowed.has(key) && !savedOrdered.includes(key) && !savedVisible.includes(key)) visible.push(key);
       }
     }
+    if (resource === "rd-order-bom-report" && viewKey === "rd-bom-detail" && savedVisible
+      && allowed.has("pmcRequiredDate") && !savedOrdered.includes("pmcRequiredDate") && !savedVisible.includes("pmcRequiredDate")) {
+      /* A newly introduced maintenance field joins legacy layouts; a key in saved order but
+         absent from saved visibility remains an explicit user hide. */
+      visible.push("pmcRequiredDate");
+    }
     const widths = saved?.columnWidths && typeof saved.columnWidths === "object" && !Array.isArray(saved.columnWidths)
       ? Object.fromEntries(Object.entries(saved.columnWidths).filter(([key, value]) => allowed.has(key) && typeof value === "number" && Number.isFinite(value) && value >= 40 && value <= 2000)) as Record<string, number>
       : {};

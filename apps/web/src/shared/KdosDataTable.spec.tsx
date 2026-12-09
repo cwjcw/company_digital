@@ -194,6 +194,27 @@ describe("KdosDataTable server pagination", () => {
     expect(view.container.querySelector('th[data-kdos-column-key="sourceSyncStatus"]')).toBeInTheDocument();
   });
 
+  it("旧研发BOM明细布局默认补入新增生管日期，并尊重明确隐藏", async () => {
+    savedPreferences.set(prefKey("rd-order-bom-report", "rd-bom-detail", "DISPLAY"), {
+      version: 1, visibleFieldKeys: ["orderNumber", "rdExpectedDate"], orderedFieldKeys: ["orderNumber", "rdExpectedDate"], columnWidths: {}, pinnedFieldKeys: []
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const columns = [{ title: "订单号", dataIndex: "orderNumber" }, { title: "生管要求日期", dataIndex: "pmcRequiredDate" }, { title: "研发预计日期", dataIndex: "rdExpectedDate" }];
+    const view = render(<QueryClientProvider client={client}><KdosDataTable resource="rd-order-bom-report" viewKey="rd-bom-detail"
+      systemFields={false} columns={columns} dataSource={[{ id: "1", orderNumber: "SO-1", pmcRequiredDate: null, rdExpectedDate: null }]} /></QueryClientProvider>);
+    await screen.findByText("SO-1");
+    expect(view.container.querySelector('th[data-kdos-column-key="pmcRequiredDate"]')).toBeInTheDocument();
+    view.unmount();
+
+    savedPreferences.set(prefKey("rd-order-bom-report", "rd-bom-detail", "DISPLAY"), {
+      version: 1, visibleFieldKeys: ["orderNumber", "rdExpectedDate"], orderedFieldKeys: ["orderNumber", "pmcRequiredDate", "rdExpectedDate"], columnWidths: {}, pinnedFieldKeys: []
+    });
+    const hidden = render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><KdosDataTable resource="rd-order-bom-report" viewKey="rd-bom-detail"
+      systemFields={false} columns={columns} dataSource={[{ id: "1", orderNumber: "SO-1", pmcRequiredDate: null, rdExpectedDate: null }]} /></QueryClientProvider>);
+    await screen.findByText("SO-1");
+    expect(hidden.container.querySelector('th[data-kdos-column-key="pmcRequiredDate"]')).toBeNull();
+  });
+
   it("个人设置加载失败时只回退到当前获权字段并显示说明", async () => {
     vi.mocked(api).mockImplementation(async (path: string) => {
       if (path.startsWith("/auth/preferences/table-config?")) throw Object.assign(new Error("无权限"), { status: 403 });
