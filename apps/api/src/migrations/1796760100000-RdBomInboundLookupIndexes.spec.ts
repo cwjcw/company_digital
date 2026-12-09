@@ -1,4 +1,5 @@
-import { RdBomInboundLookupIndexes1796760100000, rdBomInboundLineIdentityIndexSql, rdBomOrderLineIdentityIndexSql } from './1796760100000-RdBomInboundLookupIndexes';
+import { RdBomInboundLookupIndexes1796760100000 } from './1796760100000-RdBomInboundLookupIndexes';
+import { rdBomInboundLineIdentityIndexSql, rdBomOrderLineIdentityIndexSql } from '../migrations-support/rd-bom-inbound-lookup-indexes.sql';
 
 describe('R&D BOM inbound lookup indexes migration',()=>{
   it('creates selective source-identity indexes through the migration interface',async()=>{

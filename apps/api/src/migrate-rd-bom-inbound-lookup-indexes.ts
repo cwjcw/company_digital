@@ -3,7 +3,7 @@ import { DataSource } from 'typeorm';
 import type { PostgresConnectionOptions } from 'typeorm/driver/postgres/PostgresConnectionOptions';
 import dataSource from './data-source';
 import { rdBomInboundLookupIndexMigrationFiles } from './migration-files';
-import { rdBomOrderLineIdentityIndexSql, rdBomInboundLineIdentityIndexSql } from './migrations/1796760100000-RdBomInboundLookupIndexes';
+import { rdBomOrderLineIdentityIndexSql, rdBomInboundLineIdentityIndexSql } from './migrations-support/rd-bom-inbound-lookup-indexes.sql';
 
 const indexNames=['idx_erp_staging_raw_order_line_identity','idx_erp_staging_raw_inbound_line_identity'];
 function validExpectedIndex(name:string,definition:string,valid:boolean,ready:boolean) {
