@@ -26,8 +26,14 @@ export class RdController {
   @Patch("reports/order-bom/:allocationId/rd-expected-date") updateBomExpectedDate(@Param("allocationId") allocationId: string, @Body() body: { expectedVersion?: unknown; rdExpectedDate?: unknown }, @Req() request: RdRequest) {
     return this.bomReport.updateExpectedDate(allocationId, body, this.actor(request));
   }
+  @Patch("reports/order-bom/:allocationId/pmc-required-date") updateBomPmcRequiredDate(@Param("allocationId") allocationId: string, @Body() body: { expectedVersion?: unknown; pmcRequiredDate?: unknown }, @Req() request: RdRequest) {
+    return this.bomReport.updatePmcRequiredDate(allocationId, body, this.actor(request));
+  }
   @Patch("reports/order-bom/maintenance/batch") batchUpdateBomExpectedDate(@Body() body: { records?: unknown; rdExpectedDate?: unknown; idempotencyKey?: unknown }, @Req() request: RdRequest) {
     return this.bomReport.batchUpdateExpectedDates(body,this.actor(request));
+  }
+  @Patch("reports/order-bom/maintenance/batch-pmc-required-date") batchUpdateBomPmcRequiredDate(@Body() body: { records?: unknown; pmcRequiredDate?: unknown; idempotencyKey?: unknown }, @Req() request: RdRequest) {
+    return this.bomReport.batchUpdatePmcRequiredDates(body,this.actor(request));
   }
   @Post("reports/order-bom/maintenance/template") async bomExpectedDateTemplate(@Body() body: Record<string,unknown>, @Req() request: RdRequest, @Res() response: Response) {
     const file=await this.bomReport.updateTemplate(body,this.actor(request));response.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');

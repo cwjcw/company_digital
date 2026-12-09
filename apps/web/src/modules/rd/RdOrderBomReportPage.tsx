@@ -5,12 +5,12 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import dayjs, { type Dayjs } from 'dayjs';
 import { rdOrderBomDetailColumns, rdOrderBomOrderColumns, rdOrderBomDivisionColumns, tablePermissionFieldsFor } from '@kdos/contracts';
 import { api, ApiError } from '../../api';
-import { hasFieldPermission, hasResourcePermission, KdosDataTable, type KdosDataColumn, type KdosTableSelection } from '../../shared/KdosDataTable';
+import { hasFieldPermission, hasResourcePermission, KdosDataTable, useKdosTableEditMode, type KdosDataColumn, type KdosTableSelection } from '../../shared/KdosDataTable';
 import { blankPlatformQuery, type PlatformTablePage, type PlatformTableQuery } from '../../shared/platform-table';
 import { rdOrderBomReportResource } from '@kdos/contracts';
 import { formatRdBomDate } from './rd-bom-report-display';
 
-type ReportRow = Record<string, unknown> & { id: string; version?:number; divisionId: string | null; orderNumber: string; itemCode?:string; bomStatus?: string | null; rdExpectedDate?:string|null; canEditExpectedDate?: boolean };
+type ReportRow = Record<string, unknown> & { id: string; version?:number; rdExpectedDateVersion?:number; pmcRequiredDateVersion?:number; divisionId: string | null; orderNumber: string; itemCode?:string; bomStatus?: string | null; rdExpectedDate?:string|null; pmcRequiredDate?:string|null; canEditExpectedDate?: boolean; canEditPmcRequiredDate?:boolean };
 const tabs = [
   { key: 'detail', label: '订单BOM明细', preference: 'rd-bom-detail' },
   { key: 'orders', label: '订单BOM汇总', preference: 'rd-bom-orders' },
@@ -22,13 +22,21 @@ const detailKeys: string[] = rdOrderBomDetailColumns.map(([key])=>key);
 const orderKeys: string[] = rdOrderBomOrderColumns.map(([key])=>key);
 const divisionKeys: string[] = rdOrderBomDivisionColumns.map(([key])=>key);
 const labels: Record<string,string> = { ...Object.fromEntries([...rdOrderBomDetailColumns,...rdOrderBomOrderColumns,...rdOrderBomDivisionColumns]), divisionId:'承接事业部',orderNumber:'订单号',itemCode:'品号',itemName:'品名',orderDate:'下单日期',customerDueDate:'客户交期',bomStatus:'BOM状态',bomApprovalDate:'BOM审核日期',bomWaitingDays:'BOM等待天数',currentWaitingDays:'当前等待天数',itemCount:'品号总数',existingBomItemCount:'有BOM品号数',missingBomItemCount:'无BOM品号数',unmatchedBomItemCount:'未核验品号数',completionRate:'BOM完成率',orderBomStatus:'订单BOM完成情况',orderCount:'订单数量',averageBomWaitingDays:'平均BOM等待天数' };
-const dateKeys = new Set(['allocationDate','orderDate','rdExpectedDate','customerDueDate','bomApprovalDate']);
+const dateKeys = new Set(['allocationDate','orderDate','pmcRequiredDate','rdExpectedDate','customerDueDate','bomApprovalDate']);
 const numberKeys = new Set(['bomWaitingDays','currentWaitingDays','itemCount','unmatchedBomItemCount','existingBomItemCount','missingBomItemCount','completionRate','initialBomCompletionRate','orderCount','averageBomWaitingDays']);
 const percentKeys = new Set(['completionRate','initialBomCompletionRate']);
-function columns(view: View): KdosDataColumn<ReportRow>[] {
+function InlineDateCell({row,field,onSave,allowed}:{row:ReportRow;field:'pmcRequiredDate'|'rdExpectedDate';onSave:(row:ReportRow,field:'pmcRequiredDate'|'rdExpectedDate',value:string|null)=>Promise<void>;allowed:boolean}) {
+  const mode=useKdosTableEditMode();
+  const canEdit=allowed&&(field==='pmcRequiredDate'?row.canEditPmcRequiredDate:row.canEditExpectedDate);
+  const current=row[field];
+  if(!mode.editing||!mode.canEdit||!canEdit)return <>{formatRdBomDate(current)||'—'}</>;
+  return <DatePicker aria-label={labels[field]} format="YYYY-MM-DD" allowClear value={current?dayjs(String(current)):null}
+    onChange={value=>void onSave(row,field,value?.format('YYYY-MM-DD')??null)} style={{width:140}} />;
+}
+function columns(view: View, onSave:(row:ReportRow,field:'pmcRequiredDate'|'rdExpectedDate',value:string|null)=>Promise<void>, editable:{pmc:boolean;rd:boolean}): KdosDataColumn<ReportRow>[] {
   const keys = view === 'detail' ? detailKeys : view === 'orders' ? orderKeys : divisionKeys;
   return keys.map(key => ({ key, dataIndex: key, title: labels[key], align: 'center' as const, width: key === 'orderNumber' ? 160 : key === 'itemName' ? 200 : 135,
-    ...(dateKeys.has(key) ? { render: (value: unknown) => formatRdBomDate(value) } : {}),
+    ...(key==='pmcRequiredDate'||key==='rdExpectedDate' ? {render:(value:unknown,row:ReportRow)=><InlineDateCell row={row} field={key} onSave={onSave} allowed={key==='pmcRequiredDate'?editable.pmc:editable.rd}/>} : dateKeys.has(key) ? { render: (value: unknown) => formatRdBomDate(value) } : {}),
     ...(numberKeys.has(key) ? { render: (value: unknown) => value == null || value === '' ? '—' : percentKeys.has(key) ? `${value}%` : value } : {}),
     ...(key === 'bomStatus' || key === 'initialBomStatus' ? { render: (_value: unknown, row: ReportRow) => {
       const value = row[key];
@@ -49,6 +57,7 @@ function viewUrl(query: PlatformTableQuery, view: View, detailView: DetailView) 
 function ReportTable({ view, detailView }: { view: View; detailView: DetailView }) {
   const [query, setQuery] = useState(blankPlatformQuery());
   const [editing, setEditing] = useState<ReportRow | null>(null);
+  const [editingField,setEditingField]=useState<'rdExpectedDate'|'pmcRequiredDate'>('rdExpectedDate');
   const [form] = Form.useForm<{ expectedDate: Dayjs | null }>();
   const [saving, setSaving] = useState(false);
   const [loadingEdit, setLoadingEdit] = useState(false);
@@ -62,6 +71,12 @@ function ReportTable({ view, detailView }: { view: View; detailView: DetailView 
   const fields = useMemo(() => tablePermissionFieldsFor(rdOrderBomReportResource), []);
   const error = result.error instanceof ApiError ? result.error.message : result.error instanceof Error ? result.error.message : '请检查服务连接后重试';
   const canEditExpectedDate = view === 'detail' && hasResourcePermission(rdOrderBomReportResource,'update') && hasFieldPermission(rdOrderBomReportResource,'rdExpectedDate','update');
+  const canEditPmcRequiredDate = view === 'detail' && hasResourcePermission(rdOrderBomReportResource,'update') && hasFieldPermission(rdOrderBomReportResource,'pmcRequiredDate','update');
+  const saveInlineDate=async(row:ReportRow,field:'pmcRequiredDate'|'rdExpectedDate',value:string|null)=>{
+    const version=field==='pmcRequiredDate'?row.pmcRequiredDateVersion:row.rdExpectedDateVersion??row.version;
+    try{await api(`/rd/reports/order-bom/${encodeURIComponent(row.id)}/${field==='pmcRequiredDate'?'pmc-required-date':'rd-expected-date'}`,{method:'PATCH',body:JSON.stringify({expectedVersion:version,[field]:value})});await queryClient.invalidateQueries({queryKey:[rdOrderBomReportResource]});message.success(`${labels[field]}已保存`);}
+    catch(error){message.error(error instanceof Error?error.message:`${labels[field]}保存失败`);await queryClient.invalidateQueries({queryKey:[rdOrderBomReportResource]});}
+  };
   const openExpectedDateEditor = async (row:ReportRow) => {
     setLoadingEdit(true);
     try {
@@ -75,14 +90,15 @@ function ReportTable({ view, detailView }: { view: View; detailView: DetailView 
     setSaving(true);
     try {
       const values=await form.validateFields();
-      await api(`/rd/reports/order-bom/${encodeURIComponent(editing.id)}/rd-expected-date`, { method:'PATCH', body:JSON.stringify({expectedVersion:editing.version,rdExpectedDate:values.expectedDate?.format('YYYY-MM-DD')??null}) });
+      const field=editingField, fieldVersion=field==='rdExpectedDate'?(editing.rdExpectedDateVersion??editing.version):(editing.pmcRequiredDateVersion);
+      await api(`/rd/reports/order-bom/${encodeURIComponent(editing.id)}/${field==='rdExpectedDate'?'rd-expected-date':'pmc-required-date'}`, { method:'PATCH', body:JSON.stringify({expectedVersion:fieldVersion,[field]:values.expectedDate?.format('YYYY-MM-DD')??null}) });
       await queryClient.invalidateQueries({queryKey:[rdOrderBomReportResource]});
-      message.success('研发预计日期已保存');setEditing(null);
+      message.success(`${field==='rdExpectedDate'?'研发预计日期':'生管要求日期'}已保存`);setEditing(null);
     } catch (cause) { message.error(cause instanceof Error ? cause.message : '保存研发预计日期失败'); }
     finally { setSaving(false); }
   };
-  const downloadTemplate=async(selection:KdosTableSelection<ReportRow>)=>{
-    try{const selectedIds=selection.selectedRowKeys.map(String);const blob=await api<Blob>('/rd/reports/order-bom/maintenance/template',{method:'POST',body:JSON.stringify({...selection.query,selectedIds:selectedIds.length?selectedIds:undefined})});
+  const downloadTemplate=async(selection:KdosTableSelection<ReportRow>,fieldKey:'rdExpectedDate'|'pmcRequiredDate')=>{
+    try{const selectedIds=selection.selectedRowKeys.map(String);const blob=await api<Blob>('/rd/reports/order-bom/maintenance/template',{method:'POST',body:JSON.stringify({...selection.query,fieldKey,selectedIds:selectedIds.length?selectedIds:undefined})});
       if(!blob)throw new Error('模板下载失败');const url=URL.createObjectURL(blob);const link=document.createElement('a');link.href=url;link.download='rd-order-bom-update-template.xlsx';link.click();URL.revokeObjectURL(url);message.success('更新模板已下载');
     }catch(error){message.error(error instanceof Error?error.message:'更新模板下载失败');}
   };
@@ -95,9 +111,10 @@ function ReportTable({ view, detailView }: { view: View; detailView: DetailView 
     const result=await api<{created:number;updated:number;unchanged:number;total:number}>('/rd/reports/order-bom/maintenance/import-confirm',{method:'POST',body:JSON.stringify({previewId:importPreview.previewId})});
     message.success(`更新完成：修改${result.updated}条，无变化${result.unchanged}条`);setImportPreview(null);await queryClient.invalidateQueries({queryKey:[rdOrderBomReportResource]});
   }catch(error){message.error(error instanceof Error?error.message:'确认写入失败');}finally{confirmImportLock.current=false;setImporting(false);}};
-  const saveBatch=async()=>{if(!batchSelection)return;const selected=batchSelection.selectedRows;if(!selected.length||selected.length>50000||selected.some(row=>!row.version))return;
-    let value:string|null|undefined;try{if(!batchClear){const values=await batchForm.validateFields();if(values.field!=='rdExpectedDate')return;value=values.date?.format('YYYY-MM-DD');}else value=null;}catch{return;}if(!batchClear&&!value){message.error('请选择日期，清空日期请使用“显式清空”');return;}
-    setBatchSaving(true);try{const result=await api<{succeeded:number;unchanged:number;failed:number;items:Array<{id:string;success:boolean;reason?:string}>}>('/rd/reports/order-bom/maintenance/batch',{method:'PATCH',body:JSON.stringify({records:selected.map(row=>({id:row.id,expectedVersion:row.version})),rdExpectedDate:value,idempotencyKey:crypto.randomUUID()})});
+  const saveBatch=async()=>{if(!batchSelection)return;const selected=batchSelection.selectedRows;if(!selected.length||selected.length>50000)return;
+    let value:string|null|undefined,field='rdExpectedDate';try{if(!batchClear){const values=await batchForm.validateFields();field=values.field;if(!['rdExpectedDate','pmcRequiredDate'].includes(field))return;value=values.date?.format('YYYY-MM-DD');}else{field=String(batchForm.getFieldValue('field')??'rdExpectedDate');value=null;}if(!batchClear&&!value){message.error('请选择日期，清空日期请使用“显式清空”');return;}}catch{return;}
+    if(selected.some(row=>field==='rdExpectedDate'?!(row.rdExpectedDateVersion??row.version):!row.pmcRequiredDateVersion)){message.error('所选记录缺少当前字段版本，请刷新后重试');return;}
+    setBatchSaving(true);try{const records=selected.map(row=>({id:row.id,expectedVersion:field==='rdExpectedDate'?(row.rdExpectedDateVersion??row.version):row.pmcRequiredDateVersion}));const endpoint=field==='rdExpectedDate'?'/rd/reports/order-bom/maintenance/batch':'/rd/reports/order-bom/maintenance/batch-pmc-required-date';const body={records,[field]:value,idempotencyKey:crypto.randomUUID()};const result=await api<{succeeded:number;unchanged:number;failed:number;items:Array<{id:string;success:boolean;reason?:string}>}>(endpoint,{method:'PATCH',body:JSON.stringify(body)});
       await queryClient.invalidateQueries({queryKey:[rdOrderBomReportResource]});
       if(result.failed){Modal.warning({title:`批量修改完成：成功 ${result.succeeded} 条，无变化 ${result.unchanged} 条，失败 ${result.failed} 条`,content:<div>{result.items.filter(item=>!item.success).slice(0,50).map(item=>{const row=selected.find(entry=>entry.id===item.id);return <div key={item.id}>{row?`${row.orderNumber} / ${row.itemCode??''}`:'选中记录'}：{item.reason}</div>;})}</div>});
       }else message.success(`批量修改完成：成功${result.succeeded}条，无变化${result.unchanged}条`);
@@ -107,21 +124,22 @@ function ReportTable({ view, detailView }: { view: View; detailView: DetailView 
   return <>
     {result.error && <Alert type="error" showIcon message="订单BOM报表加载失败" description={error} closable />}
     {result.data?.syncWarning && <Alert type="warning" showIcon message="BOM来源同步状态异常或过期" description={result.data.syncWarning} closable />}
-    <KdosDataTable<ReportRow> resource={rdOrderBomReportResource} viewKey={tabs.find(tab=>tab.key===view)!.preference} systemFields={false} editable={canEditExpectedDate}
-      columns={columns(view)} dataSource={result.data?.rows ?? []} loading={result.isPending} printContext={context} quickSearch className="rd-bom-report-table"
+    <KdosDataTable<ReportRow> resource={rdOrderBomReportResource} viewKey={tabs.find(tab=>tab.key===view)!.preference} systemFields={false} editable={canEditExpectedDate||canEditPmcRequiredDate}
+      columns={columns(view,saveInlineDate,{pmc:canEditPmcRequiredDate,rd:canEditExpectedDate})} dataSource={result.data?.rows ?? []} loading={result.isPending} printContext={context} quickSearch className="rd-bom-report-table"
       toolbarActions={view==='detail'&&(hasResourcePermission(rdOrderBomReportResource,'import')||hasResourcePermission(rdOrderBomReportResource,'batch_update'))?selection=><Space>
-        {hasResourcePermission(rdOrderBomReportResource,'import')&&hasResourcePermission(rdOrderBomReportResource,'batch_update')&&canEditExpectedDate&&<Button icon={<DownloadOutlined/>} onClick={()=>void downloadTemplate(selection)}>下载导入模板</Button>}
-        {hasResourcePermission(rdOrderBomReportResource,'import')&&hasResourcePermission(rdOrderBomReportResource,'batch_update')&&canEditExpectedDate&&<Upload accept=".xlsx" maxCount={1} showUploadList={false} beforeUpload={file=>previewImport(file,selection)}><Button icon={<UploadOutlined/>} loading={importing}>导入</Button></Upload>}
+        {hasResourcePermission(rdOrderBomReportResource,'import')&&hasResourcePermission(rdOrderBomReportResource,'batch_update')&&canEditPmcRequiredDate&&<Button icon={<DownloadOutlined/>} onClick={()=>void downloadTemplate(selection,'pmcRequiredDate')}>下载生管日期模板</Button>}
+        {hasResourcePermission(rdOrderBomReportResource,'import')&&hasResourcePermission(rdOrderBomReportResource,'batch_update')&&canEditExpectedDate&&<Button icon={<DownloadOutlined/>} onClick={()=>void downloadTemplate(selection,'rdExpectedDate')}>下载研发日期模板</Button>}
+        {hasResourcePermission(rdOrderBomReportResource,'import')&&hasResourcePermission(rdOrderBomReportResource,'batch_update')&&(canEditExpectedDate||canEditPmcRequiredDate)&&<Upload accept=".xlsx" maxCount={1} showUploadList={false} beforeUpload={file=>previewImport(file,selection)}><Button icon={<UploadOutlined/>} loading={importing}>导入</Button></Upload>}
       </Space>:undefined}
-      selectionActions={view==='detail'?selection=><Button type="primary" disabled={!selection.editing||!hasResourcePermission(rdOrderBomReportResource,'batch_update')||selection.selectedRows.length!==selection.selectedRowKeys.length||!selection.selectedRows.some(row=>row.canEditExpectedDate)||selection.selectedRows.some(row=>row.canEditExpectedDate&&!row.version)||selection.selectedRowKeys.length>50000}
-        onClick={()=>{const eligible=selection.selectedRows.filter(row=>row.canEditExpectedDate);const excluded=selection.selectedRows.length-eligible.length;if(excluded)message.info(`已排除 ${excluded} 条超出可修改数据范围的记录`);batchForm.resetFields();batchForm.setFieldValue('field','rdExpectedDate');setBatchDateSelected(false);setBatchClear(false);setBatchSelection({...selection,selectedRows:eligible,selectedRowKeys:eligible.map(row=>row.id)});}}>批量修改</Button>:undefined}
-      rowActions={canEditExpectedDate ? row => (row as ReportRow).canEditExpectedDate && <Button size="small" aria-label="编辑" icon={<EditOutlined />} loading={loadingEdit} onClick={()=>void openExpectedDateEditor(row as ReportRow)}>编辑</Button> : undefined}
+      selectionActions={view==='detail'?selection=><Button type="primary" disabled={!selection.editing||!hasResourcePermission(rdOrderBomReportResource,'batch_update')||selection.selectedRows.length!==selection.selectedRowKeys.length||!selection.selectedRows.some(row=>row.canEditExpectedDate||row.canEditPmcRequiredDate)||selection.selectedRowKeys.length>50000}
+        onClick={()=>{const eligible=selection.selectedRows.filter(row=>row.canEditExpectedDate||row.canEditPmcRequiredDate);const excluded=selection.selectedRows.length-eligible.length;if(excluded)message.info(`已排除 ${excluded} 条超出可修改数据范围的记录`);batchForm.resetFields();batchForm.setFieldValue('field',canEditPmcRequiredDate&&eligible.some(row=>row.canEditPmcRequiredDate)?'pmcRequiredDate':'rdExpectedDate');setBatchDateSelected(false);setBatchClear(false);setBatchSelection({...selection,selectedRows:eligible,selectedRowKeys:eligible.map(row=>row.id)});}}>批量修改</Button>:undefined}
+      rowActions={canEditExpectedDate||canEditPmcRequiredDate ? row => {const r=row as ReportRow;return <Space>{r.canEditPmcRequiredDate&&<Button size="small" aria-label="编辑生管要求日期" loading={loadingEdit} onClick={()=>{setEditingField('pmcRequiredDate');setEditing({...r,version:r.pmcRequiredDateVersion});form.setFieldValue('expectedDate',r.pmcRequiredDate?dayjs(r.pmcRequiredDate):null);}}>生管日期</Button>}{r.canEditExpectedDate&&<Button size="small" aria-label="编辑研发预计日期" icon={<EditOutlined />} loading={loadingEdit} onClick={()=>{setEditingField('rdExpectedDate');void openExpectedDateEditor(r);}}>研发日期</Button>}</Space>} : undefined}
       searchPlaceholder={view === 'detail' ? '搜索订单号、品号或品名' : view === 'orders' ? '搜索订单号' : '搜索事业部'} filterFields={fields.filter(field=>view === 'detail' ? detailKeys.includes(field.key) : view === 'orders' ? orderKeys.includes(field.key) : divisionKeys.includes(field.key))}
       serverData={{ total:result.data?.total ?? 0, resetKey:JSON.stringify(context), onQueryChange:setQuery }} scroll={{ x:'max-content' }} />
-    <Modal title="编辑研发预计日期" open={editing!==null} onCancel={()=>setEditing(null)} onOk={()=>void saveExpectedDate()} confirmLoading={saving} okText="保存" cancelText="取消" destroyOnHidden>
-      <Form form={form} layout="vertical" preserve={false} initialValues={{expectedDate:editing?.rdExpectedDate?dayjs(editing.rdExpectedDate):null}}>
-        <Form.Item name="expectedDate" label="研发预计日期">
-          <DatePicker aria-label="研发预计日期" format="YYYY-MM-DD" allowClear style={{width:'100%'}} />
+    <Modal title={`编辑${editingField==='rdExpectedDate'?'研发预计日期':'生管要求日期'}`} open={editing!==null} onCancel={()=>setEditing(null)} onOk={()=>void saveExpectedDate()} confirmLoading={saving} okText="保存" cancelText="取消" destroyOnHidden>
+      <Form form={form} layout="vertical" preserve={false} initialValues={{expectedDate:editing?(editingField==='rdExpectedDate'?editing.rdExpectedDate:editing.pmcRequiredDate)?dayjs(editingField==='rdExpectedDate'?editing.rdExpectedDate!:editing.pmcRequiredDate!):null:null}}>
+        <Form.Item name="expectedDate" label={editingField==='rdExpectedDate'?'研发预计日期':'生管要求日期'}>
+          <DatePicker aria-label={editingField==='rdExpectedDate'?'研发预计日期':'生管要求日期'} format="YYYY-MM-DD" allowClear style={{width:'100%'}} />
         </Form.Item>
         <Button type="link" onClick={()=>form.setFieldValue('expectedDate',null)}>清空日期</Button>
       </Form>
@@ -129,7 +147,7 @@ function ReportTable({ view, detailView }: { view: View; detailView: DetailView 
     <Modal title={<Space><span>批量修改</span><Tag>本次操作将修改 {batchSelection?.selectedRowKeys.length??0} 条数据</Tag></Space>} open={Boolean(batchSelection)} onCancel={()=>{if(!batchSaving)setBatchSelection(null);}} onOk={()=>void saveBatch()} okText="确定" cancelText="取消" confirmLoading={batchSaving} okButtonProps={{disabled:!batchSelection?.selectedRows.length||batchSelection.selectedRows.length>50000||(!batchClear&&!batchDateSelected)}} width={560} destroyOnHidden
       footer={(_,buttons)=><div style={{display:'flex',justifyContent:'space-between',width:'100%'}}><Button type="link" href={`/audit?resource=${encodeURIComponent(rdOrderBomReportResource)}&action=rd.order-bom.expected-date.batch-updated`}>查看修改记录</Button><Space><buttons.CancelBtn/><buttons.OkBtn/></Space></div>}>
       <Alert type="info" showIcon message="单次最多修改50000条数据。图片、附件、定位、手写签名、选择数据、查询、分割线、文字识别、按钮字段不支持批量修改。" style={{marginBottom:16}}/>
-      <Form form={batchForm} layout="vertical" onValuesChange={(_,values)=>setBatchDateSelected(Boolean(values.date))}><Form.Item label="请选择需要修改的字段" name="field" rules={[{required:true}]}><Select options={[{value:'rdExpectedDate',label:'研发预计日期'}]}/></Form.Item><Form.Item label="修改为" name="date" rules={[{required:!batchClear,message:'请选择日期或显式清空'}]}><DatePicker disabled={batchClear} format="YYYY-MM-DD" style={{width:'100%'}}/></Form.Item></Form>
+      <Form form={batchForm} layout="vertical" onValuesChange={(_,values)=>setBatchDateSelected(Boolean(values.date))}><Form.Item label="请选择需要修改的字段" name="field" rules={[{required:true}]}><Select options={[...(canEditPmcRequiredDate&&batchSelection?.selectedRows.some(row=>row.canEditPmcRequiredDate)?[{value:'pmcRequiredDate',label:'生管要求日期'}]:[]),...(canEditExpectedDate&&batchSelection?.selectedRows.some(row=>row.canEditExpectedDate)?[{value:'rdExpectedDate',label:'研发预计日期'}]:[])]}/></Form.Item><Form.Item label="修改为" name="date" rules={[{required:!batchClear,message:'请选择日期或显式清空'}]}><DatePicker disabled={batchClear} format="YYYY-MM-DD" style={{width:'100%'}}/></Form.Item></Form>
       <Button type="link" onClick={()=>{setBatchClear(value=>!value);batchForm.setFieldValue('date',null);setBatchDateSelected(false);}}>{batchClear?'改为统一设置日期':'显式清空日期'}</Button>
     </Modal>
     <Modal title="导入预览" open={Boolean(importPreview)} onCancel={()=>{if(!importing)setImportPreview(null);}} onOk={()=>void confirmImport()} okText="确认写入" cancelText="取消" confirmLoading={importing} okButtonProps={{disabled:!importPreview?.previewId||Boolean(importPreview?.errors?.length)}} width={760} destroyOnHidden>

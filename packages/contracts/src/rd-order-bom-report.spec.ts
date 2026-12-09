@@ -6,7 +6,7 @@ describe('R&D order BOM report contract', () => {
     expect(tableResourceRegistry.find(row => row.code === rdOrderBomReportResource)?.moduleCode).toBe('rd');
     expect(tableFilterResourceCapabilities[rdOrderBomReportResource]?.status).toBe('REGISTERED_AND_FILTERABLE');
     expect(tablePrintResourceCapabilityOf(rdOrderBomReportResource).status).toBe('PRINTABLE');
-    expect(tablePermissionFieldsFor(rdOrderBomReportResource).filter(field => field.editable).map(field=>field.key)).toEqual(['rdExpectedDate']);
+    expect(tablePermissionFieldsFor(rdOrderBomReportResource).filter(field => field.editable).map(field=>field.key)).toEqual(['pmcRequiredDate','rdExpectedDate']);
   });
   it('grants shared export defaults to readable preset groups only for this report', () => {
     expect(presetTableActionAllowed(rdOrderBomReportResource, 'VIEW_ALL', 'export')).toBe(true);
@@ -14,8 +14,8 @@ describe('R&D order BOM report contract', () => {
     expect(presetTableActionAllowed(rdOrderBomReportResource, 'ADD_ONLY', 'export')).toBe(false);
     expect(presetTableActionAllowed('mps-process-reports', 'VIEW_ALL', 'export')).toBe(false);
   });
-  it('keeps the allocation-specific date immediately after order date and separate summary contracts', () => {
-    expect(rdOrderBomDetailColumns.map(column => column[0])).toEqual(['divisionId','orderNumber','itemCode','itemName','orderDate','rdExpectedDate','allocationDate','customerDueDate','initialBomStatus','bomStatus','bomSources','bomApprovalDate','bomWaitingDays']);
+  it('keeps the independent business dates after order date and separate summary contracts', () => {
+    expect(rdOrderBomDetailColumns.map(column => column[0])).toEqual(['divisionId','orderNumber','itemCode','itemName','orderDate','pmcRequiredDate','rdExpectedDate','allocationDate','customerDueDate','initialBomStatus','bomStatus','bomSources','bomApprovalDate','bomWaitingDays']);
     const detailKeys=rdOrderBomDetailColumns.map(([key])=>key);
     expect(tablePermissionFieldsFor(rdOrderBomReportResource).filter(field=>detailKeys.includes(field.key as typeof detailKeys[number])).map(field=>field.key)).toEqual(detailKeys);
     expect(rdOrderBomOrderColumns.map(column => column[0])).toHaveLength(11);

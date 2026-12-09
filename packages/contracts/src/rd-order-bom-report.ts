@@ -8,7 +8,7 @@ export type RdOrderBomView = typeof rdOrderBomViews[number];
 
 export const rdOrderBomDetailColumns = [
   ["divisionId", "承接事业部"], ["orderNumber", "订单号"], ["itemCode", "品号"], ["itemName", "品名"],
-  ["orderDate", "下单日期"], ["rdExpectedDate", "研发预计日期"], ["allocationDate", "分配日期"], ["customerDueDate", "客户交期"],
+  ["orderDate", "下单日期"], ["pmcRequiredDate", "生管要求日期"], ["rdExpectedDate", "研发预计日期"], ["allocationDate", "分配日期"], ["customerDueDate", "客户交期"],
   ["initialBomStatus", "下单时BOM状态"], ["bomStatus", "BOM状态"], ["bomSources", "BOM来源系统"],
   ["bomApprovalDate", "BOM审核日期"], ["bomWaitingDays", "BOM等待天数"]
 ] as const;
@@ -33,6 +33,7 @@ export const rdOrderBomReportFields: TablePermissionFieldDefinition[] = [
   { key: "itemCode", label: "品号", type: "text", editable: false },
   { key: "itemName", label: "品名", type: "text", editable: false },
   { key: "orderDate", label: "下单日期", type: "date", editable: false },
+  { key: "pmcRequiredDate", label: "生管要求日期", type: "date", editable: true },
   { key: "rdExpectedDate", label: "研发预计日期", type: "date", editable: true },
   { key: "allocationDate", label: "分配日期", type: "date", editable: false },
   { key: "customerDueDate", label: "客户交期", type: "date", editable: false },

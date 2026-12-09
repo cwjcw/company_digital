@@ -15,6 +15,7 @@ describe('R&D order BOM report query source', () => {
   const dataSource={transaction:async (...args:any[])=>{const callback=args.at(-1);return callback({query:async(sql:string)=>{
     if(sql.includes('set_config')||sql.includes('SET TRANSACTION'))return [];
     if(sql.includes('DISTINCT record.division_id'))return [{value:division}];
+    if(sql.includes('jsonb_to_recordset'))return [];
     if(sql.includes('FROM mps_order_allocations'))return allocations;
     if(sql.includes('FROM rd_bom_sync_state'))return [state];
     if(sql.includes('FROM rd_bom_master_heads'))return heads;
@@ -34,8 +35,8 @@ describe('R&D order BOM report query source', () => {
   });
 
   it('ANDs detail presets after effective status resolution before totals, candidates, exports and pagination',async()=>{
-    const fixture=[{...allocations[0],trackedBomStatus:'Y',initialBomStatus:'N',rdExpectedDate:null,canEditExpectedDate:true},{...allocations[1],trackedBomStatus:'N',initialBomStatus:'Y',rdExpectedDate:'2026-12-20',canEditExpectedDate:false}];
-    const db:any={transaction:async(...args:any[])=>args.at(-1)({query:async(sql:string)=>sql.includes('FROM mps_order_allocations')?fixture:[]})};
+    const fixture=[{...allocations[0],trackedBomStatus:'Y',initialBomStatus:'N',rdExpectedDate:null,canEditExpectedDate:true},{...allocations[1],orderNumber:'SO-2',itemCode:'ITEM-2',trackedBomStatus:'N',initialBomStatus:'Y',rdExpectedDate:'2026-12-20',canEditExpectedDate:false}];
+    const db:any={transaction:async(...args:any[])=>args.at(-1)({query:async(sql:string)=>sql.includes('jsonb_to_recordset')?[{order_number:'SO-1',item_code:'ITEM-1',completed:true}]:sql.includes('FROM mps_order_allocations')?fixture:[]})};
     const reg={register:jest.fn()},sourceService=new RdOrderBomReportQueryService(db,reg as any,{} as any,{read:async()=>({enabled:true,match:()=>({status:'HAS_BOM',approvalDate:null,bomVerified:true}),syncText:'synthetic',warning:null})} as any);sourceService.onModuleInit();const source=reg.register.mock.calls[0][0];
     const query:any={actor,page:1,pageSize:1,search:'',context:{view:'detail'},fieldKeys:['bomStatus','initialBomStatus','rdExpectedDate'],action:'read'};
     const all=await source.listRows(query),done=await source.listRows({...query,context:{view:'detail',detailView:'completed'}}),hand=await source.listRows({...query,context:{view:'detail',detailView:'in-hand'}});
@@ -44,7 +45,7 @@ describe('R&D order BOM report query source', () => {
     expect((await source.listRows({...query,context:{view:'detail',detailView:'completed'},filterGroup:or})).rows[0].id).toBe('allocation-1');
     const candidates=await source.candidateValues({actor,context:{view:'detail',detailView:'in-hand'},fieldKey:'bomStatus',search:'',tableSearch:'',limit:50});expect(candidates.options).toEqual([{value:'N',label:'N'}]);
     expect((await source.printRows({...query,context:{view:'detail',detailView:'in-hand'},action:'export'})).rows[0].id).toBe('allocation-2');
-    fixture[1].trackedBomStatus='Y';expect((await source.listRows({...query,context:{view:'detail',detailView:'in-hand'}})).total).toBe(0);expect((await source.listRows({...query,context:{view:'detail',detailView:'completed'}})).total).toBe(2);
+    fixture[1].trackedBomStatus='Y';expect((await source.listRows({...query,context:{view:'detail',detailView:'in-hand'}})).total).toBe(1);expect((await source.listRows({...query,context:{view:'detail',detailView:'completed'}})).total).toBe(1);
     await expect(source.listRows({...query,context:{view:'detail',detailView:'invalid'}})).rejects.toThrow('二级视图无效');
     await expect(source.listRows({...query,context:{view:'orders',detailView:'completed'}})).rejects.toThrow('二级视图无效');
   });

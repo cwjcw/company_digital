@@ -10,6 +10,7 @@ vi.mock('../../api', () => ({ api: vi.fn(), ApiError: class ApiError extends Err
 vi.mock('../../shared/KdosDataTable', () => ({
   hasResourcePermission: () => true,
   hasFieldPermission: () => true,
+  useKdosTableEditMode: () => ({editing:false,canEdit:false}),
   KdosDataTable: (props: any) => <div data-testid="report-table">
     <span>{props.viewKey}</span>
     <span data-testid="column-titles">{props.columns.map((column: any) => column.title).join('|')}</span>
@@ -41,7 +42,7 @@ describe('研发中心订单BOM报表页面', () => {
     expect(screen.getByRole('tab', { name: '订单BOM汇总' })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: '事业部BOM统计' })).toBeInTheDocument();
     expect(await screen.findByText('rd-bom-detail')).toBeInTheDocument();
-    expect(screen.getByTestId('column-titles')).toHaveTextContent('承接事业部|订单号|品号|品名|下单日期|研发预计日期|分配日期|客户交期|下单时BOM状态|BOM状态|BOM来源系统|BOM审核日期|BOM等待天数');
+    expect(screen.getByTestId('column-titles')).toHaveTextContent('承接事业部|订单号|品号|品名|下单日期|生管要求日期|研发预计日期|分配日期|客户交期|下单时BOM状态|BOM状态|BOM来源系统|BOM审核日期|BOM等待天数');
     expect(screen.getByTestId('column-alignments')).toHaveTextContent(/^center(\|center)*$/);
     expect(screen.getByTestId('date-render')).toHaveTextContent('2026-11-10');
     expect(screen.getByTestId('empty-date-render')).toHaveTextContent('""');
@@ -62,14 +63,14 @@ describe('研发中心订单BOM报表页面', () => {
     for(const [label,key] of [['已完成','completed'],['在手','in-hand'],['全部','all']] as const){
       fireEvent.click(screen.getByText(label,{exact:true}));
       await waitFor(()=>expect(api).toHaveBeenCalledWith(expect.stringContaining(encodeURIComponent(JSON.stringify({view:'detail',detailView:key}))),expect.anything()));
-      expect(screen.getByText('rd-bom-detail')).toBeInTheDocument();expect(screen.getByRole('button',{name:'编辑'})).toBeInTheDocument();
+      expect(screen.getByText('rd-bom-detail')).toBeInTheDocument();expect(screen.getByRole('button',{name:'编辑研发预计日期'})).toBeInTheDocument();
     }
     fireEvent.click(screen.getByRole('tab',{name:'订单BOM汇总'}));expect(screen.queryByLabelText('订单BOM明细视图')).not.toBeInTheDocument();
   });
   it('uses the standard row-level edit action and allows a permitted user to clear and save the allocation-specific expected date', async () => {
     mount();
     await screen.findByText('rd-bom-detail');
-    fireEvent.click(screen.getByRole('button',{name:'编辑'}));
+    fireEvent.click(screen.getByRole('button',{name:'编辑研发预计日期'}));
     await waitFor(()=>expect(api).toHaveBeenCalledWith('/rd/reports/order-bom/allocation-1/rd-expected-date'));
     fireEvent.click(await screen.findByRole('button',{name:'清空日期'}));
     fireEvent.click(screen.getByRole('button',{name:/保\s*存/}));
@@ -91,7 +92,7 @@ describe('研发中心订单BOM报表页面', () => {
       : { rows:[],total:0,page:1,pageSize:100 } as never);
     mount();
     await screen.findByText('rd-bom-detail');
-    fireEvent.click(screen.getByRole('button',{name:'编辑'}));
+    fireEvent.click(screen.getByRole('button',{name:'编辑研发预计日期'}));
     await screen.findByRole('button',{name:'清空日期'});
     const dateInput=screen.getByLabelText('研发预计日期');
     fireEvent.click(dateInput);
@@ -102,7 +103,7 @@ describe('研发中心订单BOM报表页面', () => {
 
   it('offers shared selection, date batch update and update-template/import actions on the detail report',async()=>{
     mount();await screen.findByText('rd-bom-detail');
-    expect(screen.getByRole('button',{name:/下载导入模板/})).toBeInTheDocument();expect(screen.getByRole('button',{name:/upload 导入/})).toBeInTheDocument();
+    expect(screen.getByRole('button',{name:/下载研发日期模板/})).toBeInTheDocument();expect(screen.getByRole('button',{name:/upload 导入/})).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button',{name:'批量修改'}));
     expect(await screen.findByRole('dialog',{name:/批量修改/})).toBeInTheDocument();expect(screen.getByText('研发预计日期')).toBeInTheDocument();expect(screen.getByText('显式清空日期')).toBeInTheDocument();
   });

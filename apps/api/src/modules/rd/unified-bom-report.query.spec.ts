@@ -50,12 +50,12 @@ describe('Three-source existing report views',()=>{
  });
  it('does not return hidden fields or allow hidden-field filter/sort; applies read and export scopes',async()=>{
   const restricted={...actor,hasFieldPermission:(_r:string,key:string)=>key==='bomStatus'};
-  const result=await list('detail',{actor:restricted});expect(Object.keys(result.rows[0]).sort()).toEqual(['bomStatus','canEditExpectedDate','id']);
+  const result=await list('detail',{actor:restricted});expect(Object.keys(result.rows[0]).sort()).toEqual(['bomStatus','canEditExpectedDate','canEditPmcRequiredDate','id']);
   await expect(list('detail',{actor:restricted,filterGroup:{logic:'AND',rules:[{field:'bomSources',operator:'contains',value:'科加'}]}})).rejects.toThrow('不能按该字段筛选');
   await expect(list('detail',{actor:restricted,sortField:'bomSources'})).rejects.toThrow('不能按该字段排序');
   const scoped={...actor,isSystemAdmin:false,permissions:['rd-order-bom-report:*:read','rd-order-bom-report:*:export'],tableDataScopes:[{resource:'rd-order-bom-report',actions:['read'],scope:'OWN'},{resource:'rd-order-bom-report',actions:['export'],scope:'OWN'}]};
-  await list('detail',{actor:scoped,action:'export'});expect(sqls.at(-1)).toContain('record.tenant_id=$1');
-  expect(sqls.at(-1)?.match(/record.created_by/g)).toHaveLength(2);
+  await list('detail',{actor:scoped,action:'export'});const allocationQuery=sqls.filter(sql=>sql.includes('FROM mps_order_allocations record')).at(-1)!;expect(allocationQuery).toContain('record.tenant_id=$1');
+  expect(allocationQuery.match(/record.created_by/g)).toHaveLength(2);
  });
  it('unverified N stays N and does not accumulate a claimed confirmed missing-BOM wait',async()=>{
   unified.read.mockResolvedValueOnce({enabled:true,match:createUnifiedBomMatcher(heads,false),syncText:'科加智能：异常',warning:'科加智能：异常'});

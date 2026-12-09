@@ -36,6 +36,6 @@ describe('R&D report service → public rows HTTP capability contract',()=>{
  it('keeps hidden business fields hidden and cannot accept client-granted capabilities',async()=>{
   Object.assign(actor,{isSystemAdmin:false,permissions:['rd-order-bom-report:*:read','rd-order-bom-report:bomStatus:read'],tableDataScopes:[{resource:'rd-order-bom-report',scope:'ALL',actions:['read']}]});
   const {body}=await request(app.getHttpServer()).get('/api/v1/table-filters/rows').query({resource:'rd-order-bom-report',canEditExpectedDate:'true',fieldKeys:'itemCode',context:JSON.stringify({view:'detail',canEditExpectedDate:true})}).expect(200);
-  expect(body.rows[0]).toEqual({id:'22222222-2222-4222-8222-222222222222',bomStatus:'N',canEditExpectedDate:false});
+  expect(body.rows[0]).toEqual({id:'22222222-2222-4222-8222-222222222222',bomStatus:'N',canEditExpectedDate:false,canEditPmcRequiredDate:false});
  });
 });

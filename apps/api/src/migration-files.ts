@@ -61,6 +61,13 @@ export function rdBomMasterIndexMigrationFiles(directory: string): string[] {
   return files;
 }
 
+/** Additive R&D PMC required-date migration; selects exactly this migration only. */
+export function rdPmcRequiredBomDateMigrationFiles(directory: string): string[] {
+  const files=discoverMigrationFiles(directory).filter(file=>/1796760000000-RdPmcRequiredBomDate\.(?:ts|js)$/.test(path.basename(file)));
+  if(files.length!==1)throw Error('R&D PMC required BOM date requires exactly migration 1796760000000');
+  return files;
+}
+
 /** The audited demand-identity repair is an isolated one-migration release. */
 export function auditedDemandIdentityTransferMigrationFiles(directory: string): string[] {
   const files = discoverMigrationFiles(directory).filter(file => /1722920128000-MpsAuditedDemandIdentityTransfer\.(?:ts|js)$/.test(path.basename(file)));
