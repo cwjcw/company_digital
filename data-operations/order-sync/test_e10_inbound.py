@@ -102,6 +102,16 @@ class E10InboundTests(unittest.TestCase):
         self.assertEqual(record['quantity'],'-1.000001');self.assertEqual(record['statusCode'],'UNVERIFIED')
         self.assertEqual(record['rawPayload']['header_status'],'N')
 
+    def test_ambiguous_candidate_evidence_is_deterministic_under_source_row_reordering(self):
+        candidates=[{'order_id':'B','line_id':'2','schedule_id':'3'},{'order_id':'A','line_id':'1','schedule_id':'4'}]
+        source=FakeSource(reconcile=[candidates,list(reversed(candidates))])
+        ambiguous=dict(row(),candidate_order_count=2,link_stable=0,source_order_id=None)
+        first=sync.record(source,'inbound_detail',inbound.TABLE,ambiguous)
+        second=sync.record(source,'inbound_detail',inbound.TABLE,ambiguous)
+        self.assertEqual(first['contentHash'],second['contentHash'])
+        self.assertEqual(first['rawPayload']['association_candidates'],second['rawPayload']['association_candidates'])
+        self.assertFalse(first['orderLinkStable'])
+
     def test_sql_requires_verified_production_category_ledger_item_and_unit(self):
         sql=inbound.initial_sql()
         for evidence in ["doc.CATEGORY=N'5A'","ledger.ledger_quantity=d.ACCEPTED_INVENTORY_QTY*doc.STOCK_ACTION","od.ITEM_ID=d.ITEM_ID","link.order_count=1 AND link.unit_count=1","md.DEMAND_DOC_RTK=N'SALES_ORDER_DOC.SALES_ORDER_DOC_D.SALES_ORDER_DOC_SD'","h.DOC_DATE>=%s"]:

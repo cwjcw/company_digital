@@ -244,7 +244,7 @@ def record(source:Source,stream:str,table:str,row:dict,overlap=False)->dict:
           JOIN dbo.SALES_ORDER_DOC_D od ON od.SALES_ORDER_DOC_D_ID=sd.SALES_ORDER_DOC_D_ID
           JOIN dbo.MO_RECEIPT_D receipt ON receipt.MO_ID=md.MO_ID AND receipt.ITEM_ID=od.ITEM_ID
           WHERE receipt.MO_RECEIPT_D_ID=CONVERT(uniqueidentifier,%s)""",(sid,),operation="保留E10入库多订单关联证据")
-        row["association_candidates"]=[{key:str(value) for key,value in candidate.items()} for candidate in row["association_candidates"]]
+        row["association_candidates"]=sorted([{key:str(value) for key,value in candidate.items()} for candidate in row["association_candidates"]],key=lambda candidate:(candidate["order_id"],candidate["line_id"],candidate["schedule_id"]))
     payload={k:(iso(v) if isinstance(v,datetime) else str(v) if type(v).__name__=="Decimal" else v) for k,v in row.items()}
     return {"sourceSystem":source.system,"sourceDatabase":source.database,"sourceTable":table,"sourceId":sid,
       "recordType":{"order_header":"ORDER_HEADER","order_detail":"ORDER_LINE","delivery_plan":"DELIVERY_PLAN","outbound_detail":"OUTBOUND_LINE","outbound_initial":"OUTBOUND_LINE","inbound_detail":"INBOUND_LINE","inventory":"INVENTORY"}[stream],
