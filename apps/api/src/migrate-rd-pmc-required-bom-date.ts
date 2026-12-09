@@ -20,7 +20,7 @@ export async function migrateRdPmcRequiredBomDate() {
     if(applied){if(!state.date_exists||!state.version_exists)throw new Error('Migration ledger/schema mismatch');return[];}
     if(state.date_exists||state.version_exists)throw new Error('Migration schema exists without ledger entry; inspect without changing ledger');
     const rows=await db.runMigrations({transaction:'all'});
-    if(rows.length!==1||rows[0]?.name!=='RdPmcRequiredBomDate1796760000')throw new Error('Unexpected migration set was executed');
+    if(rows.length!==1||rows[0]?.name!=='RdPmcRequiredBomDate1796760000000')throw new Error('Unexpected migration set was executed');
     return rows;
   }finally{await db.destroy();}
 }
