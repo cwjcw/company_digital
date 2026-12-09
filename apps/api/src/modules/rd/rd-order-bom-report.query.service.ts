@@ -542,22 +542,30 @@ export class RdOrderBomReportQueryService {
           GROUP BY a.order_number,a.item_code
         ), origins AS (
           SELECT t.order_number,t.item_code,r.source_system,r.source_database,r.source_order_id
-          FROM targets t JOIN erp_staging_raw_records r ON r.tenant_id=$1 AND r.record_type='ORDER_LINE'
-            AND r.source_active AND r.order_number=t.order_number AND r.item_code=t.item_code
-            AND COALESCE(r.is_cancelled,false)=false
-            AND ((r.source_system='E10' AND r.status_code='Y') OR (r.source_system='T+' AND r.status_code='189'))
-            AND NULLIF(r.source_order_id,'') IS NOT NULL
+          FROM targets t JOIN LATERAL (
+            SELECT r.source_system,r.source_database,r.source_order_id
+            FROM erp_staging_raw_records r
+            WHERE r.tenant_id=$1 AND r.record_type='ORDER_LINE' AND r.source_active
+              AND r.order_number=t.order_number AND r.item_code=t.item_code
+              AND COALESCE(r.is_cancelled,false)=false
+              AND ((r.source_system='E10' AND r.status_code='Y') OR (r.source_system='T+' AND r.status_code='189'))
+              AND NULLIF(r.source_order_id,'') IS NOT NULL
+          ) r ON true
           GROUP BY t.order_number,t.item_code,r.source_system,r.source_database,r.source_order_id
         ), origin_counts AS (
           SELECT order_number,item_code,COUNT(*) origin_count,MIN(source_system) source_system,MIN(source_database) source_database,MIN(source_order_id) source_order_id
           FROM origins GROUP BY order_number,item_code
         ), receipts AS (
           SELECT o.order_number,o.item_code,SUM(COALESCE(i.quantity,0))::numeric received
-          FROM origin_counts o JOIN erp_staging_raw_records i ON i.tenant_id=$1 AND i.source_system=o.source_system
-            AND i.source_database=o.source_database AND i.record_type='INBOUND_LINE' AND i.source_active
-            AND i.order_link_stable AND i.source_order_id=o.source_order_id AND i.item_code=o.item_code
-            AND COALESCE(i.is_cancelled,false)=false
-            AND (i.source_system<>'T+' OR i.status_code='189')
+          FROM origin_counts o JOIN LATERAL (
+            SELECT i.quantity
+            FROM erp_staging_raw_records i
+            WHERE i.tenant_id=$1 AND i.source_system=o.source_system AND i.source_database=o.source_database
+              AND i.record_type='INBOUND_LINE' AND i.source_active AND i.order_link_stable
+              AND i.source_order_id=o.source_order_id AND i.item_code=o.item_code
+              AND COALESCE(i.is_cancelled,false)=false
+              AND (i.source_system<>'T+' OR i.status_code='189')
+          ) i ON true
           GROUP BY o.order_number,o.item_code
         )
         SELECT d.order_number,d.item_code,(o.origin_count=1 AND d.demand>0 AND COALESCE(r.received,0)>=d.demand) AS completed

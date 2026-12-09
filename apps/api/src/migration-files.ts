@@ -68,6 +68,13 @@ export function rdPmcRequiredBomDateMigrationFiles(directory: string): string[] 
   return files;
 }
 
+/** Exact completion-lookup indexes only; the migration builds them concurrently. */
+export function rdBomInboundLookupIndexMigrationFiles(directory: string): string[] {
+  const files=discoverMigrationFiles(directory).filter(file=>/1796760100000-RdBomInboundLookupIndexes\.(?:ts|js)$/.test(path.basename(file)));
+  if(files.length!==1)throw new Error('R&D BOM inbound lookup indexes require exactly migration 1796760100000');
+  return files;
+}
+
 /** The audited demand-identity repair is an isolated one-migration release. */
 export function auditedDemandIdentityTransferMigrationFiles(directory: string): string[] {
   const files = discoverMigrationFiles(directory).filter(file => /1722920128000-MpsAuditedDemandIdentityTransfer\.(?:ts|js)$/.test(path.basename(file)));

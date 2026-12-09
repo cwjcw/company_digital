@@ -35,11 +35,12 @@ describe('R&D order BOM report query source', () => {
   });
 
   it('ANDs detail presets after effective status resolution before totals, candidates, exports and pagination',async()=>{
-    const fixture=[{...allocations[0],trackedBomStatus:'Y',initialBomStatus:'N',rdExpectedDate:null,canEditExpectedDate:true},{...allocations[1],orderNumber:'SO-2',itemCode:'ITEM-2',trackedBomStatus:'N',initialBomStatus:'Y',rdExpectedDate:'2026-12-20',canEditExpectedDate:false}];
-    const db:any={transaction:async(...args:any[])=>args.at(-1)({query:async(sql:string)=>sql.includes('jsonb_to_recordset')?[{order_number:'SO-1',item_code:'ITEM-1',completed:true}]:sql.includes('FROM mps_order_allocations')?fixture:[]})};
+    const fixture=[{...allocations[0],trackedBomStatus:'Y',initialBomStatus:'N',rdExpectedDate:null,canEditExpectedDate:true},{...allocations[1],orderNumber:'SO-2',itemCode:'ITEM-2',trackedBomStatus:'N',initialBomStatus:'Y',rdExpectedDate:'2026-12-20',canEditExpectedDate:false}],completionSql:string[]=[];
+    const db:any={transaction:async(...args:any[])=>args.at(-1)({query:async(sql:string)=>{if(sql.includes('jsonb_to_recordset')){completionSql.push(sql);return[{order_number:'SO-1',item_code:'ITEM-1',completed:true}];}return sql.includes('FROM mps_order_allocations')?fixture:[];}})};
     const reg={register:jest.fn()},sourceService=new RdOrderBomReportQueryService(db,reg as any,{} as any,{read:async()=>({enabled:true,match:()=>({status:'HAS_BOM',approvalDate:null,bomVerified:true}),syncText:'synthetic',warning:null})} as any);sourceService.onModuleInit();const source=reg.register.mock.calls[0][0];
     const query:any={actor,page:1,pageSize:1,search:'',context:{view:'detail'},fieldKeys:['bomStatus','initialBomStatus','rdExpectedDate'],action:'read'};
     const all=await source.listRows(query),done=await source.listRows({...query,context:{view:'detail',detailView:'completed'}}),hand=await source.listRows({...query,context:{view:'detail',detailView:'in-hand'}});
+    expect(completionSql[0]).toContain("JOIN LATERAL (");expect(completionSql[0]).toContain("r.order_number=t.order_number AND r.item_code=t.item_code");expect(completionSql[0]).toContain("i.source_order_id=o.source_order_id AND i.item_code=o.item_code");
     expect(all.total).toBe(done.total+hand.total);expect(done.rows[0]).toMatchObject({id:'allocation-1',bomStatus:'Y',canEditExpectedDate:true});expect(hand.rows[0]).toMatchObject({id:'allocation-2',bomStatus:'N',canEditExpectedDate:false});
     const or={logic:'OR',rules:[{field:'bomStatus',operator:'eq',value:'N'},{field:'initialBomStatus',operator:'eq',value:'N'}]};
     expect((await source.listRows({...query,context:{view:'detail',detailView:'completed'},filterGroup:or})).rows[0].id).toBe('allocation-1');
