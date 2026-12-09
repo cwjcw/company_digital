@@ -3,6 +3,7 @@ import { DataSource } from 'typeorm';
 import type { PostgresConnectionOptions } from 'typeorm/driver/postgres/PostgresConnectionOptions';
 import dataSource from './data-source';
 import { rdBomInboundLookupIndexMigrationFiles } from './migration-files';
+import { rdBomOrderLineIdentityIndexSql, rdBomInboundLineIdentityIndexSql } from './migrations/1796760100000-RdBomInboundLookupIndexes';
 
 const indexNames=['idx_erp_staging_raw_order_line_identity','idx_erp_staging_raw_inbound_line_identity'];
 function validExpectedIndex(name:string,definition:string,valid:boolean,ready:boolean) {
@@ -30,7 +31,9 @@ export async function migrateRdBomInboundLookupIndexes() {
       WHERE c.relname=ANY($1::text[])`,[indexNames]);
     for(const index of existing)if(!validExpectedIndex(index.name,index.definition,index.valid,index.ready))throw new Error(`Unexpected or invalid index state: ${index.name}`);
     if(applied){if(existing.length!==indexNames.length)throw new Error('Migration ledger/index mismatch');return[];}
-    const rows=await db.runMigrations({transaction:'each'});
+    if(!existing.some(index=>index.name===indexNames[0]))await db.query(rdBomOrderLineIdentityIndexSql(true));
+    if(!existing.some(index=>index.name===indexNames[1]))await db.query(rdBomInboundLineIdentityIndexSql(true));
+    const rows=await db.runMigrations({transaction:'all'});
     if(rows.length!==1||rows[0]?.name!=='RdBomInboundLookupIndexes1796760100000')throw new Error('Unexpected migration set was executed');
     return rows;
   }finally{await db.destroy();}
