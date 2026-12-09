@@ -8,7 +8,7 @@ describe("administrator grant R&D module constraint migration", () => {
     expect(query.mock.calls[0][0]).toContain("DROP CONSTRAINT IF EXISTS ck_administrator_grants_modules");
     expect(query.mock.calls[1][0]).toContain("ADD CONSTRAINT ck_administrator_grants_modules");
     for (const code of ["project-task", "finance", "abnormal-expense", "rd", "knowledge"]) {
-      expect(query.mock.calls[1][0]).toContain(`\"${code}\"`);
+      expect(query.mock.calls[1][0]).toContain(`"${code}"`);
     }
   });
 
