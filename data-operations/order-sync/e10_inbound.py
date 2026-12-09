@@ -27,8 +27,8 @@ def projection(limit=1000):
     # Aggregate demand evidence BEFORE joining: multiple schedules/lines must
     # never multiply one physical receipt. An ambiguous line ID is left null.
     return f"""SELECT TOP ({limit}) d.MO_RECEIPT_D_ID source_id,
-      CASE WHEN link.order_count=1 THEN link.order_id END source_order_id,
-      CASE WHEN link.order_count=1 AND link.line_count=1 THEN link.line_id END source_order_line_id,
+      CASE WHEN link.order_count=1 THEN CONVERT(uniqueidentifier,link.order_id) END source_order_id,
+      CASE WHEN link.order_count=1 AND link.line_count=1 THEN CONVERT(uniqueidentifier,link.line_id) END source_order_line_id,
       CASE WHEN link.order_count=1 THEN link.order_number END order_number,
       h.DOC_DATE business_date,modified.modified_at,
       CASE WHEN link.order_count=1 THEN link.customer_code END customer_code,

@@ -112,6 +112,16 @@ class E10InboundTests(unittest.TestCase):
         self.assertEqual(first['rawPayload']['association_candidates'],second['rawPayload']['association_candidates'])
         self.assertFalse(first['orderLinkStable'])
 
+    def test_order_identity_is_returned_as_native_uuid_to_match_existing_order_adapter(self):
+        from uuid import UUID
+        sql=inbound.projection()
+        self.assertIn('CONVERT(uniqueidentifier,link.order_id) END source_order_id',sql)
+        self.assertIn('CONVERT(uniqueidentifier,link.line_id) END source_order_line_id',sql)
+        source=FakeSource();identity=UUID('AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE')
+        fact=sync.record(source,'inbound_detail',inbound.TABLE,dict(row(),source_order_id=identity,source_order_line_id=identity))
+        self.assertEqual(fact['sourceOrderId'],str(identity))
+        self.assertEqual(fact['sourceOrderLineId'],str(identity))
+
     def test_sql_requires_verified_production_category_ledger_item_and_unit(self):
         sql=inbound.initial_sql()
         for evidence in ["doc.CATEGORY=N'5A'","ledger.ledger_quantity=d.ACCEPTED_INVENTORY_QTY*doc.STOCK_ACTION","od.ITEM_ID=d.ITEM_ID","link.order_count=1 AND link.unit_count=1","md.DEMAND_DOC_RTK=N'SALES_ORDER_DOC.SALES_ORDER_DOC_D.SALES_ORDER_DOC_SD'","h.DOC_DATE>=%s"]:
