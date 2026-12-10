@@ -695,4 +695,4 @@ V5.1运行记录入口：本节以上带日期的“未启用/拟用”均为当
 - 运行身份：原同步API key/受保护Application批次命令，源连接basic_code.MSSQLDatabase只读、READ COMMITTED；租户/系统/账套/表/源ID幂等。原flock与run持久游标防并发；独立补跑亦必须持相同/tmp/kdos-erp-order-sync-e10-main.lock。
 - 新流开关KDOS_E10_INBOUND_ENABLED默认false，防止工作区脚本早于API发布运行；严格迁移/API部署后手工inbound补跑，仅新增流2026-01-01起历史，然后既有消费者排空并对账，最后启用原入口新增流。实际新增流启用时刻、最近运行/水位、备份与发布SHA统一记录在本机受限验收报告，不从代码存在推断运行PASS。
 - 增量：联合头/行/关联/流水修改时间＋UUID、2分钟重叠；每轮至多2000既有身份重读，覆盖无CT子表/引用删除，约ceil(有效及保留来源行/2000)×30分钟完成一轮；上轮完成时间存e10_inbound_reconcile.cursor_after.cycleCompletedAt。失败不推进对应批次水位，不将失败扫描当删除；失败/恢复沿原运行审计及现有告警，不新增收件人/业务消息。
-- 补偿/回滚：保留bootstrap snapshotAt/complete及页游标，修复后按原锁/原命令续传；关闭新增流开关，部署上版应用，保留原始/事件/正式ID，不回退覆盖数据库或重置T+任务。负责人沿用ERP-001/005运行维护。上线证据及最终状态入口：`outputs/KDOS_E10_FINISHED_GOODS_INBOUND_ACCEPTANCE.md`（本机受限，含真实ERP统计，不提交Git）。
+- 补偿/回滚：保留bootstrap snapshotAt/complete及页游标，修复后按原锁/原命令续传；已有E10事实时须关闭新增流，并按docs/operations/E10_FINISHED_GOODS_INBOUND.md通过受保护批次Application暂停E10发布、在新版本排空投影后才回滚应用，避免旧BOM查询误读新增事实；恢复前完整核对/投影追平。保留原始/事件/正式ID，不回退覆盖数据库或重置T+任务。负责人沿用ERP-001/005运行维护。上线证据及最终状态入口：`outputs/KDOS_E10_FINISHED_GOODS_INBOUND_ACCEPTANCE.md`（本机受限，含真实ERP统计，不提交Git）。
