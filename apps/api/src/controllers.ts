@@ -1004,16 +1004,26 @@ export class AdminController {
     return { imported: grouped.size, sourceRows: Math.max(0, sheet.rowCount - 1) };
   }
 
+  @Get("organization-units/:id/approver")
+  approvalOptions(@Param("id") id: string, @Req() req: UserRequest) {
+    requireTableAdministrator(req, "organization");
+    return this.adminQueries.approverOptions(id, req.user.tenantId ?? process.env.KDOS_DEFAULT_TENANT_CODE ?? "KAINAN");
+  }
+
+  @Patch("organization-units/:id/approver")
+  setApprover(@Param("id") id: string, @Body() body: {approvalUserId:string|null; expectedVersion:number}, @Req() req: UserRequest) {
+    requireTableAdministrator(req, "organization");
+    return this.adminApplication.setApprover(req.user.tenantId ?? process.env.KDOS_DEFAULT_TENANT_CODE ?? "KAINAN", id, body, {
+      userId:req.user.sub, name:req.user.displayName ?? req.user.username, requestId:req.requestId
+    });
+  }
+
   @Post("organization-units")
-  async createOrganizationUnit(@Body() body: { name: string; level: number; parentId?: string | null; division?: string | null; sortOrder?: number }, @Req() req: UserRequest) {
+  async createOrganizationUnit(@Body() body: { name: string; level: number; parentId?: string | null; division?: string | null; sortOrder?: number; leaderUserIds?: string[] }, @Req() req: UserRequest) {
     this.admin(req);
-    if (!body.name?.trim() || !Number.isInteger(Number(body.level)) || Number(body.level) < 1 || Number(body.level) > 5) throw new BadRequestException("组织名称必填，层级只能为 1 至 5 级");
-    if (Number(body.level) > 1 && !body.parentId) throw new BadRequestException("第二级至第五级必须选择上级组织");
-    if (body.parentId) {
-      const parent = await this.organizationUnits.findOneBy({ id: body.parentId });
-      if (!parent || parent.level !== Number(body.level) - 1) throw new BadRequestException("上级组织必须是相邻的上一级");
-    }
-    return this.organizationUnits.save({ name: body.name.trim(), level: Number(body.level), parentId: body.parentId ?? null, division: body.division?.trim() || null, sortOrder: Number(body.sortOrder ?? 0), enabled: true });
+    return this.adminApplication.createOrganization(req.user.tenantId ?? process.env.KDOS_DEFAULT_TENANT_CODE ?? "KAINAN",body,{
+      userId:req.user.sub,name:req.user.displayName??req.user.username,requestId:req.requestId
+    });
   }
 
   @Patch("organization-units/:id")

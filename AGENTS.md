@@ -70,3 +70,6 @@ See `ARCHITECTURE.md`, `SECURITY.md`, `docs/runbook.md`, and `docs/integration-g
 ## 额外运杂费AI判责
 
 涉及额外运杂费AI判责、信息完整性、无SOP技能判断、历史责任双指标和结构化模型输出时，读取 [.agents/skills/extra-logistics-expense-judgment/SKILL.md](.agents/skills/extra-logistics-expense-judgment/SKILL.md)。该Skill不授予直接数据库访问、审批写入或经济处罚权限；运行状态、密钥和真实模型验收单列报告。
+
+## 全局部门审批人
+审批流程涉及部门、中心负责人、主管、经理、领导等组织审批角色或维护权限审批人时，先读 .agents/skills/department-approval-resolver/SKILL.md。通过公共解析服务读取权限审批人，失效待配置。明确人员节点和既有任务快照独立保留。

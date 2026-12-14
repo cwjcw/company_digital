@@ -131,6 +131,7 @@ export class OrganizationUnit extends AuditedEntity {
   @Column({ default: true }) enabled!: boolean;
   @Column({ name: "sort_order", type: "integer", default: 0 }) sortOrder!: number;
   @Column({ name: "leader_user_ids", type: "jsonb", default: () => "'[]'" }) leaderUserIds!: string[];
+  @Column({ name: "approval_user_id", type: "uuid", nullable: true }) approvalUserId!: string | null;
 }
 
 @Entity("contacts")

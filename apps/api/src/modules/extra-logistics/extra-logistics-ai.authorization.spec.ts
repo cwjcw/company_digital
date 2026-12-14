@@ -18,3 +18,13 @@ it('preserves a configured ordinary reader actual field and custom data limits w
   const limited={...actor,permissions:['extra-logistics-expenses:*:read','extra-logistics-expenses:description:read','extra-logistics-expenses:description:update','sales-delivery-lines:*:export','users:*:read'],tableDataScopes:[{resource:'extra-logistics-expenses',scope:'CUSTOM',actions:['read','update'],rules:[{fieldKey:'initiator_id',operator:'EQ',value:actor.userId}]},{resource:'users',scope:'ALL',actions:['read']}]};
   const reader=aiReadActor(limited);expect(reader.permissions).toEqual(['extra-logistics-expenses:*:read','extra-logistics-expenses:description:read']);expect(reader.tableDataScopes).toEqual([{...limited.tableDataScopes[0],actions:['read']}]);expect(aiAuthorizationFingerprint(aiReadActor({...limited,permissions:limited.permissions.filter(permission=>permission!=='extra-logistics-expenses:description:read')}))).not.toBe(aiAuthorizationFingerprint(reader));
 });
+
+it('grants the new flow only the production fields needed to verify this order',()=>{
+  const principal={...actor,isSystemAdmin:true,permissions:['*']};
+  expect(aiReadActor(principal).permissions.some(k=>k.startsWith('mps-'))).toBe(false);
+  const reader=aiReadActor(principal,true);
+  expect(reader.permissions).toContain('mps-weekly-plans:customerCode:read');
+  expect(reader.permissions).toContain('mps-process-reports:productionQuantity:read');
+  expect(reader.permissions).not.toContain('mps-weekly-plans:remark:read');
+  expect(reader.permissions.every(key=>key.endsWith(':read'))).toBe(true);
+});

@@ -1,3 +1,6 @@
+import { classifiedDetail } from './classified.query';
+import { taskAccess } from './classified.application';
+import { canAppeal } from './classified.domain';
 import { archiveField, archiveCopySource, archiveScope } from './extra-logistics-archive.query';
 import { approvalAssert, approvalField, approvalScope } from './extra-logistics-approval.policy';
 import { approvalRecordSource } from './extra-logistics-approval.source';
@@ -48,9 +51,15 @@ export async function logisticsFile(file:Express.Multer.File|undefined,purpose:L
 export class ExtraLogisticsFiles {
   constructor(private readonly app:ExtraLogisticsApplication,private readonly commands:AbnormalExpenseBasicsApplication,@Inject(OBJECT_STORAGE) private readonly storage:ObjectStorage){}
   private field(purpose:string):string{if(!Object.hasOwn(logisticsFileFields,purpose))throw new BadRequestException('附件用途无效');return logisticsFileFields[purpose as LogisticsFilePurpose];}
-  async upload(file:Express.Multer.File|undefined,purpose:string,actor:ExpenseActor){
+  async upload(file:Express.Multer.File|undefined,purpose:string,actor:ExpenseActor,taskId?:string){
     const field=this.field(purpose),mayCreate=logisticsCan(actor,'create');
-    if(!(mayCreate||logisticsCan(actor,'update'))||!(logisticsField(actor,field,'update')||mayCreate&&(logisticsField(actor,field)||!logisticsCan(actor))))throw new ForbiddenException('无附件上传权限');
+    if(taskId){
+      taskAccess(actor);taskAccess(actor,true);
+      await this.app.transaction(actor,async m=>{
+        const [task]=await m.query("SELECT * FROM classified_tasks WHERE tenant_id=$1 AND id=$2 AND assignee_id=$3",[actor.tenantId,expenseUuid(taskId),actor.userId]);
+        if(!task||!(purpose==='SOP'&&task.kind==='DEPARTMENT'&&task.status==='PENDING'||purpose==='SOP'&&task.kind==='PERSONAL'&&['MANUAL','REJUDGE'].includes(task.status)||purpose==='EVIDENCE'&&canAppeal(task,actor.userId!,new Date())))throw new ForbiddenException('任务无附件权限');
+      });
+    }else if(!(mayCreate||logisticsCan(actor,'update'))||!(logisticsField(actor,field,'update')||mayCreate&&(logisticsField(actor,field)||!logisticsCan(actor))))throw new ForbiddenException('无附件上传权限');
     const value=await logisticsFile(file,purpose as LogisticsFilePurpose),id=uuidv7();
     // Authenticate before writing object bytes, then recheck inside the command.
     await this.app.transaction(actor,async()=>undefined);
@@ -61,10 +70,19 @@ export class ExtraLogisticsFiles {
       return {id,name:value.name,size:value.body.length,compressed:value.compressed,extractionStatus:'PENDING'};
     });}catch(error){await this.storage.delete(stored.key).catch(()=>undefined);throw error;}
   }
-  async download(id:string,actor:ExpenseActor,taskId?:string,archiveCopyId?:string){
+  async download(id:string,actor:ExpenseActor,taskId?:string,archiveCopyId?:string,classifiedId?:string){
+    if(classifiedId){
+      const detail=await classifiedDetail(this.commands,classifiedId,actor);
+      const files=[...detail.application.product_files,...detail.application.evidence_files,...detail.tasks.flatMap((task:ExpenseRow)=>[...(task.payload.files??[]),...(task.payload.sopFiles??[])])];
+      if(!files.some(f=>f.id===id))throw new ForbiddenException('无此附件访问权限');
+    }
     const file:ExpenseRow=await this.app.transaction(actor,async m=>{
       const [record]=await m.query('SELECT * FROM extra_logistics_attachments WHERE tenant_id=$1 AND id=$2::uuid',[actor.tenantId,expenseUuid(id,'附件')]);
       if(!record)throw new NotFoundException('附件不存在或无权访问');const field=this.field(record.purpose);
+      if(record.classified_id||classifiedId){
+        if(!classifiedId||record.classified_id!==classifiedId)throw new ForbiddenException('无此附件访问权限');
+        return record;
+      }
       if(archiveCopyId){const params:unknown[]=[actor.tenantId,expenseUuid(archiveCopyId,'归档抄送')],scope=archiveScope(actor,params);const [copy]=await m.query(`SELECT record.expense_id,record.business_snapshot FROM ${archiveCopySource} record WHERE record.tenant_id=$1 AND record.id=$2::uuid AND (${scope})`,params);if(!copy||copy.expense_id!==record.expense_id||!archiveField(actor,field)||!copy.business_snapshot[field]?.some((item:ExpenseRow)=>item.id===record.id))throw new ForbiddenException('归档抄送无此私有附件访问权限');return record;}
       if(taskId){
         approvalAssert(actor);if(!approvalField(actor,field))throw new ForbiddenException('无审批附件字段读取权限');

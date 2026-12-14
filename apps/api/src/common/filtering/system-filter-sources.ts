@@ -77,7 +77,7 @@ const SOURCES: Source[] = [
     authorize: authorized(systemModule, "仅系统管理员或系统管理模块管理员可以访问组织架构"),
     columns: {
       name: "name", parentId: "parent_id", wechatDepartmentId: "wechat_department_id", level: "level", division: "division",
-      leaderUserIds: "leader_user_ids", enabled: "enabled", sortOrder: "sort_order",
+      approvalUserId: "approval_user_id", version: "version", leaderUserIds: "leader_user_ids", enabled: "enabled", sortOrder: "sort_order",
       createdBy: "created_by", createdAt: "created_at", updatedBy: "updated_by", updatedAt: "updated_at"
     },
     expressions: {
@@ -89,6 +89,7 @@ const SOURCES: Source[] = [
           FROM organization_units parent JOIN chain ON parent.id = chain.parent_id
         ) SELECT path FROM chain ORDER BY depth DESC LIMIT 1)`,
       /* 返回 jsonb 数组（前端按数组渲染）；筛选时按聚合文本做包含匹配。 */
+      approverLabel: `CASE WHEN record.approval_user_id IS NULL THEN '待配置' ELSE COALESCE((SELECT member.display_name FROM users member WHERE member.id=record.approval_user_id AND member.enabled),'人员已停用，待配置') END`,
       leaderNames: `(SELECT COALESCE(jsonb_agg(member.display_name ORDER BY member.display_name),'[]'::jsonb) FROM jsonb_array_elements_text(record.leader_user_ids) AS leader(user_id) JOIN users member ON member.id = leader.user_id::uuid)`,
       memberCount: `(SELECT count(*) FROM users member WHERE member.enabled = true AND member.department_paths @> to_jsonb(ARRAY[record.name::text]))`
     },

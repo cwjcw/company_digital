@@ -138,7 +138,7 @@ export class ContactSyncApplicationService {
     }
     if (dryRun) return { dryRun: true, ...preview };
     return this.dataSource.transaction(async (manager) => {
-      const existingOrganizations = await manager.find(OrganizationUnit, { order: { level: "ASC", sortOrder: "ASC" } });
+      const existingOrganizations = await manager.find(OrganizationUnit, { lock: {mode:"pessimistic_write"}, order: { level: "ASC", sortOrder: "ASC" } });
       const existingByExternalId = new Map(existingOrganizations.filter((entry) => entry.wechatDepartmentId).map((entry) => [entry.wechatDepartmentId!, entry]));
       const existingUnmanagedByPath = new Map<string, OrganizationUnit>();
       const existingById = new Map(existingOrganizations.map((entry) => [entry.id, entry]));
@@ -218,6 +218,7 @@ export class ContactSyncApplicationService {
         const currentLeaderUserIds = [...(organization.leaderUserIds ?? [])].sort();
         if (!sameJson(currentLeaderUserIds, leaderUserIds)) {
           organization.leaderUserIds = leaderUserIds;
+          if (!existingById.has(organization.id) && leaderUserIds.length === 1) organization.approvalUserId = leaderUserIds[0]!;
           await manager.save(organization);
           organizationLeaderUpdates += 1;
         }

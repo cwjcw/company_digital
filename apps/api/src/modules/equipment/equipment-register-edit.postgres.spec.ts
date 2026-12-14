@@ -1,3 +1,4 @@
+import { DepartmentApprover1797206400000 } from '../../migrations/1797206400000-DepartmentApprover';
 import path from 'node:path';
 import fs from 'node:fs';
 import {randomUUID} from 'node:crypto';
@@ -20,6 +21,9 @@ run('equipment register: real PostgreSQL partial edit and authorization',()=>{
   const socket=process.env.KDOS_EQUIPMENT_TEST_SOCKET!;if(!socket.endsWith('/test/equipment-register-dashboard-fix/pg_socket'))throw Error('Isolated socket required');
   const common={type:'postgres' as const,host:socket,username:'postgres',logging:false as const};const root=new DataSource({...common,database:'postgres'});await root.initialize();try{await root.query('DROP DATABASE IF EXISTS equipment_edit_test WITH (FORCE)');await root.query('CREATE DATABASE equipment_edit_test');}finally{await root.destroy();}
   db=new DataSource({...common,database:'equipment_edit_test',entities,migrations:fs.readdirSync(path.join(__dirname,'../../migrations')).filter(f=>/^\d{13}-[A-Za-z][A-Za-z0-9]*\.ts$/.test(f)).map(f=>path.join(__dirname,'../../migrations',f)).sort().filter(f=>Number(path.basename(f).slice(0,13))<=1722920117000)});await db.initialize();await db.query('CREATE EXTENSION IF NOT EXISTS "uuid-ossp"');expect(await db.runMigrations({transaction:'all'})).toHaveLength(117);
+  // Keep the 117-migration equipment baseline and add the organization field used by the current entity.
+  const organizationRunner=db.createQueryRunner();
+  try{await new DepartmentApprover1797206400000().up(organizationRunner);}finally{await organizationRunner.release();}
   await db.manager.save(User,[{id:user,tenantId:tenant,username:'synthetic-equipment-edit',displayName:'合成设备用户',passwordHash:'invalid-synthetic-hash',enabled:true},{id:otherUser,tenantId:'OTHER-SYNTHETIC',username:'synthetic-equipment-other',displayName:'其他租户',passwordHash:'invalid-synthetic-hash',enabled:true}]);
   await db.manager.save(OrganizationUnit,[{id:division,name:'事业一部',level:1,enabled:true},{id:otherDivision,name:'事业二部',level:1,enabled:true}]);app=new EquipmentApplicationService(db);query=new EquipmentQueryService(db);
  },180000);

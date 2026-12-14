@@ -7,8 +7,8 @@ describe('independent abnormal expense navigation',()=>{
     expect(JSON.stringify(navigation)).not.toMatch(/工作日历|AI运行|审批任务|统计|抄送|权限管理/);
   });
   it('keeps actual basic permissions and intrinsic assigned-task entry without inventing table grants',()=>{
-    const user={permissions:['abnormal-occurrence-stages:*:read']},navigation=abnormalExpenseNavigation(user);
-    expect(navigation[0]!.children?.map(item=>item.label)).toEqual(['异常发生环节']);expect(navigation.at(-1)!.key).toBe(abnormalExpensePath);expect(user.permissions).toEqual(['abnormal-occurrence-stages:*:read']);
+    const user={permissions:['abnormal-ai-amount-rules:*:read']},navigation=abnormalExpenseNavigation(user);
+    expect(navigation[0]!.children?.map(item=>item.label)).toEqual(['AI判定金额规则']);expect(navigation.at(-1)!.key).toBe(abnormalExpensePath);expect(user.permissions).toEqual(['abnormal-ai-amount-rules:*:read']);
     expect(abnormalExpenseNavigation({permissions:[]})).toEqual([{key:abnormalExpensePath,label:'额外运杂费'}]);
   });
 });

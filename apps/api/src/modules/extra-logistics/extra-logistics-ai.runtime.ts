@@ -1,3 +1,4 @@
+import { ClassifiedAiJobs } from './classified.ai';
 import { aiReadActor } from './extra-logistics-ai.authorization';
 import { writeFile } from 'node:fs/promises';
 import { v7 as uuidv7 } from 'uuid';
@@ -41,7 +42,7 @@ export class ExtraLogisticsAiRuntime implements OnModuleInit,OnModuleDestroy {
   onModuleDestroy(){this.stopped=true;if(this.timer)clearInterval(this.timer);}
   // AuthService currently resolves this deployment's single configured tenant.
   private tenants(){return [process.env.KDOS_DEFAULT_TENANT_CODE??'KAINAN'];}
-  async resolveActor(job:LogisticsAiJob):Promise<ExpenseActor>{
+  async resolveActor(job:Pick<LogisticsAiJob,"id"|"tenant_id">,classified=false):Promise<ExpenseActor>{
     if(job.tenant_id!==this.tenants()[0])throw new AiCallError('AI_AUTHORIZATION_CHANGED');
     const userId=await this.db.transaction(async m=>{
       await m.query("SELECT set_config('app.tenant_id',$1,true)",[job.tenant_id]);
@@ -53,7 +54,7 @@ export class ExtraLogisticsAiRuntime implements OnModuleInit,OnModuleDestroy {
     const claims=await this.moduleRef.get(AuthService,{strict:false}).claimsForEnabledUser(userId);
     if(claims.sub!==userId)throw new AiCallError('AI_AUTHORIZATION_CHANGED');
     const tableDataScopes=claims.tableDataScopes.flatMap(scope=>typeof scope.resource==='string'&&typeof scope.scope==='string'?[{resource:scope.resource,scope:scope.scope,match:scope.match,actions:scope.actions,rules:scope.rules.map(rule=>({fieldKey:typeof rule.fieldKey==='string'?rule.fieldKey:undefined,operator:typeof rule.operator==='string'?rule.operator:undefined,value:rule.value}))}]:[]);
-    return aiReadActor({tenantId:job.tenant_id,userId,permissions:claims.permissions,isSystemAdmin:claims.isSystemAdmin,moduleAdminCodes:claims.moduleAdminCodes,tableDataScopes,displayName:claims.displayName,username:claims.username,requestId:job.id});
+    return aiReadActor({tenantId:job.tenant_id,userId,permissions:claims.permissions,isSystemAdmin:claims.isSystemAdmin,moduleAdminCodes:claims.moduleAdminCodes,tableDataScopes,displayName:claims.displayName,username:claims.username,requestId:job.id},classified);
   }
   async tick(){
     if(this.stopped||this.running||process.env.KDOS_ABNORMAL_AI_CONSUMER_ROLE==='observer'||process.env.KDOS_ABNORMAL_AI_WORKER_ENABLED!=='true')return {skipped:true};
@@ -61,6 +62,10 @@ export class ExtraLogisticsAiRuntime implements OnModuleInit,OnModuleDestroy {
     try{
       for(const tenant of this.tenants()){
         if(this.stopped)break;
+        if(process.env.KDOS_ABNORMAL_AI_CONSUMER_ROLE==='worker'){
+          const classified=this.moduleRef.get(ClassifiedAiJobs,{strict:false});
+          if(await classified.process(tenant,job=>this.resolveActor(job,true)))processed++;
+        }
         const result=await this.jobs.processNext(tenant,job=>this.resolveActor(job),(m,row,analysis,actor)=>this.workflow.startIn(m,row,analysis,actor));
         if(result){processed++;if(result.status==='SUCCESS'){this.lastSuccess=new Date().toISOString();this.lastError=null;}else if(['FAILED','RETRY'].includes(result.status))this.lastError=result.status==='RETRY'?'AI_RETRY_PENDING':'AI_JOB_FAILED';}
       }
@@ -70,7 +75,7 @@ export class ExtraLogisticsAiRuntime implements OnModuleInit,OnModuleDestroy {
   }
   async status(actor:ExpenseActor){
     if(!expenseAdmin(actor)&&!actor.permissions.includes('abnormal-workflow-roles:*:update'))throw new ForbiddenException('无AI运行状态读取权限');
-    const state=await this.db.transaction(async m=>{await m.query("SELECT set_config('app.tenant_id',$1,true)",[actor.tenantId]);const queue=await m.query('SELECT status,count(*)::integer count FROM extra_logistics_ai_jobs WHERE tenant_id=$1 GROUP BY status ORDER BY status',[actor.tenantId]),profiles:ExpenseRow[]=await m.query("SELECT role.user_ids FROM abnormal_workflow_roles role WHERE role.tenant_id=$1 AND role.role_code='AI_ANALYST' AND role.is_enabled AND role.deleted_at IS NULL",[actor.tenantId]);const [user]=profiles.length===1&&profiles[0].user_ids?.length===1?await m.query('SELECT id FROM users WHERE tenant_id=$1 AND id=$2::uuid AND enabled',[actor.tenantId,profiles[0].user_ids[0]]):[];const [worker]=await m.query('SELECT enabled,running,heartbeat_at,last_tick,last_success,error_code FROM extra_logistics_ai_worker_health WHERE tenant_id=$1 ORDER BY heartbeat_at DESC LIMIT 1',[actor.tenantId]);return {queue,principalConfigured:Boolean(user),worker};});
+    const state=await this.db.transaction(async m=>{await m.query("SELECT set_config('app.tenant_id',$1,true)",[actor.tenantId]);const queue=await m.query('SELECT status,count(*)::integer count FROM (SELECT status FROM extra_logistics_ai_jobs WHERE tenant_id=$1 UNION ALL SELECT t.status FROM classified_tasks t JOIN classified_expenses e ON e.id=t.root_id AND e.tenant_id=t.tenant_id AND t.revision=e.revision WHERE t.tenant_id=$1 AND t.kind=\'PERSONAL\' AND e.status=\'ACTIVE\') jobs GROUP BY status ORDER BY status',[actor.tenantId]),profiles:ExpenseRow[]=await m.query("SELECT role.user_ids FROM abnormal_workflow_roles role WHERE role.tenant_id=$1 AND role.role_code='AI_ANALYST' AND role.is_enabled AND role.deleted_at IS NULL",[actor.tenantId]);const [user]=profiles.length===1&&profiles[0].user_ids?.length===1?await m.query('SELECT id FROM users WHERE tenant_id=$1 AND id=$2::uuid AND enabled',[actor.tenantId,profiles[0].user_ids[0]]):[];const [worker]=await m.query('SELECT enabled,running,heartbeat_at,last_tick,last_success,error_code FROM extra_logistics_ai_worker_health WHERE tenant_id=$1 ORDER BY heartbeat_at DESC LIMIT 1',[actor.tenantId]);return {queue,principalConfigured:Boolean(user),worker};});
     const worker=state.worker;return {queriedAt:new Date().toISOString(),principalConfigured:state.principalConfigured,enabled:worker?.enabled??false,healthy:Boolean(worker)&&Date.now()-new Date(worker.heartbeat_at).getTime()<30000,heartbeatAt:worker?.heartbeat_at??null,tenantEnabled:this.tenants().includes(actor.tenantId),running:worker?.running??false,lastTick:worker?.last_tick??null,lastSuccess:worker?.last_success??null,lastError:worker?.error_code??null,queue:state.queue};
   }
 }

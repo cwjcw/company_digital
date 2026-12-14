@@ -1,3 +1,12 @@
+import { expenseProductionEvidence } from '../master-plan-system/expense-production.query';
+import { AdminApplicationService } from '../admin/admin-application.service';
+import { resolveDepartmentApprover } from '../organization-directory/department-approval-resolver';
+import { ClassifiedQuery } from './classified.query';
+import { ClassifiedAiJobs, ClassifiedAiQuery } from './classified.ai';
+import { aiReadActor } from './extra-logistics-ai.authorization';
+import { ClassifiedExpense1797206460000 } from '../../migrations/1797206460000-ClassifiedExpense';
+import { ClassifiedApplication } from './classified.application';
+import { DepartmentApprover1797206400000 } from '../../migrations/1797206400000-DepartmentApprover';
 import { LegacyAbnormalCostReadonly1796622300000 } from '../../migrations/1796622300000-LegacyAbnormalCostReadonly';
 import { AbnormalCostApplicationService } from '../abnormal-cost/abnormal-cost.application.service';
 import { ExtraLogisticsRoleInitialization } from './extra-logistics-role-initialization';
@@ -71,7 +80,7 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
   beforeAll(async()=>{
     if(!socket||!socket.startsWith(path.resolve(__dirname,'../../../../../test/abnormal-v51')+path.sep)||!socket.endsWith('/pg_socket'))throw Error('Requires dedicated isolated V5.1 Unix socket');
     db=new DataSource({type:'postgres',host:socket,username:'postgres',database:'postgres',extra:{options:`-c search_path=${schema},public`}});await db.initialize();await db.query(`CREATE SCHEMA ${schema}`);
-    await db.query(`CREATE TABLE users(id uuid PRIMARY KEY,username text,display_name text,position text,wechat_user_id text,department_paths jsonb DEFAULT '[]',enabled boolean DEFAULT true);CREATE TABLE organization_units(id uuid PRIMARY KEY,name text,level integer,parent_id uuid,leader_user_ids jsonb DEFAULT '[]',enabled boolean DEFAULT true);
+    await db.query(`CREATE TABLE users(id uuid PRIMARY KEY,username text,display_name text,position text,wechat_user_id text,department_paths jsonb DEFAULT '[]',enabled boolean DEFAULT true);CREATE TABLE organization_units(id uuid PRIMARY KEY,name text,level integer,version integer DEFAULT 1,parent_id uuid,leader_user_ids jsonb DEFAULT '[]',enabled boolean DEFAULT true);
       CREATE TABLE roles(id uuid PRIMARY KEY,permission_group_resource text,permission_group_type text);
       CREATE TABLE administrator_grants(id uuid PRIMARY KEY DEFAULT uuidv7(),tenant_id text,user_id uuid,system_admin boolean DEFAULT false,module_codes jsonb DEFAULT '[]');
       CREATE TABLE permissions(id uuid PRIMARY KEY DEFAULT uuidv7(),role_id uuid,resource text,field_key text,"read" boolean,"create" boolean,"copy" boolean,"update" boolean,"delete" boolean,batch_print boolean,batch_update boolean,"import" boolean,"export" boolean,updated_by text);
@@ -88,6 +97,8 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
       await m.query("INSERT INTO incident_severity_levels(id,tenant_id,severity_name,amount_min,amount_max) VALUES($1,$3,'一般',0,10000),($2,$3,'严重',10000.10,50000)",[oldGeneral,oldSerious,tenant]);
       await new AbnormalResponsibilityHistory1796622000000().up(r);await new AbnormalExpenseFoundation1796622060000().up(r);await new ExtraLogisticsExpenses1796622120000().up(r);
       await new ErpOrderSyncStaging1722920036000().up(r);await new ErpSyncScaleAndOutbox1722920037000().up(r);await new SalesDeliveryProjection1796622180000().up(r);
+      await new DepartmentApprover1797206400000().up(r);
+      await new ClassifiedExpense1797206460000().up(r);
     });
     app=new AbnormalExpenseBasicsApplication(db);logistics=new ExtraLogisticsApplication(app);xlsx=new AbnormalExpenseBasicsSpreadsheet(app,{listEnabled:async()=>[]} as never);
     const registry=new TableFilterRegistry();new AbnormalExpenseBasicsFilterSource(registry,db,app).onModuleInit();logisticsQuery=new ExtraLogisticsQuery(db,registry,logistics,app);logisticsQuery.onModuleInit();rows=new TableFilterController(new FieldCandidateService(db),registry,{listEnabled:async()=>[]} as never,db);
@@ -468,6 +479,7 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
 
   const submitWorkflow=async(secondLeader=user,extra:ExpenseRow={})=>{
     const {primary,secondary,category,stage}=logisticsSetup;
+    await db.query("UPDATE organization_units SET approval_user_id=CASE WHEN id=$1 THEN $3::uuid ELSE $4::uuid END WHERE id IN ($1,$2)",[primary,secondary,secondLeader,user]);
     return logistics.save(null,{initiator_department_id:secondary,receiving_department_id:primary,customer_code:'SYNTHETIC_CUSTOMER',order_number:'SYNTHETIC_ORDER',item_codes:['SYNTHETIC_ITEM'],description:'合成持久审批衔接',estimated_amount:'100.00',subcategory_id:category,stage_ids:[stage],departments:[{client_key:'d1',primary_department_id:primary,secondary_department_id:secondary,leader_id:user},{client_key:'d2',primary_department_id:primary,leader_id:secondLeader}],personnel:[{department_row_id:'d1',user_id:user,position:'合成第一岗位',duties:'合成第一职责'},{department_row_id:'d2',user_id:user,position:'合成第二岗位',duties:'合成第二职责'}],...extra},randomUUID(),actor,true);
   };
   const workflowOutput:LogisticsAiOutput={...aiOutput,outcome:'SUGGESTION',questions:[],subjects:[]};
@@ -485,7 +497,8 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
   it('starts a persistent parallel stage with one deduplicated user, all represented department roles and five calendar days',async()=>{
     const finance=randomUUID();await db.query("INSERT INTO organization_units(id,name,level,parent_id,leader_user_ids) VALUES($1::uuid,'合成财务组织',2,$2::uuid,$3::jsonb)",[finance,logisticsSetup.root,JSON.stringify([user])]);
     await db.query('UPDATE organization_units SET leader_user_ids=$2::jsonb WHERE id=$1',[logisticsSetup.primary,JSON.stringify([user])]);
-    await app.save('abnormal-workflow-roles',null,{role_code:'MARKETING',department_id:logisticsSetup.primary,user_ids:[user]},randomUUID(),actor);await app.save('abnormal-workflow-roles',null,{role_code:'FINANCE',department_id:finance,user_ids:[user]},randomUUID(),actor);
+    await db.query('UPDATE organization_units SET approval_user_id=$1 WHERE id=ANY($2::uuid[])',[user,[finance,logisticsSetup.primary,logisticsSetup.secondary]]);
+    await app.save('abnormal-workflow-roles',null,{role_code:'MARKETING' ,department_id:logisticsSetup.primary,user_ids:[user]},randomUUID(),actor);await app.save('abnormal-workflow-roles',null,{role_code:'FINANCE',department_id:finance,user_ids:[user]},randomUUID(),actor);
     for(const role of ['ZHU_YONGYUAN','LIU_LIQIU','LIU_YIXIANG','CC_HUANG_KAILIANG','CC_JIANG_CAI_E']){const fixed=randomUUID();await db.query('INSERT INTO users(id,tenant_id,username,display_name) VALUES($1,$2,$3,$3)',[fixed,tenant,'synthetic_'+role]);await app.save('abnormal-workflow-roles',null,{role_code:role,user_ids:[fixed]},randomUUID(),actor);}
     const created=await submitWorkflow(),workflow=new ExtraLogisticsWorkflow(logistics,app,new ExtraLogisticsNotifications(new NotificationService(db)));
     expect(await workflowJobs().processNext(tenant,async()=>actor,(...args)=>workflow.startIn(...args))).toEqual({status:'SUCCESS'});
@@ -1102,6 +1115,207 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     await db.query("UPDATE abnormal_cost_order_items SET version=version+1 WHERE tenant_id=$1",[tenant]);
     expect(await logistics.save(null,{description:'合成新流程仍可建草稿'},randomUUID(),actor)).toHaveProperty('id');
     expect(await db.query('SELECT document_id FROM abnormal_responsibility_sources WHERE source_document_id=$1',[request])).toEqual([]);expect(await snapshot()).toEqual(before);
+  });
+
+  it.each(['REJECT','UPSTREAM','ANALYSIS'])('V6.2 merges classifications and enforces appeal %s under retry',async mode=>{
+    await db.transaction(async m=>{
+      const runner={query:(sql:string,params?:unknown[])=>m.query(sql,params)} as QueryRunner;
+
+      await new DepartmentApprover1797206400000().up(runner);
+    });
+    const {primary,secondary}=logisticsSetup;
+    expect((await db.query('SELECT count(*)::int n FROM abnormal_ai_amount_rules WHERE tenant_id=$1',[tenant]))[0].n).toBe(11);
+    await db.query("UPDATE users SET enabled=true,department_paths=$2::jsonb WHERE id=$1",[user,JSON.stringify([['合成公司','合成一级部门','合成二级部门']])]);
+    await db.query('UPDATE organization_units SET enabled=true,approval_user_id=$1 WHERE id=ANY($2::uuid[])',[user,[primary,secondary]]);
+    await db.query(`INSERT INTO abnormal_workflow_roles(tenant_id,role_code,department_id) SELECT $1,code,$2 FROM unnest(ARRAY['QUALITY_CENTER','PLANNING_CENTER']) code ON CONFLICT DO NOTHING`,[tenant,primary]);
+    const code='RECEIVING_DIVISION_1';
+    await db.query('UPDATE abnormal_workflow_roles SET is_enabled=true,department_id=$3 WHERE role_code=$2 AND tenant_id=$1',[tenant,code,primary]);
+    const service=new ClassifiedApplication(app,logistics,new ExtraLogisticsSalesQuery(),new NotificationService(db));
+    const categories=await db.query("SELECT id,sub_category FROM abnormal_expense_categories WHERE tenant_id=$1 AND major_category_code='EXTRA_LOGISTICS' AND sub_category IN ('品质原因','交期原因') AND deleted_at IS NULL",[tenant]);
+    expect(categories).toHaveLength(2);
+    const input={departmentId:secondary,receivingId:primary,occurrenceId:primary,discoveredOn:'2026-12-12',loss:'12000.00',quantity:0,reason:'合成测试',customer_code:'@NEW_CUSTOMER',order_number:'@VIRTUAL_ORDER',item_codes:['@VIRTUAL_ITEM'],categories:categories.map((c:ExpenseRow)=>({id:c.id,ratio:c.sub_category==='品质原因'?'80':'20'}))};
+    const key=randomUUID();
+    const [a,b]=await Promise.all([service.submit(input,key,actor),service.submit(input,key,actor)]);
+    expect(a.id).toBe(b.id);
+    const view=new ClassifiedQuery(service);
+    expect((await view.list(actor)).some(row=>row.id===a.id)).toBe(true);
+    expect((await view.detail(a.id,actor)).tasks).toHaveLength(2);
+    const assignee={...actor,permissions:[],isSystemAdmin:false};
+    expect((await view.detail(a.id,assignee)).tasks).toHaveLength(2);
+    expect((await view.list(assignee)).some(t=>t.id===a.id)).toBe(true);
+    await expect(view.export(assignee)).rejects.toMatchObject({status:403});
+    await expect(view.detail(a.id,{...assignee,userId:KDOS_SYSTEM_TASK_USER_ID})).rejects.toMatchObject({status:403});
+    const excel=await view.export(actor);
+    const workbook=new ExcelJS.Workbook();await workbook.xlsx.load(excel);
+    const exported=workbook.worksheets[0]!.getSheetValues().flat().filter(v=>v===a.number);
+    expect(exported).toHaveLength(1);
+    const tasks=()=>db.query('SELECT * FROM classified_tasks WHERE tenant_id=$1 AND root_id=$2 ORDER BY number',[tenant,a.id]) as Promise<ExpenseRow[]>;
+    const decisions=await tasks();expect(decisions.map(d=>d.amount).sort()).toEqual(['2400.00','9600.00']);
+    for(const [i,t] of decisions.entries()){
+      const quality=t.payload.category==='品质原因';
+      const [rule]=await db.query('SELECT id FROM abnormal_department_responsibility_rules WHERE tenant_id=$1 AND rule_code=$2',[tenant,quality?'QUALITY_PROCESS_01':'DELIVERY_03']);
+      const body={action:'DEPARTMENT',taskId:t.id,expectedVersion:t.version,data:{ruleId:rule.id,shares:quality?[{role:'PRODUCTION',unitId:primary,ratio:'100'}]:[{role:'PRODUCTION',unitId:primary,ratio:'80'},{role:'PMC',unitId:secondary,ratio:'20'}]}};
+      await expect(service.act(a.id,body,randomUUID(),{...actor,userId:randomUUID()})).rejects.toMatchObject({status:403});
+      await service.act(a.id,body,randomUUID(),actor);
+      if(i===0)expect(await tasks()).toHaveLength(2);
+    }
+    const personal=(await tasks()).filter(t=>t.kind==='PERSONAL');
+    expect(personal.map(t=>t.amount).sort()).toEqual(['11520.00','480.00']);
+    for(const t of personal)await service.act(a.id,{action:'PERSONAL',taskId:t.id,expectedVersion:t.version,data:{people:{DIRECT:[user]},confirmed:true}},randomUUID(),actor);
+    expect((await tasks()).filter(t=>t.status==='AI_PENDING')).toHaveLength(2);
+    const adminReader=aiReadActor(actor);
+    const ai=new ClassifiedAiJobs(db,new ClassifiedAiQuery(new ResponsibilityHistoryQuery(db),service),service,{
+      complete:async(_alias:string,_system:string,evidence:ExpenseRow)=>({content:{
+        nature:evidence.appeals.length&&mode==='ANALYSIS'?'A':'B',review:false,skill:'YES',special:'NONE',sop:'合成规则',basis:'合成操作偏差',facts:'合成事实',unknown:'无',history:'未知',skillReason:'合成培训',evidence:['APPLICATION',...evidence.appeals.map((a:ExpenseRow)=>a.id)],
+        posts:evidence.posts.map((post:ExpenseRow)=>({id:post.id,ratio:post.ratio}))
+      }})
+    } as never);
+    await withScheduled(async()=>{
+      for(let i=0;i<personal.length;i++)expect(await ai.process(tenant,async()=>adminReader)).toBe(true);
+    });
+    const results=(await tasks()).filter(t=>t.kind==='FINAL');
+    expect((await tasks()).filter(t=>t.kind==='PERSONAL').map(t=>t.payload.analysis.error)).toEqual([undefined,undefined]);
+    expect(results).toHaveLength(10);
+    const final=results.find(t=>t.assignee_id)!;
+    expect(final.delivered_at).toBeNull();
+    expect(await db.transaction(m=>service.advance(m,actor))).toBe(0);
+    const appeal={action:'APPEAL',taskId:final.id,expectedVersion:final.version,data:{reason:'合成申诉'}};
+    await expect(service.act(a.id,appeal,randomUUID(),actor)).rejects.toMatchObject({status:409});
+    await db.query("UPDATE users SET wechat_user_id='TEST_ONLY' WHERE id=$1",[user]);
+    const notifications=new NotificationService(db);
+    const deliveries=await notifications.claimForDispatcher(tenant,'classified-test',100);
+    const expectedIds=await db.query(`SELECT id FROM notification_outbox WHERE tenant_id=$1 AND payload->>'expenseId'=$2
+      AND payload->>'kind'='ASSIGNED' AND (payload->>'taskId')::uuid=ANY($3::uuid[])`,[tenant,a.id,results.filter(f=>f.assignee_id).map(f=>f.id)]);
+    expect(expectedIds).toHaveLength(2);
+    const claims=deliveries.filter(c=>expectedIds.some((outbox:ExpenseRow)=>outbox.id===c.notificationId));
+    expect(claims).toHaveLength(2);
+    for(const claim of claims)expect(claim.content).toContain(a.number);
+    for(const claim of claims)await notifications.markDeliverySuccess(tenant,claim.notificationId,'classified-test',{deliveryId:claim.recipients[0].deliveryId,errcode:'0'});
+    const delivered=(await tasks()).find(t=>t.id===final.id)!;
+    expect(delivered.deadline.getTime()-delivered.delivered_at.getTime()).toBe(432000000);
+    const appealKey=randomUUID();
+    appeal.expectedVersion=delivered.version;
+    await service.act(a.id,appeal,appealKey,actor);await service.act(a.id,appeal,appealKey,actor);
+    expect((await tasks()).filter(t=>t.kind==='APPEAL')).toHaveLength(1);
+    const decide=async(kind:string,action:string,data:ExpenseRow)=>{
+      const task=(await tasks()).find(t=>t.kind===kind)!;
+      expect(task.status).toBe('PENDING');
+      await service.act(a.id,{action,taskId:task.id,expectedVersion:task.version,data},randomUUID(),{...actor,userId:task.assignee_id});
+    };
+    await decide('APPEAL','DECIDE',{approve:true,opinion:'合成初审'});
+    await decide('APPEAL','DECIDE',{approve:mode!=='REJECT',opinion:'合成二审',scope:mode});
+    const resultNotices=await notifications.claimForDispatcher(tenant,'classified-test',100);
+    expect(resultNotices.some(c=>c.content.includes(a.number)&&c.content.includes('申诉已处理'))).toBe(true);
+    expect(await db.transaction(m=>service.advance(m,actor))).toBe(0);
+    await db.query("UPDATE classified_tasks SET deadline=now()-interval '1 day',delivered_at=now()-interval '6 days' WHERE root_id=$1 AND delivered_at IS NOT NULL",[a.id]);
+    if(mode!=='REJECT'){
+      expect(await db.transaction(m=>service.advance(m,actor))).toBe(0);
+      const recheck=(await tasks()).find(t=>t.kind==='PERSONAL'&&t.status==='REJUDGE')!;
+      const run=()=>service.act(a.id,{action:'REASSESS',taskId:recheck.id,expectedVersion:recheck.version,data:{opinion:'重新核实',confirmed:true}},randomUUID(),actor);
+      if(mode==='UPSTREAM'){
+        await expect(run()).rejects.toMatchObject({status:409});
+        for(const t of (await tasks()).filter(t=>t.status==='VERIFY_SOURCE')){
+          await service.act(a.id,{action:'VERIFY_SOURCE',taskId:t.id,expectedVersion:t.version,data:{opinion:'原金额仍正确',confirmed:true}},randomUUID(),actor);
+        }
+      }
+      await run();
+      await withScheduled(async()=>{expect(await ai.process(tenant,async()=>adminReader)).toBe(true);});
+      const after=await tasks();
+      expect(after.filter(t=>t.status==='SUPERSEDED')).toHaveLength(5);
+      expect(after.filter(t=>t.decision_version===2)).toHaveLength(5);
+      expect(after.find(t=>t.kind==='APPEAL')?.status).toBe('RESOLVED');
+      expect(after.find(t=>t.id===final.id)?.amount).toBe(final.amount);
+      if(mode==='ANALYSIS'){
+        const affected=after.find(t=>t.status==='RIGHTS_PENDING')!;
+        expect(affected.deadline).toBeNull();
+        const feedback={action:'CONTEST',expectedVersion:affected.version,taskId:affected.id,data:{reason:'需复核'}};
+        await expect(service.act(a.id,feedback,randomUUID(),{...actor,userId:KDOS_SYSTEM_TASK_USER_ID})).rejects.toMatchObject({status:403});
+        await service.act(a.id,feedback,randomUUID(),actor);
+        expect(await db.transaction(m=>service.advance(m,actor))).toBe(0);
+        return;
+      }
+    }
+    await db.query("INSERT INTO abnormal_workflow_roles(tenant_id,role_code,user_ids) VALUES($1,'GENERAL_MANAGER',$2::jsonb) ON CONFLICT DO NOTHING",[tenant,JSON.stringify([user])]);
+    expect(await db.transaction(m=>service.advance(m,actor))).toBe(1);
+    const checks={checked:true,vacantChecked:true,limitsChecked:true,opinion:'合成整单通过'};
+    await decide('REVIEW','APPROVE',checks);
+    expect((await tasks()).find(t=>t.kind==='REVIEW')!.payload.role).toBe('GENERAL_MANAGER');
+    expect(await db.query('SELECT id FROM abnormal_responsibility_documents WHERE id=$1',[a.id])).toHaveLength(0);
+    await decide('REVIEW','APPROVE',checks);
+    expect((await tasks()).filter(t=>t.status==='EFFECTIVE')).toHaveLength(10);
+    const counts=await new ResponsibilityHistoryQuery(db).batch({categoryCode:'EXTRA_LOGISTICS',subjects:[{type:'PERSONNEL',id:user},{type:'PRIMARY_DEPARTMENT',id:primary}]},actor);
+    expect(counts.subjects).toHaveLength(2);
+    const [facts]=await db.query('SELECT count(*)::int n,count(distinct document_id)::int roots FROM abnormal_responsibility_facts WHERE document_id=$1',[a.id]);
+    expect(facts).toEqual({n:4,roots:1});
+    const current=await view.detail(a.id,actor);
+    const command={expectedVersion:current.version,reason:'合成试验',action:mode==='UPSTREAM'?'WITHDRAW':'REJUDGE'};
+    await expect(service.lifecycle(a.id,command,randomUUID(),{...actor,isSystemAdmin:false,permissions:[]})).rejects.toMatchObject({status:403});
+    const changed=await service.lifecycle(a.id,command,randomUUID(),actor);
+    expect((await db.query("SELECT status FROM abnormal_responsibility_documents WHERE id=$1",[a.id]))[0].status).toBe(mode==='UPSTREAM'?'WITHDRAWN':'PENDING_REVIEW');
+    if(mode==='REJECT'){
+      const key=randomUUID(),revision={id:a.id,version:changed.version};
+      expect(await service.submit(input,key,actor,revision)).toEqual(a);
+      expect(await service.submit(input,key,actor,revision)).toEqual(a);
+      const updated=await view.detail(a.id,actor);
+      expect(updated.previous[0].application.loss).toBe('12000.00');
+      expect(updated.tasks).toHaveLength(2);
+      expect(updated.shares).toEqual([]);
+      expect(updated.revision).toBe(2);
+      await service.lifecycle(a.id,{...command,action:'VOID',expectedVersion:updated.version},randomUUID(),actor);
+      expect((await view.detail(a.id,actor)).status).toBe('VOID');
+    }
+  },30000);
+  it('separates leader and approver, preserving a manual clear and rejecting inactive, unauthorized and stale assignments',async()=>{
+    await db.query(`ALTER TABLE organization_units ADD COLUMN IF NOT EXISTS updated_at timestamptz, ADD COLUMN IF NOT EXISTS updated_by text,
+      ADD COLUMN IF NOT EXISTS sort_order integer, ADD COLUMN IF NOT EXISTS division text, ADD COLUMN IF NOT EXISTS created_by uuid`);
+    const manager=new AdminApplicationService(db,null!,null!,null!,null!);
+    const operator={userId:user,name:'测试管理员',requestId:randomUUID()};
+    const unit=await manager.createOrganization(tenant,{name:'合成部门',level:1,leaderUserIds:[user]},operator);
+    expect(unit.approvalUserId).toBe(user);
+    const patch=(approvalUserId:string|null,expectedVersion:number,op=operator)=>manager.setApprover(tenant,unit.id,{approvalUserId,expectedVersion},op);
+    const read=()=>db.transaction(m=>resolveDepartmentApprover(m,tenant,unit.id));
+    expect((await read())?.id).toBe(user);
+    expect(await db.transaction(m=>resolveDepartmentApprover(m,'UNRELATED',unit.id))).toBeNull();
+    await expect(patch(null,1,{...operator,userId:randomUUID()})).rejects.toMatchObject({status:403});
+    await db.query("INSERT INTO administrator_grants(tenant_id,user_id,system_admin) VALUES($1,$2,true)",[tenant,user]);
+    expect((await patch(null,1)).version).toBe(2);
+    await new DepartmentApprover1797206400000().up({query:(sql:string)=>db.query(sql)} as QueryRunner);
+    expect(await read()).toBeNull();
+    await expect(patch(user,1)).rejects.toMatchObject({status:409});
+    await expect(patch(KDOS_SYSTEM_TASK_USER_ID,2)).rejects.toMatchObject({status:400});
+    const person=randomUUID();
+    await db.query("INSERT INTO users(id,tenant_id,username,display_name) VALUES($1,$2,'synthetic_delegate','合成授权')",[person,tenant]);
+    await patch(person,2);
+    expect((await read())?.id).toBe(person);
+    await db.query("UPDATE users SET enabled=false WHERE id=$1",[person]);
+    expect(await read()).toBeNull();
+    expect((await db.query('SELECT leader_user_ids FROM organization_units WHERE id=$1',[unit.id]))[0].leader_user_ids).toEqual([user]);
+    expect(await db.query("SELECT id FROM audit_logs WHERE record_id=$1 AND action='organization.approver.changed'",[unit.id])).toHaveLength(2);
+  });
+
+  it('projects real weekly and reporting columns with scoped order linkage and strips business identifiers',async()=>{
+    const reader=aiReadActor(actor,true);
+    const auth={tenantId:tenant,userId:user,username:'synthetic',requestId:randomUUID(),source:'system' as const,
+      permissions:reader.permissions,tableDataScopes:reader.tableDataScopes??[]};
+    const order={customer_code:'SCOPED_CUSTOMER',order_number:'SCOPED_ORDER',item_codes:['SCOPED_ITEM']};
+    await db.transaction(async m=>{
+      await m.query(`CREATE TEMP TABLE mps_weekly_plans(id uuid,tenant_id text,customer_code text,order_number text,item_code text,
+        latest_customer_due_date date,latest_review_due_date date,planned_quantity numeric) ON COMMIT DROP;
+        CREATE TEMP TABLE mps_process_reports(tenant_id text,weekly_plan_id uuid,order_number text,item_code text,process_code text,
+        production_date date,production_quantity numeric,id uuid DEFAULT uuidv7()) ON COMMIT DROP`);
+      const plan=randomUUID();
+      await m.query(`INSERT INTO mps_weekly_plans VALUES ($1,$2,'SCOPED_CUSTOMER','SCOPED_ORDER','SCOPED_ITEM','2026-11-03','2026-11-02',100),
+        (uuidv7(),'UNRELATED','SCOPED_CUSTOMER','SCOPED_ORDER','SCOPED_ITEM',null,null,90)`,[plan,tenant]);
+      await m.query(`INSERT INTO mps_process_reports VALUES ($1,$2,'SCOPED_ORDER','SCOPED_ITEM','cutting','2026-11-01',20),
+        ('UNRELATED',$2,'SCOPED_ORDER','SCOPED_ITEM','cutting','2026-11-01',70),($1,uuidv7(),'SCOPED_ORDER','SCOPED_ITEM','cutting','2026-11-01',50)`,[tenant,plan]);
+      const result=await expenseProductionEvidence(m,auth,order);
+      expect(result.plans).toHaveLength(1);
+      expect(result.reports).toEqual([{plan:1,process:'cutting',day:'2026-11-01',quantity:'20'}]);
+      expect(JSON.stringify(result)).not.toContain('SCOPED_');
+      expect(JSON.stringify(result)).not.toContain(plan);
+      expect((await expenseProductionEvidence(m,{...auth,tableDataScopes:[]},order)).plans).toBeUndefined();
+      expect((await expenseProductionEvidence(m,{...auth,permissions:auth.permissions.filter(key=>key!=='mps-process-reports:productionQuantity:read')},order)).reports).toBeUndefined();
+    });
   });
 
 });

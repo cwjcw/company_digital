@@ -1,0 +1,23 @@
+.classified-page {margin:0 auto;max-width:1640px}
+.classified-page h2 {margin-right:18px;font-size:20px}
+.classified-modal .ant-modal-body {max-height:calc(100dvh - 175px);overflow:auto;padding:0 10px 12px 0;container-type:inline-size}
+.classified-grid {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px 18px}
+.classified-grid .span-all {grid-column:1/-1}
+.classified-modal .ant-form-item {margin-bottom:14px}
+.classified-modal .ant-input-number {width:100%}
+.classified-modal h3 {padding:8px 12px;border-left:3px solid #176b89;background:#f0f6fa;color:#204965}
+.classified-scroll {overflow:auto}
+.classified-modal table:not(.ant-descriptions-table) {width:100%;border-collapse:collapse}
+.classified-modal th,.classified-modal td:not(.ant-descriptions-item):not(.ant-descriptions-item-content) {border:1px solid #dae3ea;padding:9px;text-align:center;min-width:90px}
+.classified-modal th {background:#f4f7fa;color:#33475e}
+.classified-page .ant-table-thead>tr>th,.classified-page .ant-table-tbody>tr>td {text-align:center}
+.classified-modal td .ant-form-item {margin-bottom:0}
+.classified-task {border-bottom:1px solid #dae3ea;padding:6px 12px 14px;overflow-wrap:anywhere}
+@container(max-width:960px){.classified-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@container(max-width:540px){.classified-grid{grid-template-columns:minmax(0,1fr)}}
+
+.classified-modal .ant-descriptions-item-content {overflow-wrap:anywhere}
+.classified-modal .ant-modal-title {font-size:18px}
+.classified-modal .ant-modal-body .ant-collapse {margin:8px 0 14px}
+.classified-modal .ant-input-number-input {font-variant-numeric:tabular-nums}
+.classified-modal .classified-scroll td .ant-input {min-width:140px}

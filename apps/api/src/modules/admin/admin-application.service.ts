@@ -24,6 +24,54 @@ export class AdminApplicationService {
     @InjectRepository(UserRole) private readonly userRoles: Repository<UserRole>
   ) {}
 
+  async createOrganization(tenant:string,body:{name:string;level:number;parentId?:string|null;division?:string|null;sortOrder?:number;leaderUserIds?:string[]},actor:AdminActor) {
+    const level=Number(body.level),leaders=body.leaderUserIds??[],order=Number(body.sortOrder??0);
+    if(typeof body.name!=="string"||!body.name.trim()||!Number.isInteger(level)||level<1||level>5||!Number.isSafeInteger(order))
+      throw new BadRequestException("组织名称必填，层级只能为 1 至 5 级");
+    if((level>1)!==!!body.parentId)throw new BadRequestException("上级组织与层级不匹配");
+    if(!Array.isArray(leaders)||new Set(leaders).size!==leaders.length||leaders.some(id=>typeof id!=="string"||!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id)))
+      throw new BadRequestException("部门负责人无效");
+    return this.dataSource.transaction(async m=>{
+      await m.query("SELECT set_config('app.tenant_id',$1,true)",[tenant]);
+      if(body.parentId&&!(await m.query("SELECT id FROM organization_units WHERE id=$1 AND enabled AND level=$2 FOR SHARE",[body.parentId,level-1])).length)
+        throw new BadRequestException("上级组织必须是相邻的上一级");
+      if(leaders.length&&(await m.query("SELECT id FROM users WHERE tenant_id=$1 AND id=ANY($2::uuid[]) AND enabled FOR SHARE",[tenant,leaders])).length!==leaders.length)
+        throw new BadRequestException("负责人不存在或已停用");
+      const [unit]=await m.query(`INSERT INTO organization_units(id,name,level,parent_id,division,sort_order,leader_user_ids,approval_user_id,created_by,updated_by)
+        VALUES(uuidv7(),$1,$2,$3,$4,$5,$6::jsonb,$7,$8::uuid,$8::text)
+        RETURNING id,name,level,parent_id AS "parentId",division,sort_order AS "sortOrder",leader_user_ids AS "leaderUserIds",
+          approval_user_id AS "approvalUserId",version,enabled`,[body.name.trim(),level,body.parentId??null,body.division?.trim()||null,order,JSON.stringify(leaders),leaders.length===1?leaders[0]:null,actor.userId]);
+      await m.query(`INSERT INTO audit_logs(tenant_id,actor_id,actor_name,resource,record_id,action,after_json,request_id,source,created_by,updated_by)
+        VALUES($1,$2::uuid,$3,'organization',$4,'organization.created',$5::jsonb,$6,'web',$2::uuid,$2::text)`,
+        [tenant,actor.userId,actor.name,unit.id,JSON.stringify(unit),actor.requestId]);
+      return unit;
+    });
+  }
+
+  async setApprover(tenantId:string,id:string,body:{approvalUserId:string|null;expectedVersion:number},actor:AdminActor) {
+    const uuid=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+    if(!uuid.test(id)||!body||!Number.isSafeInteger(body.expectedVersion)||
+       (body.approvalUserId!==null&&!uuid.test(body.approvalUserId))||
+       Object.keys(body).some(k=>!["approvalUserId","expectedVersion"].includes(k))) throw new BadRequestException("权限审批人或组织版本无效");
+    return this.dataSource.transaction(async m=>{
+      await m.query("SELECT set_config('app.tenant_id',$1,true)",[tenantId]);
+      const [admin]=await m.query(`SELECT u.id FROM users u JOIN administrator_grants g ON g.tenant_id=u.tenant_id AND g.user_id=u.id
+        WHERE u.enabled AND u.tenant_id=$1 AND u.id=$2::uuid AND (g.system_admin OR g.module_codes ? 'system')`,[tenantId,actor.userId]);
+      if(!admin)throw new ForbiddenException("仅组织架构管理员可配置权限审批人");
+      const [unit]=await m.query('SELECT version,approval_user_id FROM organization_units WHERE id=$1 AND enabled FOR UPDATE',[id]);
+      if(!unit||unit.version!==body.expectedVersion)throw new ConflictException("部门已停用或版本已变化，请刷新");
+      if(body.approvalUserId&&!(await m.query("SELECT id FROM users WHERE id=$1 AND tenant_id=$2 AND enabled FOR SHARE",[body.approvalUserId,tenantId])).length)
+        throw new BadRequestException("审批人不存在、已停用或不属于当前租户");
+      if(unit.approval_user_id===body.approvalUserId)return {version:unit.version};
+      const [after]=await m.query(`WITH changed AS (UPDATE organization_units SET approval_user_id=$2,version=version+1,updated_by=$3,updated_at=now()
+        WHERE id=$1 RETURNING version,approval_user_id) SELECT * FROM changed`,[id,body.approvalUserId,admin.id]);
+      await m.query(`INSERT INTO audit_logs(tenant_id,actor_id,actor_name,resource,record_id,action,before_json,after_json,request_id,source,created_by,updated_by)
+        VALUES($1,$2::uuid,$3,'organization',$4,'organization.approver.changed',$5::jsonb,$6::jsonb,$7,'web',$2::uuid,$2::text)`,
+        [tenantId,admin.id,actor.name,id,JSON.stringify(unit),JSON.stringify(after),actor.requestId]);
+      return {version:after.version};
+    });
+  }
+
   async resetUserPassword(tenantId: string, id: string, expectedVersion: unknown, actor: AdminActor & { isSystemAdmin: boolean }) {
     if (!actor.isSystemAdmin || !actor.userId) throw new ForbiddenException("仅系统管理员可以重置密码");
     if (expectedVersion !== undefined && (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) || expectedVersion < 1)) {

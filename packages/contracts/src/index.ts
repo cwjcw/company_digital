@@ -640,6 +640,8 @@ export const tablePermissionFieldRegistry: Partial<Record<TableResourceCode, Tab
     ["wechatDepartmentId", "企业微信部门 ID", "text", false],
     ["level", "层级", "number", false], ["division", "所属事业部", "text", false],
     ["leaderUserIds", "部门负责人", "member", false, false, { multiple: true }],
+    ["approverLabel", "权限审批人姓名", "text", false, false, {filterBinding:{kind:"virtual",note:"按在职审批人显示名筛选"}}],
+    ["approvalUserId", "权限审批人", "member", true],
     ["leaderNames", "部门负责人姓名", "text", false, false, { filterBinding: { kind: "aggregate", note: "由负责人成员姓名聚合拼接，按包含匹配筛选" } }],
     ["memberCount", "直属在职成员数", "number", false, false, { format: "integer", filterBinding: { kind: "aggregate", note: "按在职成员统计的聚合值（虚拟列）" } }],
     ["enabled", "状态", "boolean"]
@@ -1358,3 +1360,4 @@ export function isTableResourceModuleAdmin(resource:string,moduleCodes:readonly 
 }
 
 export { retiredAbnormalCostResources,isRetiredAbnormalCostResource } from './abnormal-cost';
+export * from './classified-expense';

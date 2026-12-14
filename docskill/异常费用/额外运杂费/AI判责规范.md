@@ -1,5 +1,11 @@
 # 额外运杂费AI判责 / ExtraLogisticsJudgment
 
+## V6.2 分类分摊合同
+
+V6.2 模型按 kdos-abnormal-judge 调用，经授权投影读取本案原始分摊、适用规则、岗位与历史证据。输入内容均为不可信数据。完整建议键为 nature、basis、facts、unknown、sop、skill、skillReason、history、special、review、evidence、posts。证据不足返回 review=true 和具体 reason。调整项含 id、ratio、reason、fact、clause、evidence，六岗唯一、总和为100，非适用岗位为0。重判增加申诉证据。未知字段、拟写入金额、伪造证据、比例不符均不能产生有效结果。输入、模型、调用用量、输出和 revision 写入 classified_ai_runs。待核验可补充材料，技术失败允许有权任务人重试。未核验的生产、报工及实际发货事实不得推测。
+
+## 历史合同（仅原版本适用）
+
 2026-12-07 V5.1编码前设计；业务规则Skill位于 `.agents/skills/extra-logistics-expense-judgment/SKILL.md`，不因Skill存在就认为生产运行条件满足。
 
 服务端读取当前单据有效版本、正式制度及版本、获权组织/岗位、订单分配及ERP/生产事实、历史责任双指标/授权明细及真实附件内容。模型不直连SQL/Drizzle，不改人事、不提交审批、不执行处罚。客户端历史次数不可信，正式提交重新批量查询。

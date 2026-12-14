@@ -260,6 +260,15 @@ export class NotificationService {
           AND delivery.status IN ('PENDING','PROCESSING')
         RETURNING outbox.*`, [tenantId, outboxId, workerId, result.deliveryId, result.errcode ?? null, result.errmsg ?? null, result.providerMessageId ?? null]));
       if (!rows[0]) throw new ConflictException("通知投递不存在、已被其他 worker 处理或状态已变化");
+      const payload=rows[0].event_type===EXTRA_LOGISTICS_EVENT?this.objectPayload(rows[0].payload):{};
+      if(rows[0].event_type===EXTRA_LOGISTICS_EVENT&&payload.classified===true&&payload.kind==='ASSIGNED'){
+        await manager.query(`UPDATE classified_tasks t SET delivered_at=d.delivered_at,deadline=d.delivered_at+interval '120 hours',
+          updated_at=now(),version=t.version+1 FROM notification_delivery_logs d
+          WHERE d.tenant_id=$1 AND d.notification_outbox_id=$2 AND d.id=$3 AND d.status='SENT'
+          AND t.tenant_id=d.tenant_id AND t.id=$4 AND t.version=$5 AND t.assignee_id=d.recipient_user_id
+          AND t.kind='FINAL' AND t.status='PROPOSED' AND t.delivered_at IS NULL`,
+          [tenantId,outboxId,result.deliveryId,payload.taskId,payload.taskVersion]);
+      }
       return this.reconcileOutbox(manager, tenantId, outboxId, workerId);
     });
   }
@@ -434,7 +443,22 @@ export class NotificationService {
 
   private async resolveExtraLogisticsRecipient(manager:EntityManager,tenantId:string,payload:Record<string,unknown>){
     const validId=(value:unknown)=>typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
-    if(!validId(payload.expenseId)||!validId(payload.recipientId)||!Number.isInteger(payload.contentVersion)||Number(payload.contentVersion)<1||!['ASSIGNED','RECONFIRM','AI_RETURNED','RETURNED','COMPLETED','CC','CONFIG_ERROR','RETRACTED'].includes(String(payload.kind)))return [];
+    if(!validId(payload.expenseId)||!validId(payload.recipientId)||!Number.isInteger(payload.contentVersion)||Number(payload.contentVersion)<1||!(payload.classified===true&&payload.kind==='RESULT')&&!['ASSIGNED','RECONFIRM','AI_RETURNED','RETURNED','COMPLETED','CC','CONFIG_ERROR','RETRACTED'].includes(String(payload.kind)))return [];
+    if(payload.classified===true){
+      if(!validId(payload.taskId)||!Number.isInteger(payload.taskVersion))return [];
+      return manager.query(`SELECT u.id "userId", COALESCE(NULLIF(u.display_name,''),u.username) "displayName",u.wechat_user_id "wechatUserId",u.enabled
+        FROM classified_expenses e JOIN classified_tasks t ON t.tenant_id=e.tenant_id AND t.root_id=e.id AND t.revision=e.revision
+        JOIN users u ON u.tenant_id=e.tenant_id AND u.id=$3::uuid AND u.enabled
+        WHERE e.tenant_id=$1 AND e.id=$2::uuid AND e.revision=$4 AND t.id=$6 AND t.version=$7 AND (
+          ($5='ASSIGNED' AND e.status='ACTIVE' AND t.status IN ('PENDING','PROPOSED','FAILED','MANUAL','REJUDGE','VERIFY_SOURCE') AND t.assignee_id=u.id)
+          OR ($5='RECONFIRM' AND e.status='ACTIVE' AND t.status='RIGHTS_PENDING' AND t.assignee_id=u.id)
+          OR ($5='RETURNED' AND t.status='RIGHTS_REVIEW' AND EXISTS(SELECT FROM abnormal_workflow_roles r WHERE r.tenant_id=t.tenant_id AND r.role_code='LIU_LIQIU' AND r.is_enabled AND r.deleted_at IS NULL AND r.user_ids->>0=u.id::text))
+          OR ($5='RESULT' AND t.kind='APPEAL' AND t.status IN ('REJECTED','REJUDGE') AND t.payload->>'appellant'=u.id::text)
+          OR ((($5='COMPLETED' AND e.status='ARCHIVED') OR ($5='RETRACTED' AND e.status IN ('RETURNED','WITHDRAWN','VOID'))) AND (e.initiator_id=u.id OR EXISTS(SELECT FROM classified_tasks related
+            WHERE related.tenant_id=e.tenant_id AND related.root_id=e.id AND related.revision=e.revision AND related.assignee_id=u.id)))
+          OR ($5='CONFIG_ERROR' AND t.status='CONFIG' AND EXISTS(SELECT FROM administrator_grants g WHERE g.tenant_id=e.tenant_id AND g.user_id=u.id AND (g.system_admin OR g.module_codes ? 'abnormal-expense')))
+        )`,[tenantId,payload.expenseId,payload.recipientId,payload.contentVersion,payload.kind,payload.taskId,payload.taskVersion]);
+    }
     return manager.query(`SELECT u.id "userId",COALESCE(NULLIF(u.display_name,''),u.username) "displayName",u.wechat_user_id "wechatUserId",u.enabled
       FROM extra_logistics_expenses e JOIN users u ON u.tenant_id=e.tenant_id AND u.id=$3::uuid
       WHERE e.tenant_id=$1 AND e.id=$2::uuid AND e.deleted_at IS NULL AND e.content_version=$4 AND (

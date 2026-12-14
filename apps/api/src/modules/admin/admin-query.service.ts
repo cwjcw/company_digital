@@ -184,6 +184,14 @@ export class AdminQueryService {
     }));
   }
 
+  async approverOptions(id:string, tenantId:string) {
+    const unit = await this.organizationUnits.findOneByOrFail({id, enabled:true});
+    const members = await this.users.find({where:{tenantId,enabled:true},select:["id","displayName","employeeNo","username","departmentPaths"],order:{displayName:"ASC"}});
+    return {version:unit.version,approvalUserId:unit.approvalUserId,options:members.map(u=>({
+      value:u.id,label:[u.displayName,u.employeeNo||u.username,u.departmentPaths?.map(path=>path.join("/")).join("、")].filter(Boolean).join(" · ")
+    }))};
+  }
+
   async listOrganizationUnits() {
     const [units, users] = await Promise.all([
       this.organizationUnits.find({ order: { level: "ASC", sortOrder: "ASC", name: "ASC" } }),

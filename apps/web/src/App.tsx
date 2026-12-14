@@ -1,3 +1,4 @@
+import { ClassifiedPage } from './modules/abnormal-expense/ClassifiedPage';
 import { isAbnormalExpenseLoginTarget } from './modules/abnormal-expense/abnormal-expense-links';
 import { abnormalExpenseNavigation } from './modules/abnormal-expense/abnormal-expense-navigation';
 import { SalesDeliveriesPage } from './modules/data-center/SalesDeliveriesPage';
@@ -88,7 +89,7 @@ function MasterPlanResourceRoute() {
   return <MasterPlanResourcePage resource={resource} />;
 }
 
-function ExtraLogisticsRoute(){const {id}=useParams();return <ExtraLogisticsPage initialId={id}/>;}
+function ExtraLogisticsRoute(){const {id}=useParams();return id?<ExtraLogisticsPage initialId={id}/>:<ClassifiedPage/>;}
 
 function Login({ onLogin }: { onLogin: () => void }) {
   const [loading, setLoading] = useState(false);

@@ -1,0 +1,272 @@
+import { useRef,useState } from 'react';
+import { Alert,App,Button,Checkbox,Collapse,Descriptions,Form,Input,InputNumber,Modal,Radio,Space,Tag,Upload } from 'antd';
+import { useQuery } from '@tanstack/react-query';
+import { abnormalDepartmentRoleOptions,expenseLevel,expensePosts,mappedUnit,scaled,fixed,sopChoices,splitMoney,virtualExpense,virtualLabels,type ResponsibilitySubject } from '@kdos/contracts';
+import { api } from '../../api';
+import { KdosDataTable,hasResourcePermission,TablePermissionButton } from '../../shared/KdosDataTable';
+import { ReadableSelect } from '../../shared/ReadableSelect';
+import { LogisticsOrderSelect } from './LogisticsOrderSelect';
+import { LogisticsSalesSelect } from './LogisticsSalesSelect';
+import { ExtraLogisticsConfiguration } from './ExtraLogisticsConfiguration';
+import { LegacyAbnormalHistory } from '../abnormal-cost/AbnormalCostPage';
+import { ResponsibilityHistoryNumber, ResponsibilityHistoryProvider } from './ResponsibilityHistory';
+import './classified.css';
+
+type Row=Record<string,any>;
+const base='/abnormal-expense/classified',filesUrl='/abnormal-expense/extra-logistics/files';
+const labels:Record<string,string>={DEPARTMENT:'部门责任判定表',PERSONAL:'个人费用判定表',FINAL:'最终判定表',APPEAL:'申诉单',REVIEW:'整单责任汇总审批'};
+const status:Record<string,string>={RETURNED:'待重新提交',WITHDRAWN:'已撤销',VOID:'已作废',SUPERSEDED:'历史版本',RIGHTS_PENDING:'重判后复核期限待确认',RIGHTS_REVIEW:'复核意见待处理',VERIFY_SOURCE:'原部门待复核',CORRECTION_REQUIRED:'原判定需更正',ACTIVE:'处理中',ARCHIVED:'已归档',CONFIG:'待配置',PENDING:'待处理',PROPOSED:'拟判定',DONE:'已完成',MAPPING:'待匹配部门',AI_PENDING:'待分析',RUNNING:'分析中',MANUAL:'待人工核验',FAILED:'分析失败',APPEALING:'申诉中',REJUDGE:'待重新判定',REJECTED:'申诉驳回',EFFECTIVE:'已生效',RESOLVED:'已复核'};
+const actions:Record<string,string>={CONTEST:'发起申诉流程',VERIFY_SOURCE:'复核原部门责任',REASSESS:'补充证据重新判定',ASSIGN:'重新解析审批人',DEPARTMENT:'提交部门判定',MAP:'确认部门匹配',PERSONAL:'提交 AI 判定',APPEAL:'发起申诉流程',DECIDE:'提交审批意见',APPROVE:'整单审核通过',RETRY:'重试 AI 判定'};
+const roleName=(id:string)=>abnormalDepartmentRoleOptions.find(r=>r.value===id)?.label??id;
+const choices=(rows:Row[])=>rows.map(u=>({value:u.id,label:u.pathLabel}));
+const required=[{required:true,message:'请填写此项'}];
+function attempt<T>(fn:()=>T){try{return fn();}catch{return undefined;}}
+function local(value:string){return value?new Date(value).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}):'—';}
+async function download(path:string,name:string,preview=false){
+  const blob=await api<Blob>(path),url=URL.createObjectURL(blob);
+  if(preview&&['image/jpeg','image/webp','image/png','application/pdf'].includes(blob.type))window.open(url,'_blank','noopener,noreferrer');
+  else{const a=document.createElement('a');a.href=url;a.download=name;a.click();}
+  setTimeout(()=>URL.revokeObjectURL(url),60000);
+}
+function Files({purpose,task,value=[],onChange,root}:{purpose?:string;task?:string;value?:Row[];onChange?:(rows:Row[])=>void;root?:string}){
+  const {message}=App.useApp(),[busy,setBusy]=useState(false);
+  return <Space wrap>{purpose&&<Upload disabled={busy} showUploadList={false} beforeUpload={file=>{
+    setBusy(true);const data=new FormData();data.append('file',file);
+    void api<Row>(filesUrl+'?purpose='+purpose+(task?'&task='+task:''),{method:'POST',body:data}).then(row=>onChange?.([...value,row])).catch(e=>message.error(e.message)).finally(()=>setBusy(false));return false;
+  }}><Button loading={busy}>上传附件</Button></Upload>}{value.map(f=><Space key={f.id}>
+    {root?<Button type="link" onClick={()=>void download(filesUrl+'/'+f.id+'?case='+root,f.name,true).catch(e=>message.error(e.message))}>{f.name}</Button>:f.name}
+    {root?<Button size="small" onClick={()=>void download(filesUrl+'/'+f.id+'?case='+root,f.name).catch(e=>message.error(e.message))}>下载</Button>:<Button type="link" onClick={()=>onChange?.(value.filter(x=>x.id!==f.id))}>移除</Button>}
+  </Space>)}</Space>;
+}
+function ApplicationFields({options:o,original}:{options:Row;original?:Row}){
+  const form=Form.useFormInstance(),v=Form.useWatch([],{form,preserve:true})??{};
+  const categories:Row[]=o.categories.filter((c:Row)=>v.selected?.includes(c.id));
+  const parts=categories.map(c=>({id:c.id,ratio:categories.length===1?'100':v.ratios?.[c.id]}));
+  const amounts=attempt(()=>splitMoney(v.loss,parts,2,true));
+  const total=attempt(()=>fixed(parts.reduce((n,c)=>n+scaled(c.ratio??'0',2),0n)));
+  const clear=()=>form.setFieldsValue({shipping_on:null,sales_delivery_id:null});
+  const receiving=o.units.filter((u:Row)=>Object.entries(o.bindings).some(([key,id])=>key.startsWith('RECEIVING_')&&id===u.id));
+  return <>
+    <h3>基本信息</h3><div className="classified-grid">
+      <Form.Item label="发起人"><Input disabled value={original?.application.initiator??o.initiator}/></Form.Item>
+      <Form.Item name="departmentId" label="发起部门" rules={required}><ReadableSelect options={choices(o.own)}/></Form.Item>
+      <Form.Item name="receivingId" label="接单部门" rules={required}><ReadableSelect options={choices(receiving)}/></Form.Item>
+      <Form.Item label="发起日期"><Input disabled value={original?.application.initiatedOn??new Date().toLocaleDateString('sv-SE',{timeZone:'Asia/Shanghai'})}/></Form.Item>
+      <Form.Item label="异常大类"><Input disabled value="额外运杂费"/></Form.Item><Form.Item label="异常单号"><Input disabled value={original?.document_no??'首次提交生成'}/></Form.Item>
+    </div>
+    <h3>异常信息</h3><div className="classified-grid">
+      <Form.Item name="customer_code" label="客户" rules={required}><LogisticsOrderSelect allowVirtual kind="customers" onChange={()=>{form.setFieldsValue({order_number:null,item_codes:[]});clear();}}/></Form.Item>
+      <Form.Item name="order_number" label="销售订单号" rules={required}><LogisticsOrderSelect allowVirtual kind="orders" disabled={!v.customer_code} customerCode={v.customer_code} onChange={()=>{form.setFieldValue('item_codes',[]);clear();}}/></Form.Item>
+      <Form.Item name="item_codes" label="产品图号" rules={required}><LogisticsOrderSelect allowVirtual mode="multiple" kind="items" disabled={!v.order_number} customerCode={v.customer_code} orderNumber={v.order_number} onChange={clear}/></Form.Item>
+      <Form.Item name="sales_delivery_id" label="销货单号"><LogisticsSalesSelect currentLabel={original?.application.documentNo} disabled={!v.item_codes?.length||v.order_number===virtualExpense.orders} customerCode={v.customer_code} orderNumber={v.order_number===virtualExpense.orders?undefined:v.order_number} itemCodes={v.item_codes??[]} onSelected={(_,date)=>form.setFieldValue('shipping_on',date??null)} allowClear/></Form.Item>
+      <Form.Item name="shop_name" label="店铺名称"><Input maxLength={200}/></Form.Item>
+      <Form.Item name="shipping_on" label="发货日期"><Input disabled/></Form.Item>
+      <Form.Item name="product_files" label="产品图片（每件最多10 MB）"><Files purpose="PRODUCT"/></Form.Item>
+      <Form.Item name="evidence_files" label="相关证据"><Files purpose="EVIDENCE"/></Form.Item>
+      <Form.Item name="occurrenceId" label="异常发生部门" rules={required}><ReadableSelect options={choices(o.units)}/></Form.Item>
+      <Form.Item name="discoveredOn" label="异常发现日期" rules={required}><Input type="date"/></Form.Item>
+      <Form.Item name="quantity" label="数量" rules={required}><InputNumber min={0} step={1}/></Form.Item>
+      <Form.Item name="loss" label="损失金额（元）" rules={required}><InputNumber stringMode min="0.01" step="0.01"/></Form.Item>
+      <Form.Item label="事故级别"><Input disabled value={attempt(()=>expenseLevel(v.loss))??''}/></Form.Item>
+      <Form.Item name="reason" label="异常发生原因" className="span-all" rules={required}><Input.TextArea rows={3} maxLength={4000}/></Form.Item>
+      <Form.Item name="selected" label="异常二级分类" className="span-all" rules={required}><Checkbox.Group options={o.categories.map((c:Row)=>({label:c.sub_category,value:c.id}))} onChange={()=>form.setFieldValue('ratios',{})}/></Form.Item>
+    </div>
+    {!!parts.length&&<div className="classified-scroll"><table><thead><tr><th>二级分类</th><th>分类分摊比例（%）</th><th>分类损失金额（元）</th></tr></thead><tbody>
+      {categories.map(c=><tr key={c.id}><td>{c.sub_category}</td><td>{parts.length===1?'100%':<Form.Item name={['ratios',c.id]} rules={required}><InputNumber stringMode aria-label={c.sub_category+'比例'} min="0.01" max="100"/></Form.Item>}</td><td>{amounts?.[c.id]??'—'}</td></tr>)}
+      <tr><th>合计</th><th>{total??'比例无效'}%</th><th>{amounts?fixed(scaled(v.loss,2)):'请核对比例与金额'}</th></tr>
+    </tbody></table></div>}
+  </>;
+}
+function HistoryCells({subjects}:{subjects:ResponsibilitySubject[]}){
+  return <>{(['total','category'] as const).map(metric=><td key={metric}>{subjects.map(subject=><div key={subject.id}><ResponsibilityHistoryNumber subject={subject} metric={metric}/></div>)}</td>)}</>;
+}
+function DecisionFields({task:t,root,options:o}:{task:Row;root:Row;options:Row}){
+  const form=Form.useFormInstance(),v=Form.useWatch([],{form,preserve:true})??{};
+  const shares:Row[]=v.shares??[];
+  const rule=o.rules.find((r:Row)=>r.id===v.ruleId);
+  const primary=(id:string)=>{
+    let unit=o.units.find((u:Row)=>u.id===id);
+    for(let i=0;i<6&&unit?.level>2;i++)unit=o.units.find((u:Row)=>u.id===unit.parent_id);
+    return unit?.id;
+  };
+  const amounts=attempt(()=>splitMoney(t.amount,shares.map(s=>({id:s.role,ratio:s.ratio})),4));
+  const subjects=shares.filter(s=>s.unitId).map(s=>({type:'PRIMARY_DEPARTMENT' as const,id:primary(s.unitId)}));
+  if(t.action==='MAP')return <>{root.shares.filter((s:Row)=>s.department_id===t.id&&!s.unit_id).map((s:Row)=><Form.Item key={s.id} name={s.role} label={roleName(s.role)} rules={required}><ReadableSelect options={choices(o.units)}/></Form.Item>)}</>;
+  if(t.action==='DEPARTMENT')return <>
+    <div className="classified-grid">
+      <Form.Item name="type" label="事故类型" rules={required}><ReadableSelect options={Array.from(new Set<string>(o.rules.map((r:Row)=>r.accident_type))).map(value=>({value,label:value}))} onChange={()=>form.setFieldsValue({ruleId:null,shares:[]})}/></Form.Item>
+      <Form.Item name="ruleId" label="适用情形" rules={required}><ReadableSelect disabled={!v.type} options={o.rules.filter((r:Row)=>r.accident_type===v.type).map((r:Row)=>({value:r.id,label:r.conditions}))} onChange={id=>{
+        const r=o.rules.find((entry:Row)=>entry.id===id);
+        form.setFieldValue('shares',r.shares.map((s:Row)=>({role:s.role,ratio:r.defaults[s.role],unitId:mappedUnit(s.role,root.application.receivingId,o.units,o.bindings)})));
+      }}/></Form.Item>
+      <Form.Item name="sopStatus" label="适用规则 / SOP"><ReadableSelect allowClear options={sopChoices.map(value=>({value,label:value}))}/></Form.Item>
+      <Form.Item name="supplier" label="涉事供应商"><Input/></Form.Item>
+      <Form.Item name="sop" label="制度说明" className="span-all"><Input.TextArea placeholder="有明确规则时，请填写制度内容或上传文件"/></Form.Item>
+      <Form.Item name="sopFiles" label="制度附件"><Files purpose="SOP" task={t.id}/></Form.Item>
+    </div>
+    {rule&&<ResponsibilityHistoryProvider input={{subjects,categoryCode:'EXTRA_LOGISTICS'}} identityKey={t.id}>
+      <div className="classified-scroll"><table><thead><tr>{['规则部门','匹配实际部门','权限审批人','一级部门总次数','该类次数','参考 %','分担 %','调整原因','部门承担（元）'].map(key=><th key={key}>{key}</th>)}</tr></thead>
+      <tbody>{shares.map((s,i)=><tr key={s.role}><td><Form.Item hidden name={['shares',i,'role']}><Input/></Form.Item>{roleName(s.role)}</td>
+        <td><Form.Item name={['shares',i,'unitId']}><ReadableSelect allowClear style={{minWidth:200}} placeholder="待匹配" options={choices(o.units)}/></Form.Item></td>
+        <td>{o.approvers[s.unitId]??'待配置'}</td><HistoryCells subjects={s.unitId?[{type:'PRIMARY_DEPARTMENT',id:primary(s.unitId)}]:[]}/>
+        <td>{rule.defaults[s.role]}</td><td><Form.Item name={['shares',i,'ratio']} rules={required}><InputNumber min="0" max="100" stringMode/></Form.Item></td>
+        <td><Form.Item name={['shares',i,'adjustment']}><Input placeholder="偏离参考必填"/></Form.Item></td><td>{amounts?.[s.role]??'—'}</td></tr>)}</tbody></table></div>
+    </ResponsibilityHistoryProvider>}
+  </>;
+  if(t.action==='PERSONAL'){
+    const selected=(key:string):string[]=>[v.people?.[key]??[]].flat();
+    const people=(ids:string[])=>ids.map(id=>({type:'PERSONNEL' as const,id}));
+    const all=Object.keys(expensePosts).flatMap(selected);
+    return <ResponsibilityHistoryProvider input={{subjects:people(all),categoryCode:'EXTRA_LOGISTICS'}} identityKey={t.id}><div className="classified-scroll">
+      <table><thead><tr>{['岗位','责任人员','历史总次数','该类次数','参考 %','承担金额'].map(s=><th key={s}>{s}</th>)}</tr></thead>
+        <tbody>{Object.entries(expensePosts).map(([key,name])=>{
+          const ratio=postRatio(o,key,root.application.severity);
+          return <tr key={key}><td>{name}</td><td><Form.Item name={['people',key]}><ReadableSelect style={{minWidth:290}} allowClear disabled={ratio==null} mode={key==='DIRECT'?'multiple':undefined} options={o.users.map((u:Row)=>({value:u.id,label:[u.display_name,u.employee_no||u.username,u.department_paths.map((path:string[])=>path.join('/')).join('、')].join(' · ')}))}/></Form.Item></td>
+            <HistoryCells subjects={people(selected(key))}/><td>{ratio??'不适用'}</td><td>{ratio==null?'—':'待计算'}</td></tr>;
+        })}</tbody></table>
+    </div></ResponsibilityHistoryProvider>;
+  }
+  return null;
+}
+function postRatio(o:Row,key:string,severity:string){
+  const column=['general','serious','major','catastrophic'][['一般事故','严重事故','重大事故','特大事故'].indexOf(severity)]+'_ratio';
+  return o.posts.find((p:Row)=>p.role_code===key)?.[column];
+}
+function ReadonlyApplication({root}:{root:Row}){
+  const a=root.application;
+  const values:Row={'发起人':a.initiator,'发起日期':a.initiatedOn,'发起部门':a.department,'接单部门':a.receiving,'异常大类':'额外运杂费','异常单号':root.document_no,
+    '客户':a.customer_code===virtualExpense.customers?virtualLabels.customers:a.customer_code,'销售订单号':a.order_number===virtualExpense.orders?virtualLabels.orders:a.order_number,
+    '销货单号':a.documentNo,'发货日期':a.shipping_on,'图号':a.item_codes.map((i:string)=>i===virtualExpense.items?virtualLabels.items:i).join('|'),'店铺':a.shop_name,
+    '发生部门':a.occurrence,'发现日期':a.discoveredOn,'数量':a.quantity,'损失金额':root.loss,'事故级别':a.severity,'异常发生原因':a.reason,
+    '分类分摊':a.categories.map((c:Row)=>c.sub_category+' '+c.ratio+'% · '+c.amount+' 元').join('，'),
+    '产品图片':<Files value={a.product_files} root={root.id}/>,'证据':<Files value={a.evidence_files} root={root.id}/>};
+  return <Collapse defaultActiveKey={['root']} items={[{key:'root',label:'异常费用申请表 · '+root.document_no,children:<Descriptions column={{xs:1,sm:2,md:2,lg:3,xl:4,xxl:4}} items={Object.entries(values).map(([label,value])=>({label,key:label,children:value??'—'}))}/>}]}/>;
+}
+function TaskDetails({root,task:t}:{root:Row;task:Row}){
+  const p=t.payload;
+  return <>
+    <p>{[t.number,t.recipient??(t.kind==='FINAL'?'无':'待配置'),p.category,p.category?t.ratio+'%':null,p.unit,p.label,t.amount+' 元',status[t.status]].filter(Boolean).join(' · ')}</p>
+    {p.role&&['APPEAL','REVIEW'].includes(t.kind)&&<p>审批环节 · {({LIU_LIQIU:'刘丽秋',ZHU_YONGYUAN:'朱永远',GENERAL_MANAGER:'总经理'} as Row)[p.role]}</p>}
+    {p.reviewReason&&<p>复核原因 · {p.reviewReason}</p>}
+    {p.supplement&&<><p>补充依据 · {p.supplement.opinion}</p><Files value={p.sopFiles} root={root.id}/></>}
+    {p.rule&&<><p>{p.rule.accident_type} · {p.rule.conditions} · {p.sopStatus} {p.sop} {p.supplier}</p>
+      <Files value={p.sopFiles} root={root.id}/>
+      {root.shares.filter((s:Row)=>s.department_id===t.id).map((s:Row)=><p key={s.id}>{roleName(s.role)} → {s.name??'待匹配'} · 参考 {s.reference}% · 实际 {s.ratio}% · {s.amount} 元 · {s.adjustment}</p>)}</>}
+    {t.kind==='PERSONAL'&&<div className="classified-scroll"><table><thead><tr>{['部门判定单号','二级分类','分类金额','制度部门','分担比例','部门承担金额'].map(k=><th key={k}>{k}</th>)}</tr></thead><tbody>
+      {root.shares.filter((s:Row)=>s.personal_id===t.id).map((s:Row)=>{
+        const source=root.tasks.find((d:Row)=>d.id===s.department_id);
+        return <tr key={s.id}><td>{source?.number}</td><td>{source?.payload.category}</td><td>{source?.amount}</td><td>{roleName(s.role)}</td><td>{s.ratio}%</td><td>{s.amount}</td></tr>;
+      })}</tbody></table></div>}
+    {p.posts?.map((post:Row)=>post.active&&<p key={post.id}>{post.label} · {post.users.map((id:string)=>p.members.find((m:Row)=>m.id===id)?.display_name).join('、')||'无'} · 参考 {post.ratio}% · 建议 {p.analysis?.posts?.find((r:Row)=>r.id===post.id)?.ratio??'待计算'} · {p.analysis?.posts?.find((r:Row)=>r.id===post.id)?.reason}</p>)}
+    {p.analysis&&<Alert type={p.analysis.nature?'info':'warning'} message={p.analysis.nature?'AI建议 · '+p.analysis.nature+'类， 公司承担 '+p.company+' 元':p.analysis.reason??p.analysis.error} description={[p.analysis.basis,p.analysis.facts,p.analysis.sop,p.analysis.skillReason,p.analysis.history,p.analysis.unknown].filter(Boolean).join(' · ')}/>}
+    {t.kind==='FINAL'&&<><p>{p.nature}类 · 公司 {p.companyRatio}% · 责任人 {p.personalRatio}% · 岗位参考 {p.reference}% · 建议 {p.ratio}% · 岗位人数 {p.count} · 判定版本 {t.decision_version}</p><p>{p.basis}</p>
+      {p.feedback&&<p>复核意见 · {p.feedback.reason}</p>}{t.assignee_id&&<p>{t.status.startsWith('RIGHTS_')?'重判后复核期限待正式确认。已暂停归档。':t.delivered_at?'送达 '+local(t.delivered_at)+' · 申诉截止 '+local(t.deadline):'待送达，申诉期尚未开始'}</p>}</>}
+    {t.kind==='APPEAL'&&<><p>{p.appellantName} · 来源 {p.originalNumber} · 发起时间 {local(t.created_at)} · 原判定版本 {p.originalRevision} · 申诉理由 {p.reason}</p><Files value={p.files} root={root.id}/><p>一审 {p.firstOpinion?.opinion??'—'} ·  二审 {p.secondOpinion?.opinion??'—'}</p></>}
+    {t.kind==='REVIEW'&&<><p>金额核验通过 · 按整单损失 {root.loss} 元审批 · 第三方责任未自动抵减</p><p>公司承担 {p.company} 元 · 实名人员 {p.assigned} 元 · 无明确人员 {p.unassigned} 元</p><p>整单审核 {p.LIU_LIQIU?.opinion??'—'} ·  总经理 {p.GENERAL_MANAGER?.opinion??'—'}</p></>}
+  </>;
+}
+const isChecked=[{validator:(_:unknown,value:boolean)=>value?Promise.resolve():Promise.reject(Error('请核验后勾选'))}];
+export function ClassifiedPage(){
+  const {message,modal}=App.useApp(),[form]=Form.useForm(),[id,setId]=useState(new URLSearchParams(location.search).get('case'));
+  const [task,setTask]=useState<Row>(),[creating,setCreating]=useState(false),[busy,setBusy]=useState(false);
+  const key=useRef(''),[error,setError]=useState('');
+  const rows=useQuery({queryKey:['classified'],queryFn:()=>api<Row[]>(base),refetchOnWindowFocus:true});
+  const detail=useQuery({queryKey:['classified',id],enabled:!!id,queryFn:()=>api<Row>(base+'/'+id),refetchInterval:15000,staleTime:0});
+  const options=useQuery({queryKey:['classified-options',task?.id??'create'],enabled:creating||['PERSONAL','DEPARTMENT','MAP'].includes(task?.action),
+    queryFn:()=>api<Row>(base+'/options'+(task?'?task='+task.id:'')),staleTime:0});
+  const root=detail.data,o=options.data;
+  const revision=creating&&root?.canRevise?root:undefined;
+  const control=(action:string,label:string)=>{
+    const receipt=crypto.randomUUID();let reason='';
+    modal.confirm({title:label,okText:'确认处理',cancelText:'取消',okButtonProps:{danger:true},content:<><p>本次操作将停止原责任统计，历史版本及附件保留。</p><Input.TextArea placeholder="请填写处理原因" onChange={e=>{reason=e.target.value;}}/></>,
+      onOk:async()=>{
+        try{
+          await api(base+'/'+id+'/lifecycle',{method:'POST',headers:{'Idempotency-Key':receipt},body:JSON.stringify({expectedVersion:root?.version,reason,action})});
+          await Promise.all([rows.refetch(),detail.refetch()]);
+        }catch(e){message.error((e as Error).message);throw e;}
+      }});
+  };
+  const start=(selected?:Row)=>{key.current=crypto.randomUUID();setError('');setTask(selected);setCreating(!selected);};
+  const close=()=>{setTask(undefined);setCreating(false);setError('');};
+  const submit=async(values:Row,confirmed=false):Promise<void>=>{
+    if(busy)return;
+    const data:Row={...values};
+    for(const field of ['product_files','evidence_files','sopFiles','files'])if(data[field])data[field]=data[field].map((f:Row)=>f.id);
+    if(creating){
+      delete data.shipping_on;delete data.selected;delete data.ratios;
+      data.categories=values.selected.map((category:string)=>({id:category,ratio:values.selected.length===1?'100':values.ratios?.[category]}));
+    }else if(task?.action==='PERSONAL'){
+      const people:Record<string,string[]>={},missing:string[]=[];
+      for(const [role,name] of Object.entries(expensePosts)){
+        const raw=values.people?.[role];people[role]=raw?[raw].flat():[];
+        if(!people[role]!.length&&postRatio(o!,role,root!.application.severity)!=null)missing.push(name);
+      }
+      const ids=Object.values(people).flat();
+      if(ids.length!==new Set(ids).size){setError('同一人员重复选择，请核实岗位');return;}
+      if(missing.length&&!confirmed){modal.confirm({title:'以下岗位尚未填写人员',content:missing.join('、')+'。继续提交将保留岗位金额，不分给其他人。',cancelText:'返回填写',okText:'继续提交',onOk:()=>submit(values,true)});return;}
+      data.people=people;data.confirmed=confirmed;
+    }else if(task?.action==='DEPARTMENT')delete data.type;
+    setBusy(true);setError('');
+    try{
+      const body=revision?{expectedVersion:revision.version,values:data}:creating?data:{taskId:task?.id,action:task?.action,expectedVersion:task?.version,data};
+      await api(base+(revision?'/'+id+'/resubmit':creating?'':'/'+id+'/actions'),{method:'POST',headers:{'Idempotency-Key':key.current},body:JSON.stringify(body)});
+      message.success('已提交');close();await rows.refetch();if(id)await detail.refetch();
+    }catch(e){setError((e as Error).message);}finally{setBusy(false);}
+  };
+  const taskOptions=['PERSONAL','DEPARTMENT','MAP'].includes(task?.action);
+  const ready=!(creating||taskOptions)||!!o&&!options.isFetching&&!options.isError;
+  const list=(rows.data??[]) as Array<Row & {id:string}>;
+  return <div className="classified-page">
+    <Space wrap><h2>异常费用申请表</h2>
+      {hasResourcePermission('extra-logistics-expenses','create')&&<Button type="primary" onClick={()=>start()}>新增申请</Button>}
+      <Button onClick={()=>void rows.refetch()}>刷新</Button>
+      {hasResourcePermission('extra-logistics-expenses','export')&&<Button onClick={()=>void download(base+'/export','classified_expenses.xlsx').catch(e=>message.error(e.message))}>导出 Excel</Button>}
+      <TablePermissionButton resource="extra-logistics-expenses"/><ExtraLogisticsConfiguration/><LegacyAbnormalHistory/>
+    </Space>
+    {rows.error&&<Alert type="error" message={rows.error.message}/>}
+    <KdosDataTable<Row & {id:string}> simple systemFields={false} selectable={false} viewKey="classified" resource={hasResourcePermission('extra-logistics-expenses','read')?'extra-logistics-expenses':'extra-logistics-approval-tasks'} rowKey="id"  dataSource={list} loading={rows.isFetching} scroll={{x:980}} columns={[
+      {title:'异常单号',dataIndex:'document_no',render:(value:string,r:Row)=><Button type="link" onClick={()=>setId(r.id)}>{value}</Button>},
+      {title:'发起人',dataIndex:'initiator',permissionField:'initiator_id'},{title:'发起日期',dataIndex:'day',permissionField:'initiated_on'},{title:'损失金额（元）',dataIndex:'loss',permissionField:'actual_amount'},{title:'事故级别',dataIndex:'severity',permissionField:'severity_level_id'},
+      {title:'状态',dataIndex:'status',render:(s:string)=>status[s]},{title:'我的任务',dataIndex:'mine',permissionField:'document_no',render:(items:string[])=>items?.map(k=><Tag key={k} color="blue">{labels[k]}</Tag>)}]}/>
+    <Modal destroyOnHidden width={1240} className="classified-modal" title="异常费用详情" open={!!id} onCancel={()=>setId(null)} footer={<Space><Button onClick={()=>void detail.refetch()}>刷新</Button><Button onClick={()=>setId(null)}>关闭</Button></Space>}>
+      {detail.error?<Alert type="error" message={detail.error.message}/>:root?<><Space wrap><Tag>{status[root.status]} · 第 {root.revision} 版</Tag>
+        {root.canRevise&&<Button type="primary" onClick={()=>start()}>修订并重新提交</Button>}
+        {root.canManage&&<>
+          {(root.status==='ARCHIVED'||root.tasks.some((t:Row)=>t.status==='CORRECTION_REQUIRED'))&&<Button onClick={()=>control('REJUDGE','退回重新判定')}>退回重新判定</Button>}
+          <Button onClick={()=>control('WITHDRAW','撤销本单')}>撤销本单</Button><Button danger onClick={()=>control('VOID','作废本单')}>作废本单</Button>
+        </>}
+      </Space>
+      {root.lifecycle&&<Alert type="warning" message={root.lifecycle.reason}/>}
+      {root.previous?.map((v:Row)=><Collapse key={v.revision} items={[{key:'history',label:'历史申请 · 第 '+v.revision+' 版',children:<ReadonlyApplication root={{...root,application:v.application,loss:v.application.loss}}/>}]}/>)}
+      <ReadonlyApplication root={root}/>
+        {Object.keys(labels).map(kind=>{
+          const tasks=root.tasks.filter((t:Row)=>t.kind===kind);
+          return !!tasks.length&&<section key={kind}><h3>{labels[kind]}</h3>{tasks.map((t:Row)=><div key={t.id} className="classified-task">
+            <TaskDetails root={root} task={t}/>{t.action&&<Button type="primary" onClick={()=>start(t)}>{actions[t.action]}</Button>}
+          </div>)}</section>;
+        })}</>:'正在读取…'}
+    </Modal>
+    <Modal open={creating||!!task} maskClosable={false} destroyOnHidden centered width={1240} className="classified-modal"
+      title={revision?'修订异常费用申请':creating?'新增异常费用申请':actions[task?.action]} okText="确认提交" cancelText="取消" onCancel={close}
+      confirmLoading={busy} okButtonProps={{disabled:!ready}} onOk={()=>form.submit()}>
+      {error&&<Alert type="error" message={error}/>}
+      {(creating||taskOptions)&&options.error&&<Alert type="error" message={options.error.message}/>}
+      {ready&&<Form layout="vertical" form={form} clearOnDestroy onFinish={values=>void submit(values)} initialValues={revision?{...revision.application,selected:revision.application.categories.map((c:Row)=>c.id),ratios:Object.fromEntries(revision.application.categories.map((c:Row)=>[c.id,c.ratio]))}:creating?{quantity:0,departmentId:o!.own.length===1?o!.own[0].id:undefined}:{}}>
+        {creating?<ApplicationFields options={o!} original={revision}/>:task&&root&&<>
+          <ReadonlyApplication root={root}/>
+          {['REVIEW','APPEAL'].includes(task.kind)&&<Collapse items={[{key:'related',label:task.kind==='REVIEW'?'查看部门、人员、最终判定和全部申诉明细':'原判定及责任依据',children:root.tasks.filter((other:Row)=>task.kind==='REVIEW'?other.kind!=='REVIEW':other.id===task.parent_id).map((other:Row)=><div className="classified-task" key={other.id}><b>{labels[other.kind]}</b><TaskDetails task={other} root={root}/></div>)}]}/>}
+          <TaskDetails root={root} task={task}/>
+          {taskOptions&&<DecisionFields task={task} root={root} options={o!}/>}
+          {task.action==='CONTEST'&&<><Alert type="warning" message="重判申诉期限尚待确认。提交意见后继续暂停归档，保留复核权。"/><Form.Item name="reason" label="复核意见" rules={required}><Input.TextArea/></Form.Item></>}
+          {task.action==='REASSESS'&&<><Form.Item name="confirmed" valuePropName="checked" rules={isChecked}><Checkbox>已复核原业务事实、部门金额和责任人员，仍然适用</Checkbox></Form.Item><Form.Item label="补充依据" name="opinion" rules={required}><Input.TextArea/></Form.Item><Form.Item label="补充附件" name="sopFiles"><Files purpose="SOP" task={task.id}/></Form.Item></>}
+          {task.action==='VERIFY_SOURCE'&&<><Form.Item name="confirmed" label="原部门责任" rules={required}><Radio.Group options={[{value:true,label:'原判定仍适用'},{value:false,label:'需更正，暂停审核'}]}/></Form.Item><Form.Item name="opinion" label="复核意见" rules={required}><Input.TextArea/></Form.Item></>}
+          {task.action==='DECIDE'&&task.payload.role==='ZHU_YONGYUAN'&&<Form.Item noStyle shouldUpdate>{()=>form.getFieldValue('approve')===true?<Form.Item label="重判影响范围" name="scope" rules={required}><Radio.Group options={[{value:'ANALYSIS',label:'责任性质或岗位比例'},{value:'UPSTREAM',label:'先交原部门复核上游事实及分担'}]}/></Form.Item>:null}</Form.Item>}
+          {task.action==='APPEAL'&&<><Form.Item label="申诉理由" name="reason" rules={required}><Input.TextArea rows={4}/></Form.Item><Form.Item label="补充证据" name="files"><Files task={task.id} purpose="EVIDENCE"/></Form.Item></>}
+          {task.action==='DECIDE'&&<Form.Item label="申诉审批" name="approve" rules={required}><Radio.Group options={[{value:true,label:'通过'},{value:false,label:'驳回'}]}/></Form.Item>}
+          {task.action==='APPROVE'&&Object.entries({checked:'已核实整单责任、证据及各项金额',limitsChecked:'已核验个人标准工资上限、分期和特殊制度约束',vacantChecked:'已单独核实无人岗位金额，不转嫁其他人员'}).map(([keyName,text])=><Form.Item key={keyName} name={keyName} valuePropName="checked" rules={isChecked}><Checkbox>{text}</Checkbox></Form.Item>)}
+          {['DECIDE','APPROVE'].includes(task.action)&&<Form.Item name="opinion" label="审核意见" rules={required}><Input.TextArea rows={4}/></Form.Item>}
+        </>}
+      </Form>}
+    </Modal>
+  </div>;
+}

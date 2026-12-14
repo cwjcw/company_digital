@@ -1,3 +1,4 @@
+import { resolveDepartmentApprover } from '../organization-directory/department-approval-resolver';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import type { EntityManager } from 'typeorm';
 import { AbnormalExpenseBasicsApplication } from './abnormal-expense-basics.application';
@@ -31,14 +32,21 @@ export class ExtraLogisticsWorkflow {
         const role=configured(code);if(!Array.isArray(role.user_ids)||role.user_ids.length!==1)throw new WorkflowConfigurationError(`${roleLabels[code]??code}必须对应一名明确有效人员`);return valid(role.user_ids[0]);
       };
       const departments:ExpenseRow[]=await m.query('SELECT * FROM extra_logistics_departments WHERE tenant_id=$1 AND expense_id=$2::uuid ORDER BY sort_order,id',[row.tenant_id,row.id]);
-      snapshot.assignments.DEPARTMENT=approvalAssignees(departments.map(department=>{const key=`DEPARTMENT_LEADER:${department.id}`;snapshot.roleLabels[key]=`${department.secondary_department_name??department.primary_department_name??'本单责任部门'}负责人`;return {userId:valid(department.leader_id),role:key};}));
+      const resolve=async (id:string,label:string)=>{
+        const member=await resolveDepartmentApprover(m,row.tenant_id,id);
+        if(!member)throw new WorkflowConfigurationError(label+'：权限审批人待配置或已停用');
+        return member.id;
+      };
+      const assigned:Array<{userId:string;role:string}>=[];
+      for(const department of departments){
+        const key=`DEPARTMENT_LEADER:${department.id}`;
+        snapshot.roleLabels[key]=`${department.secondary_department_name??department.primary_department_name??'本单责任部门'}权限审批人`;
+        assigned.push({userId:await resolve(department.secondary_department_id??department.primary_department_id,snapshot.roleLabels[key]),role:key});
+      }
+      snapshot.assignments.DEPARTMENT=approvalAssignees(assigned);
       const parallel:Array<{userId:string;role:string}>=[];
       for(const code of ['MARKETING','FINANCE']){
-        const role=configured(code),[department]=await m.query('SELECT leader_user_ids FROM organization_units WHERE id=$1::uuid AND enabled=true',[role.department_id]);
-        if(!department||!Array.isArray(department.leader_user_ids)||!department.leader_user_ids.length)throw new WorkflowConfigurationError(`${roleLabels[code]}未配置有效组织及负责人`);
-        const leaders=role.user_ids?.length?role.user_ids:department.leader_user_ids;
-        if(leaders.some((id:string)=>!department.leader_user_ids.includes(id)))throw new WorkflowConfigurationError(`${roleLabels[code]}与当前实际组织负责人不一致`);
-        for(const id of leaders)parallel.push({userId:valid(id),role:code});
+        parallel.push({userId:await resolve(configured(code).department_id,roleLabels[code]),role:code});
       }
       snapshot.assignments.MARKETING_FINANCE=approvalAssignees(parallel);
       for(const code of ['ZHU_YONGYUAN','LIU_LIQIU','LIU_YIXIANG'] as const)snapshot.assignments[code]=approvalAssignees([{userId:peopleFor(code),role:code}]);

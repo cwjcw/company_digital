@@ -51,6 +51,17 @@ for (let attempt = 0; attempt < 2; attempt++) {
   console.log(`V5.1 compiled whitelist migration attempt ${attempt + 1}: ${result.applied.length} applied`);
 }
 
+// Keep the independent V5.1 whitelist above. New entities require their own migrations.
+for (let attempt = 0; attempt < 2; attempt++) {
+  const stdout = execFileSync(process.execPath, [path.join(root, 'apps/api/dist/migrate-abnormal-expense-v62.js')], {
+    cwd: path.join(root, 'apps/api'), encoding: 'utf8', timeout: 300000, env: { ...process.env, DATABASE_URL: '' },
+  });
+  const result = JSON.parse(stdout.trim().split('\n').at(-1));
+  const expected = attempt === 0 ? ['DepartmentApprover1797206400000','ClassifiedExpense1797206460000'] : [];
+  if (JSON.stringify(result.applied) !== JSON.stringify(expected)) throw new Error('V6.2 migration whitelist or idempotence check failed');
+  console.log(`V6.2 compiled whitelist migration attempt ${attempt + 1}: ${result.applied.length} applied`);
+}
+
 const admin = new Client({ host: options.host, port: options.port, user: options.username, password: options.password, database: 'postgres' });
 await admin.connect();
 try {

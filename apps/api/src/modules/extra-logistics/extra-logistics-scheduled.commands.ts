@@ -1,3 +1,4 @@
+import type { ClassifiedApplication } from './classified.application';
 import { v7 as uuidv7 } from 'uuid';
 import type { DataSource, EntityManager } from 'typeorm';
 import { systemJobIdentity } from '../../common/system-job-identity';
@@ -13,7 +14,7 @@ const started='extra_logistics.timeout_started',completed='extra_logistics.timeo
 /** No HTTP route or application timer. n8n invokes the bounded CLI; the same
  * business commands, row locks, audit and notification outbox remain authoritative. */
 export class ExtraLogisticsScheduledCommands {
-  constructor(private readonly db:DataSource,private readonly approval:ExtraLogisticsApprovalApplication,private readonly audit:AbnormalExpenseBasicsApplication,private readonly notifications:NotificationService){}
+  constructor(private readonly db:DataSource,private readonly approval:ExtraLogisticsApprovalApplication,private readonly audit:AbnormalExpenseBasicsApplication,private readonly notifications:NotificationService,private readonly classified?:ClassifiedApplication){}
   private async transaction<T>(actor:ExpenseActor,work:(m:EntityManager)=>Promise<T>){
     return this.db.transaction(async m=>{
       await m.query("SELECT set_config('app.tenant_id',$1,true)",[actor.tenantId]);
@@ -66,7 +67,8 @@ export class ExtraLogisticsScheduledCommands {
         await this.transaction(actor,m=>this.audit.auditIn(m,actor,resource,runId,started,null,{runId,startedAt},'system'));
         try{
           const result=await this.approval.timeoutDueSystem(this.db,tenantId,runId);
-          await this.transaction(actor,m=>this.audit.auditIn(m,actor,resource,runId,completed,null,{runId,startedAt,finishedAt:new Date().toISOString(),durationMs:Date.now()-startedMs,expired:result.expired},'system'));
+          const reviews=this.classified?await this.transaction(actor,m=>this.classified!.advance(m,actor)):0;
+          await this.transaction(actor,m=>this.audit.auditIn(m,actor,resource,runId,completed,null,{runId,startedAt,finishedAt:new Date().toISOString(),durationMs:Date.now()-startedMs,expired:result.expired,reviews},'system'));
           return {runId,...result,interrupted:orphans.length};
         }catch{
           // Raw exceptions may contain financial SQL parameters. Persist and

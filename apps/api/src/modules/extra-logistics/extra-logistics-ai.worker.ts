@@ -1,3 +1,5 @@
+import { ClassifiedAiJobs, ClassifiedAiQuery } from './classified.ai';
+import { ClassifiedApplication } from './classified.application';
 import { ExtraLogisticsSalesQuery } from './extra-logistics-sales.query';
 /** Dedicated composition root: no HTTP listener, ERP adapters, ordinary API
  * schedulers, public controllers or credentials unrelated to this AI project. */
@@ -21,7 +23,7 @@ import { ExtraLogisticsAiJobs } from './extra-logistics-ai.jobs';
 import { ExtraLogisticsAiRuntime } from './extra-logistics-ai.runtime';
 import { ExtraLogisticsWorkflow } from './extra-logistics.workflow';
 import { ExtraLogisticsNotifications } from './extra-logistics.notifications';
-@Module({imports:[TypeOrmModule.forRoot({...dataSource.options,autoLoadEntities:false,migrationsRun:false,synchronize:false}),TypeOrmModule.forFeature(entities),JwtModule.register({global:true})],providers:[ExtraLogisticsSalesQuery,AuthService,MailService,AiModelClient,ResponsibilityHistoryQuery,NotificationService,AbnormalExpenseBasicsApplication,ExtraLogisticsApplication,ExtraLogisticsAiAnalyzer,ExtraLogisticsAiQuery,ExtraLogisticsAiJobs,ExtraLogisticsAiRuntime,ExtraLogisticsWorkflow,ExtraLogisticsNotifications]})
+@Module({imports:[TypeOrmModule.forRoot({...dataSource.options,autoLoadEntities:false,migrationsRun:false,synchronize:false}),TypeOrmModule.forFeature(entities),JwtModule.register({global:true})],providers:[ClassifiedAiJobs,ClassifiedAiQuery,ClassifiedApplication,ExtraLogisticsSalesQuery,AuthService,MailService,AiModelClient,ResponsibilityHistoryQuery,NotificationService,AbnormalExpenseBasicsApplication,ExtraLogisticsApplication,ExtraLogisticsAiAnalyzer,ExtraLogisticsAiQuery,ExtraLogisticsAiJobs,ExtraLogisticsAiRuntime,ExtraLogisticsWorkflow,ExtraLogisticsNotifications]})
 export class ExtraLogisticsAiWorkerModule {}
 export async function startExtraLogisticsAiWorker(){
   if(process.env.KDOS_ABNORMAL_AI_CONSUMER_ROLE!=='worker')throw new Error('AI_WORKER_ROLE_REQUIRED');

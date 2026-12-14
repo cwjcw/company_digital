@@ -24,7 +24,7 @@ async function download(path:string){
   const url=URL.createObjectURL(blob),link=document.createElement('a');link.href=url;link.download='abnormal_basic_import_template.xlsx';link.click();setTimeout(()=>URL.revokeObjectURL(url),0);
 }
 export function AbnormalExpenseBasicsPage(){
-  const {kind,id}=useParams();const definition=abnormalExpenseBasicResources.find(row=>row.kind===kind);
+  const {kind,id}=useParams();const definition=[...abnormalExpenseBasicResources,...abnormalExpenseConfigurationResources.filter(r=>r.code==='abnormal-occurrence-stages')].find(row=>row.kind===kind);
   if(!definition)return <Alert type="error" message="基础表格不存在"/>;
   if(legacy.has(definition.code))return <AbnormalCostTable resource={definition.code as 'abnormal-cost-orders'} initialId={id}/>;
   return <AbnormalExpenseBasicTable key={definition.code} resource={definition.code as keyof typeof abnormalExpenseNewBasicFields} initialId={id}/>;

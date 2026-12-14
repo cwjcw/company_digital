@@ -303,3 +303,22 @@ n8n生成器同时准备两个周期任务及一个无日程的Error Trigger `Kd
 当前生产2.20.8：分别publish `KdosAbnormalScheduleErrorV1`、`KdosAbnormalTimeoutV1`、`KdosSalesDeliveriesDailyV1`，三个activeVersion都必须存在；错误回调虽无Schedule也需发布。原模板生成仍全部active=false，导入不等于发布。确认没有实际运行的原任务后重启n8n加载；只核对新3项和原定义/active指纹，不改旧日程。新增自动日程为2，另1项是被动错误回调，不混算周期任务。
 
 单次CLI使用临时`N8N_RUNNERS_BROKER_PORT=5689`，避免与已有5679常驻broker冲突；不修改服务配置。检查持久execution终态、SSH真实code、Application运行审计和数据源健康；CLI退出0不能单独证明成功。成功留存all仅保存汇总状态/受限日志路径。当前已完成首次销货及自然5分钟超时证明，实际执行ID、时间、开关/权限与原任务保持证据见任务台账及本次outputs报告。生产验收不重置admin密码、不造经济责任测试单，当前失效初始密码的已登录页面验收需管理员安全凭据。
+
+### 独立异常费用 V6.2 分类分摊
+
+核对旧类别、主单、判定和附件数量及指纹。执行 `scripts/backup.sh`，验证数据库和上传归档。仅在 main 与 GitHub 一致、`pnpm verify:release` 通过后，在项目根目录使用同一部署脚本函数构建 API 镜像并运行专用迁移。
+
+```bash
+(
+  source scripts/deploy.sh
+  main preflight
+  build_services api
+  "${COMPOSE[@]}" run --rm --no-deps api node dist/migrate-abnormal-expense-v62.js
+)
+scripts/deploy.sh all
+scripts/deploy.sh check
+```
+
+迁移以 V5.1 账本为前提，仅执行 DepartmentApprover1797206400000 与 ClassifiedExpense1797206460000。锁失败或账实不符时停止发布并复查，不直接改账本。重跑应返回空列表。核验审批人空值及固定角色、四项分类、十一项 AI 规则、三源销货状态、AI 心跳、既有超时流程执行和旧数据指纹。仅在隔离环境构造单据与回执。待配置部门由管理员核实后补录。
+
+异常时保留新增结构、附件、审计和全部新旧版本，按主干修复发布。若需暂停 AI 消费按上节开关处理。禁止使用 down 或直接恢复整库覆盖新业务，灾备恢复先在隔离库验证。

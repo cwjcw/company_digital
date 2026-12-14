@@ -1,0 +1,413 @@
+import { BadRequestException, ConflictException, ForbiddenException, Injectable } from '@nestjs/common';
+import type { EntityManager as Manager } from 'typeorm';
+import { expenseCenters,expenseChildNumber,expenseLevel,fixed,scaled,splitMoney,sumMoney,virtualExpense,sopChoices,requiresGeneralManager } from '@kdos/contracts';
+import { AbnormalExpenseBasicsApplication } from './abnormal-expense-basics.application';
+import { expenseDate,expenseText,expenseUuid } from './abnormal-expense-basics.domain';
+import { expenseAdmin, type ExpenseActor as Actor, type ExpenseRow as Row } from './abnormal-expense.policy';
+import { logisticsAssert,logisticsWriteFields } from './extra-logistics.policy';
+import { approvalField,approvalResourceGrant } from './extra-logistics-approval.policy';
+import { ExtraLogisticsApplication } from './extra-logistics.application';
+import { ExtraLogisticsSalesQuery } from './extra-logistics-sales.query';
+import { resolveDepartmentApprover } from '../organization-directory/department-approval-resolver';
+import { NotificationService } from '../notifications/notification.service';
+import { EXTRA_LOGISTICS_EVENT } from '../notifications/notification-event.registry';
+import { canAppeal,checked,departmentAmounts,only,positions,reconcile } from './classified.domain';
+
+const day=()=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date());
+const resource='extra-logistics-expenses';
+export function taskAccess(actor:Actor,write=false){
+  const action=write?'update':'read';
+  if(expenseAdmin(actor))return;
+  const explicit=approvalResourceGrant(actor,action);
+  if(explicit&&!actor.tableDataScopes?.some(s=>s.resource==='extra-logistics-approval-tasks'&&s.scope==='ALL'&&(!s.actions||s.actions.includes(action))))
+    throw new ForbiddenException('当前审批数据范围不支持此任务');
+  const keys=write?['responsibility_decisions','opinion']:['document_no','actual_amount','description','customer_code','order_number','item_codes','departments','personnel','product_files','evidence_files','sop_files','responsibility_decisions','opinion'];
+  if(!keys.every(key=>approvalField(actor,key,action)))throw new ForbiddenException('缺少判定必需字段权限');
+}
+export async function configured(m:Manager,tenant:string,role:string){
+  const [binding]=await m.query(`SELECT r.department_id,r.version,u.id FROM abnormal_workflow_roles r
+    LEFT JOIN users u ON u.id::text=r.user_ids->>0 AND jsonb_array_length(r.user_ids)=1 AND u.enabled AND u.tenant_id=r.tenant_id
+    WHERE r.tenant_id=$1 AND r.role_code=$2 AND r.deleted_at IS NULL AND r.is_enabled`,[tenant,role]);
+  return binding as Row|undefined;
+}
+const label:Record<string,string>={DEPARTMENT:'部门责任判定',PERSONAL:'个人费用判定',FINAL:'拟判定结果',APPEAL:'申诉审批',REVIEW:'整单责任汇总审批'};
+@Injectable()
+export class ClassifiedApplication {
+  constructor(readonly basics:AbnormalExpenseBasicsApplication,readonly app:ExtraLogisticsApplication,
+    readonly sales:ExtraLogisticsSalesQuery,readonly notices:NotificationService){}
+  async notify(m:Manager,actor:Actor,root:Row,task:Row,kind='ASSIGNED',target=task.assignee_id){
+    if(!target){
+      const admins:Row[]=await m.query(`SELECT DISTINCT u.id FROM users u JOIN administrator_grants g ON g.tenant_id=u.tenant_id AND g.user_id=u.id
+        WHERE u.enabled AND u.tenant_id=$1 AND (g.system_admin OR g.module_codes ? 'abnormal-expense')`,[actor.tenantId]);
+      for(const admin of admins)await this.notify(m,actor,root,task,'CONFIG_ERROR',admin.id);
+      return;
+    }
+    const title=task.status==='MANUAL'?'判责待人工核验':task.status==='FAILED'?'判责任务需重试':kind==='RETRACTED'?'异常费用状态已变更':kind==='RECONFIRM'?'重判结果待复核':kind==='CONFIG_ERROR'?'审批人待配置':kind==='COMPLETED'?'异常费用已归档':kind==='RESULT'?'申诉已处理':label[task.kind];
+    const message=task.kind==='FINAL'&&kind==='ASSIGNED'?`${task.number} ${task.payload.label} 拟承担${task.amount}元，尚未生效。送达后5个自然日内可申诉，截止时间见详情。`:kind==='RECONFIRM'?
+      task.number+' 判定已变更，复核期限待确认。您可以提交复核意见，当前结果尚未生效。':'请登录查看获权详情。';
+    const link=(process.env.PUBLIC_WEB_URL??process.env.WEB_BASE_URL??'https://knplan.cuixiaoyuan.cn').replace(/\/$/,'')+'/abnormal-expense/extra-logistics?case='+root.id;
+    await this.notices.enqueueEvent(actor.tenantId,{eventType:EXTRA_LOGISTICS_EVENT,channel:'WECHAT_WORK',createdBy:actor.userId,
+      dedupKey:['v62',root.id,root.version,task.id,task.version,kind,target].join(':'),payload:{classified:true,expenseId:root.id,taskId:task.id,taskVersion:task.version,
+        contentVersion:root.revision,kind,recipientId:target,documentNo:root.document_no,title,message,stage:label[task.kind],dueAt:'见详情',link}},m);
+  }
+  async issue(m:Manager,actor:Actor,root:Row,input:Row){
+    const recipient=input.assignee??null;
+    const [task]=await m.query(`INSERT INTO classified_tasks(tenant_id,root_id,revision,kind,number,parent_id,category_id,unit_id,assignee_id,status,amount,ratio,payload,created_by,updated_by,decision_version,delivered_at,deadline)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14::uuid,$14::text,$15,$16,$17) RETURNING *`,
+      [actor.tenantId,root.id,root.revision,input.kind,input.number,input.parentId??null,input.categoryId??null,input.unitId??null,recipient,
+        input.status??(recipient?'PENDING':'CONFIG'),input.amount,input.ratio??null,JSON.stringify(input.payload),actor.userId,input.decisionVersion??1,input.deliveredAt??null,input.deadline??null]);
+    await this.basics.auditIn(m,actor,resource,task.id,'classified.issued',null,{root:root.id,revision:root.revision,kind:task.kind,number:task.number,assignee:recipient,status:task.status});
+    if(input.decisionVersion>1||task.status==='RIGHTS_PENDING'){
+      if(recipient&&input.status==='RIGHTS_PENDING')await this.notify(m,actor,root,task,'RECONFIRM');
+    }else if(recipient||task.status==='CONFIG')await this.notify(m,actor,root,task);
+    return task as Row;
+  }
+  async files(m:Manager,ids:unknown,purpose:string,actor:Actor,rootId:string){
+    if(!Array.isArray(ids)||ids.length>50||new Set(ids).size!==ids.length)throw new BadRequestException('附件清单无效');
+    if(!ids.length)return [];
+    const rows=await m.query(`WITH linked AS (UPDATE extra_logistics_attachments SET classified_id=$1 WHERE tenant_id=$2 AND id=ANY($3::uuid[])
+      AND purpose=$4 AND created_by=$5 AND expense_id IS NULL AND (classified_id IS NULL OR classified_id=$1) RETURNING id,name) SELECT * FROM linked`,
+      [rootId,actor.tenantId,ids.map(id=>expenseUuid(id)),purpose,actor.userId]);
+    if(rows.length!==ids.length)throw new ForbiddenException('附件用途或归属不符');
+    return rows;
+  }
+  submit(body:Row,key:unknown,actor:Actor,revision?:{id:string;version:number}){
+    logisticsAssert(actor,'create');
+    if(revision&&!Number.isSafeInteger(revision.version))throw new BadRequestException('缺少原申请版本');
+    only(body,['departmentId','receivingId','occurrenceId','discoveredOn','loss','quantity','reason','customer_code','order_number','item_codes','sales_delivery_id','shop_name','product_files','evidence_files','categories']);
+    logisticsWriteFields(actor,{initiator_department_id:body.departmentId,receiving_department_id:body.receivingId,actual_amount:body.loss,
+      description:body.reason,customer_code:body.customer_code,order_number:body.order_number,item_codes:body.item_codes,quantity:body.quantity,subcategory_id:body.categories,
+      ...Object.fromEntries(['sales_delivery_id','shop_name','product_files','evidence_files'].filter(k=>body[k]!=null).map(k=>[k,body[k]]))},true);
+    return this.basics.transaction(actor,async m=>{
+      const receipt=await this.basics.receiptIn(m,actor,key,{action:'v62.submit',body,revision},async()=>{
+      const tenant=actor.tenantId,units=(await this.app.organizationIn(m)).filter(u=>u.enabled);
+      const [user]=await m.query('SELECT display_name,department_paths FROM users WHERE id=$1 AND tenant_id=$2',[actor.userId,tenant]);
+      const unit=(id:string)=>{const row=units.find(u=>u.id===expenseUuid(id));if(!row)throw new BadRequestException('部门不存在或已停用');return row;};
+      if(!user.department_paths.some((path:string[])=>JSON.stringify(path)===JSON.stringify(unit(body.departmentId).path)))throw new ForbiddenException('请选择本人所属部门');
+      const receiving=unit(body.receivingId),occurrence=unit(body.occurrenceId);
+      if(!(await m.query(`SELECT id FROM abnormal_workflow_roles WHERE tenant_id=$1 AND department_id=$2 AND is_enabled AND deleted_at IS NULL AND role_code IN
+        ('RECEIVING_DIVISION_1','RECEIVING_DIVISION_2','RECEIVING_DIVISION_3','RECEIVING_DIVISION_4','RECEIVING_PURCHASING')`,[tenant,receiving.id])).length)throw new BadRequestException('接单部门不在允许范围');
+      const loss=checked(()=>fixed(scaled(body.loss,2))),severity=checked(()=>expenseLevel(loss)),date=day();
+      const levels=await m.query(`SELECT id,severity_name FROM incident_severity_levels WHERE tenant_id=$1 AND is_enabled AND deleted_at IS NULL AND
+        ($2>amount_min OR ($2=amount_min AND include_min)) AND (amount_max IS NULL OR $2<amount_max OR ($2=amount_max AND include_max))`,[tenant,loss]);
+      if(levels.length!==1||levels[0].severity_name+'事故'!==severity)throw new ConflictException('事故级别配置不一致');
+      const quantity=body.quantity??0;
+      if(!Number.isSafeInteger(quantity)||quantity<0||quantity>2147483647)throw new BadRequestException('数量必须为非负整数');
+      const customer=expenseText(body.customer_code,'客户',128,true)!,order=expenseText(body.order_number,'销售订单号',128,true)!;
+      if(!Array.isArray(body.item_codes)||!body.item_codes.length||body.item_codes.length>200)throw new BadRequestException('请选择产品图号');
+      const items=body.item_codes.map((v:unknown)=>expenseText(v,'图号',128,true)!);
+      if(new Set(items).size!==items.length)throw new BadRequestException('图号重复');
+      if(order===virtualExpense.orders){
+        if(items.some((v:string)=>v!==virtualExpense.items)||body.sales_delivery_id)throw new BadRequestException('虚拟订单只能使用虚拟品号且不能关联销货单');
+        if(customer!==virtualExpense.customers&&!(await m.query('SELECT 1 FROM mps_order_allocations WHERE tenant_id=$1 AND customer_code=$2 LIMIT 1',[tenant,customer])).length)throw new BadRequestException('客户不存在');
+      }else{
+        const lines:Row[]=await m.query('SELECT item_code FROM mps_order_allocations WHERE tenant_id=$1 AND customer_code=$2 AND order_number=$3',[tenant,customer,order]);
+        if(customer===virtualExpense.customers||!lines.length||items.some((v:string)=>v!==virtualExpense.items&&!lines.some(l=>l.item_code===v)))throw new BadRequestException('订单或图号归属错误');
+      }
+      const delivery=body.sales_delivery_id?await this.sales.currentIn(m,body.sales_delivery_id,body,actor):null;
+      if(!Array.isArray(body.categories)||body.categories.length<1||body.categories.length>4)throw new BadRequestException('请选择1至4个分类');
+      const parts=body.categories.map((c:Row)=>{only(c,['id','ratio']);return {id:expenseUuid(c.id),ratio:c.ratio??(body.categories.length===1?'100':null)};});
+      const amounts=checked(()=>splitMoney(loss,parts,2,true));
+      const categories:Row[]=await m.query("SELECT id,sub_category,version FROM abnormal_expense_categories WHERE tenant_id=$1 AND id=ANY($2::uuid[]) AND is_enabled AND deleted_at IS NULL AND major_category_code='EXTRA_LOGISTICS' ORDER BY id FOR SHARE",[tenant,parts.map((c:Row)=>c.id)]);
+      if(categories.length!==parts.length||categories.some(c=>!Object.hasOwn(expenseCenters,c.sub_category)))throw new BadRequestException('异常分类无效');
+      const application:Row={initiator:user.display_name,initiatedOn:date,departmentId:body.departmentId,department:unit(body.departmentId).pathLabel,
+        receivingId:receiving.id,receiving:receiving.pathLabel,occurrenceId:occurrence.id,occurrence:occurrence.pathLabel,discoveredOn:expenseDate(body.discoveredOn),
+        loss,severity,quantity,reason:expenseText(body.reason,'异常发生原因',4000,true),customer_code:customer,order_number:order,item_codes:items,
+        shop_name:expenseText(body.shop_name,'店铺名称',200),sales_delivery_id:delivery?.id,documentNo:delivery?.documentNo,shipping_on:delivery?.shippingOn??null,
+        categories:categories.map(c=>({...c,ratio:parts.find((p:Row)=>p.id===c.id)!.ratio,amount:amounts[c.id]}))};
+      let root!:Row;
+      if(revision){
+        const [before]=await m.query("SELECT * FROM classified_expenses WHERE tenant_id=$1 AND id=$2 AND initiator_id=$3 AND status='RETURNED' AND version=$4 FOR UPDATE",
+          [tenant,expenseUuid(revision.id),actor.userId,revision.version]);
+        if(!before)throw new ConflictException('仅原申请人可按最新退回版本重新提交');
+        application.initiatedOn=before.application.initiatedOn;
+        application.initiator=before.application.initiator;
+        [root]=await m.query(`WITH changed AS (UPDATE classified_expenses SET revision=revision+1,status='ACTIVE',version=version+1,
+          previous_applications=previous_applications||jsonb_build_array(jsonb_build_object('revision',revision,'application',application,'lifecycle',lifecycle)),
+          loss=$3,lifecycle=NULL,archived_at=NULL,updated_at=now(),updated_by=$4 WHERE tenant_id=$1 AND id=$2 RETURNING *) SELECT * FROM changed`,
+          [tenant,before.id,loss,actor.userId]);
+      }else{
+      const [counter]=await m.query(`INSERT INTO extra_logistics_daily_counters(tenant_id,business_date,last_number) VALUES($1,$2,1)
+        ON CONFLICT(tenant_id,business_date) DO UPDATE SET last_number=extra_logistics_daily_counters.last_number+1 WHERE extra_logistics_daily_counters.last_number<999 RETURNING last_number`,[tenant,date]);
+      if(!counter)throw new ConflictException('当天流水号已用完');
+      const number='YCWL'+date.replaceAll('-','')+String(counter.last_number).padStart(3,'0');
+      [root]=await m.query(`INSERT INTO classified_expenses(tenant_id,initiator_id,loss,document_no,application,created_by,updated_by)
+        VALUES($1,$2::uuid,$3,$4,$5::jsonb,$2::uuid,$2::text) RETURNING *`,[tenant,actor.userId,loss,number,JSON.stringify(application)]);
+      }
+      const number=root.document_no;
+      application.product_files=await this.files(m,body.product_files??[],'PRODUCT',actor,root.id);
+      application.evidence_files=await this.files(m,body.evidence_files??[],'EVIDENCE',actor,root.id);
+      await m.query('UPDATE classified_expenses SET application=$3::jsonb WHERE tenant_id=$1 AND id=$2',[tenant,root.id,JSON.stringify(application)]);
+      for(const [i,c] of application.categories.entries()){
+        const role=expenseCenters[c.sub_category]!,binding=await configured(m,tenant,role),approver=await resolveDepartmentApprover(m,tenant,binding?.department_id);
+        await this.issue(m,actor,root,{kind:'DEPARTMENT',number:expenseChildNumber(number,i+1),unitId:binding?.department_id,assignee:approver?.id,
+          categoryId:c.id,amount:c.amount,ratio:c.ratio,payload:{category:c.sub_category,role,approver}});
+      }
+      await this.basics.auditIn(m,actor,resource,root.id,'classified.submitted',null,application);
+      return {id:root.id,number};
+      });
+      if(!receipt.repeated)return receipt;
+      const [same]=await m.query('SELECT id,document_no AS number FROM classified_expenses WHERE tenant_id=$1 AND id=$2 AND initiator_id=$3',[actor.tenantId,receipt.id,actor.userId]);
+      if(!same)throw new ConflictException('申请回执不存在');
+      return same as Row;
+    });
+  }
+  async lifecycle(id:string,body:Row,key:unknown,actor:Actor){
+    if(!expenseAdmin(actor))throw new ForbiddenException('仅获授权异常费用管理员可处理撤销、作废和改判');
+    only(body,['expectedVersion','reason','action']);
+    const reason=expenseText(body.reason,'处理原因',4000,true);
+    if(!Number.isInteger(body.expectedVersion)||!['WITHDRAW','VOID','REJUDGE'].includes(body.action))throw new BadRequestException('无效动作或版本');
+    return this.basics.transaction(actor,m=>this.basics.receiptIn(m,actor,key,{action:'v62.lifecycle',id,body},async()=>{
+      const args=[actor.tenantId,expenseUuid(id)];
+      const [root]=await m.query('SELECT * FROM classified_expenses WHERE tenant_id=$1 AND id=$2 FOR UPDATE',args);
+      if(!root||root.version!==body.expectedVersion||!['ACTIVE','ARCHIVED','RETURNED'].includes(root.status))throw new ConflictException('状态或版本已变化');
+      const tasks:Row[]=await m.query('SELECT * FROM classified_tasks WHERE tenant_id=$1 AND root_id=$2 AND revision=$3 ORDER BY number FOR UPDATE',[...args,root.revision]);
+      if(body.action==='REJUDGE'&&root.status!=='ARCHIVED'&&!tasks.some(t=>t.status==='CORRECTION_REQUIRED'))
+        throw new ConflictException('仅归档或原部门确认需要更正时可退回');
+      if(root.status==='ACTIVE'&&tasks.some(t=>['APPEALING','RIGHTS_PENDING','RIGHTS_REVIEW'].includes(t.status)||t.kind==='FINAL'&&t.assignee_id&&(!t.deadline||t.deadline>=new Date())))
+        throw new ConflictException('须先保护未结束的申诉和复核权利');
+      const status=body.action==='REJUDGE'?'RETURNED':body.action==='VOID'?'VOID':'WITHDRAWN';
+      const lifecycle={reason,by:actor.userId,at:new Date(),action:body.action};
+      await m.query(`UPDATE abnormal_responsibility_documents SET status=$3,updated_at=now(),updated_by=$4,version=version+1
+        WHERE tenant_id=$1 AND id=$2`,[...args,status==='RETURNED'?'PENDING_REVIEW':status,actor.userId]);
+      await m.query(`UPDATE classified_expenses SET status=$3,lifecycle=$4::jsonb,updated_by=$5,updated_at=now(),version=version+1 WHERE tenant_id=$1 AND id=$2`,
+        [...args,status,JSON.stringify(lifecycle),actor.userId]);
+      await m.query("UPDATE classified_ai_runs SET status='STALE',updated_at=now() WHERE tenant_id=$1 AND status='RUNNING' AND personal_id IN(SELECT id FROM classified_tasks WHERE tenant_id=$1 AND root_id=$2)",args);
+      const anchor=tasks[0]!;
+      for(const recipient of new Set([root.initiator_id,...tasks.map(t=>t.assignee_id).filter(Boolean)]))
+        await this.notify(m,actor,root,{...anchor,version:anchor.version},'RETRACTED',recipient);
+      await this.basics.auditIn(m,actor,resource,root.id,'classified.'+body.action.toLowerCase(),root,{status,lifecycle});
+      return {id,status,version:root.version+1};
+    }));
+  }
+  async change(m:Manager,actor:Actor,task:Row,status:string,data:Row,recipient=task.assignee_id){
+    const [updated]=await m.query(`WITH changed AS (UPDATE classified_tasks SET status=$3,payload=payload||$4::jsonb,assignee_id=$5,
+      version=version+1,updated_at=now(),updated_by=$6 WHERE tenant_id=$1 AND id=$2 AND version=$7 RETURNING *) SELECT * FROM changed`,
+      [actor.tenantId,task.id,status,JSON.stringify(data),recipient,actor.userId,task.version]);
+    if(!updated)throw new ConflictException('任务已更新，请刷新');
+    await this.basics.auditIn(m,actor,resource,task.id,'classified.'+task.kind.toLowerCase(),task,updated);
+    return updated as Row;
+  }
+  async personal(m:Manager,actor:Actor,root:Row){
+    const args=[actor.tenantId,root.id,root.revision];
+    const [missing]=await m.query("SELECT 1 FROM classified_tasks WHERE tenant_id=$1 AND root_id=$2 AND revision=$3 AND kind='DEPARTMENT' AND status<>'DONE'",args);
+    if(missing)return;
+    const shares:Row[]=await m.query(`SELECT s.*,t.number FROM classified_shares s JOIN classified_tasks t ON t.tenant_id=s.tenant_id AND t.id=s.department_id
+      WHERE s.tenant_id=$1 AND s.root_id=$2 AND t.revision=$3 ORDER BY t.number,s.role`,args);
+    const groups=new Map<string,Row[]>();
+    for(const s of shares){
+      if(!s.unit_id)throw new ConflictException('尚有未匹配的实际部门');
+      groups.set(s.unit_id,[...(groups.get(s.unit_id)??[]),s]);
+    }
+    const units=await this.app.organizationIn(m),serial=new Map<string,number>();
+    for(const [id,rows] of groups){
+      const first=rows[0]!,n=(serial.get(first.number)??0)+1;
+      serial.set(first.number,n);
+      const unit=units.find(u=>u.id===id)!;
+      let primary=unit;
+      while(primary.level>2&&primary.parent_id){
+        const parent=units.find(u=>u.id===primary.parent_id);
+        if(!parent||parent.level>=primary.level)throw new ConflictException('部门层级需核实');
+        primary=parent;
+      }
+      const approver=await resolveDepartmentApprover(m,actor.tenantId,id);
+      const task=await this.issue(m,actor,root,{kind:'PERSONAL',unitId:id,amount:sumMoney(rows.map(s=>s.amount)),
+        number:checked(()=>expenseChildNumber(first.number,n)),parentId:first.department_id,assignee:approver?.id,
+        payload:{unit:unit.pathLabel,primaryId:primary.id,primary:primary.pathLabel,approver}});
+      await m.query('UPDATE classified_shares SET personal_id=$1 WHERE tenant_id=$2 AND id=ANY($3::uuid[])',[task.id,actor.tenantId,rows.map(s=>s.id)]);
+    }
+  }
+  async act(id:string,body:Row,key:unknown,actor:Actor){
+    only(body,['action','taskId','expectedVersion','data']);
+    const data=body.data;
+    return this.basics.transaction(actor,m=>this.basics.receiptIn(m,actor,key,{id,body,action:'v62.act'},async()=>{
+      const tenant=actor.tenantId;
+      const [root]=await m.query("SELECT * FROM classified_expenses WHERE tenant_id=$1 AND id=$2 AND status='ACTIVE' FOR UPDATE",[tenant,expenseUuid(id)]);
+      if(!root)throw new ConflictException('申请单不存在或已结束');
+      const [task]=await m.query('SELECT * FROM classified_tasks WHERE tenant_id=$1 AND root_id=$2 AND id=$3 AND revision=$4 FOR UPDATE',[tenant,id,expenseUuid(body.taskId),root.revision]);
+      if(!task||task.version!==body.expectedVersion)throw new ConflictException('任务版本已变化，请刷新');
+      if(task.status==='CONFIG'&&body.action==='ASSIGN'&&expenseAdmin(actor)){
+        only(data,[]);
+        const binding=await configured(m,tenant,task.payload.role);
+        const unit=task.kind==='DEPARTMENT'?binding?.department_id:task.unit_id;
+        const approver=await resolveDepartmentApprover(m,tenant,unit);
+        const recipient=['DEPARTMENT','PERSONAL'].includes(task.kind)?approver?.id:binding?.id;
+        if(!recipient)throw new ConflictException('权限审批人仍待配置');
+        const next=await this.change(m,actor,task,'PENDING',{approver},recipient);
+        await this.notify(m,actor,root,next);
+        return {id};
+      }
+      if(task.assignee_id!==actor.userId)throw new ForbiddenException('仅当前任务接收人可操作');
+      taskAccess(actor);taskAccess(actor,true);
+      const args=[tenant,id,root.revision];
+      if(body.action==='APPEAL'){
+        only(data,['reason','files']);
+        const [{now}]=await m.query('SELECT clock_timestamp() AS now');
+        if(!canAppeal(task,actor.userId!,now))throw new ConflictException('结果未送达、已申诉或超过申诉期');
+        const reason=expenseText(data.reason,'申诉理由',4000,true),files=await this.files(m,data.files??[],'EVIDENCE',actor,id);
+        const reviewer=await configured(m,tenant,'LIU_LIQIU');
+        await this.issue(m,actor,root,{kind:'APPEAL',number:'AP'+task.number,parentId:task.id,amount:task.amount,assignee:reviewer?.id,
+          payload:{role:'LIU_LIQIU',reason,files,appellant:actor.userId,originalRevision:task.decision_version,originalNumber:task.number,appellantName:actor.displayName}});
+        await this.change(m,actor,task,'APPEALING',{});
+        return {id};
+      }
+      if(task.kind==='FINAL'&&task.status==='RIGHTS_PENDING'&&body.action==='CONTEST'){
+        only(data,['reason']);
+        const feedback={reason:expenseText(data.reason,'复核意见',4000,true),at:new Date(),by:actor.userId};
+        const next=await this.change(m,actor,task,'RIGHTS_REVIEW',{feedback});
+        const reviewer=await configured(m,tenant,'LIU_LIQIU');
+        await this.notify(m,actor,root,next,'RETURNED',reviewer?.id??null);
+        return {id};
+      }
+      if(task.kind==='DEPARTMENT'&&task.status==='VERIFY_SOURCE'&&body.action==='VERIFY_SOURCE'){
+        only(data,['opinion','confirmed']);
+        const opinion=expenseText(data.opinion,'复核意见',4000,true);
+        if(typeof data.confirmed!=='boolean')throw new BadRequestException('请确认原部门判定是否有效');
+        await this.change(m,actor,task,data.confirmed?'DONE':'CORRECTION_REQUIRED',{sourceReview:{by:actor.userId,at:new Date(),opinion}});
+        return {id};
+      }
+      if(task.kind==='PERSONAL'&&['MANUAL','REJUDGE'].includes(task.status)&&body.action==='REASSESS'){
+        only(data,['opinion','confirmed','sopFiles']);
+        if(data.confirmed!==true)throw new ConflictException('原事实、部门金额或人员需调整时必须退回核实');
+        const opinion=expenseText(data.opinion,'补充依据',4000,true);
+        const files=await this.files(m,data.sopFiles??[],'SOP',actor,id);
+        const finals:Row[]=await m.query("SELECT * FROM classified_tasks WHERE tenant_id=$1 AND parent_id=$2 AND kind='FINAL' AND status<>'SUPERSEDED' FOR UPDATE",[tenant,task.id]);
+        if(finals.length){
+          if(finals.some(f=>!['REJUDGE','REJECTED','PROPOSED'].includes(f.status)||f.assignee_id&&(!f.deadline||new Date()<=f.deadline)))
+            throw new ConflictException('请等待同表全部人员送达、原申诉期结束并完成在途审批');
+          const blocked=await m.query(`SELECT 1 FROM classified_shares s JOIN classified_tasks d ON d.tenant_id=s.tenant_id AND d.id=s.department_id
+            WHERE s.tenant_id=$1 AND s.personal_id=$2 AND d.status<>'DONE'`,[tenant,task.id]);
+          if(blocked.length)throw new ConflictException('原部门判定尚未完成复核');
+        }
+        await this.change(m,actor,task,'AI_PENDING',{supplement:{opinion,by:actor.userId,at:new Date()},sopFiles:files,reassessing:!!finals.length});
+        return {id};
+      }
+      if(task.status==='FAILED'&&task.kind==='PERSONAL'&&body.action==='RETRY'){
+        only(data,[]);
+        await this.change(m,actor,task,'AI_PENDING',{});
+        return {id};
+      }
+      if(task.status!=='PENDING'&&!(task.status==='MAPPING'&&body.action==='MAP'))throw new ConflictException('当前阶段不可修改');
+      if(task.kind==='DEPARTMENT'&&body.action==='DEPARTMENT'){
+        only(data,['ruleId','sopStatus','sop','sopFiles','supplier','shares']);
+        const [rule]=await m.query('SELECT id,rule_code,accident_type,conditions,policy_version,policy_clause,version,split_mode,shares FROM abnormal_department_responsibility_rules WHERE tenant_id=$1 AND id=$2 AND is_enabled AND deleted_at IS NULL FOR SHARE',[tenant,expenseUuid(data.ruleId)]);
+        if(!rule)throw new ConflictException('未找到有效规则，请申请人工裁定');
+        if(data.sopStatus&&!sopChoices.includes(data.sopStatus))throw new BadRequestException('SOP选项无效');
+        const sop=expenseText(data.sop,'制度说明'),supplier=expenseText(data.supplier,'供应商',200),sopFiles=await this.files(m,data.sopFiles??[],'SOP',actor,id);
+        if(sopChoices.slice(0,2).includes(data.sopStatus)&&!sop&&!sopFiles.length)throw new BadRequestException('请填写制度说明或上传制度附件');
+        const shares=departmentAmounts(task.amount,rule,data.shares);
+        for(const s of shares){
+          await this.validUnit(m,s.unitId);
+          await m.query(`INSERT INTO classified_shares(tenant_id,root_id,department_id,role,unit_id,reference,ratio,amount,adjustment,created_by,updated_by)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::uuid,$10::text)`,[tenant,id,task.id,s.role,s.unitId,s.reference,s.ratio,s.amount,s.adjustment,actor.userId]);
+        }
+        await this.change(m,actor,task,shares.some(s=>!s.unitId)?'MAPPING':'DONE',{rule,sopStatus:data.sopStatus,sop,sopFiles,supplier,submittedShares:shares});
+        await this.personal(m,actor,root);
+      }else if(task.kind==='DEPARTMENT'&&task.status==='MAPPING'&&body.action==='MAP'){
+        const pending:Row[]=await m.query('SELECT * FROM classified_shares WHERE tenant_id=$1 AND department_id=$2 AND unit_id IS NULL',[tenant,task.id]);
+        only(data,pending.map(s=>s.role));
+        for(const s of pending){
+          const unit=expenseUuid(data[s.role]);await this.validUnit(m,unit);
+          await m.query('UPDATE classified_shares SET unit_id=$3,updated_by=$4,version=version+1,updated_at=now() WHERE tenant_id=$1 AND id=$2',[tenant,s.id,unit,actor.userId]);
+        }
+        await this.change(m,actor,task,'DONE',{mapping:data});await this.personal(m,actor,root);
+      }else if(task.kind==='PERSONAL'&&body.action==='PERSONAL'){
+        only(data,['people','confirmed']);
+        const rules=await m.query('SELECT * FROM abnormal_personnel_responsibility_rules WHERE tenant_id=$1 AND is_enabled AND deleted_at IS NULL FOR SHARE',[tenant]);
+        const posts=positions(root.loss,rules,data.people,data.confirmed===true),ids=posts.flatMap(p=>p.users);
+        const members=await m.query('SELECT id,display_name,position FROM users WHERE tenant_id=$1 AND enabled AND id=ANY($2::uuid[]) FOR SHARE',[tenant,ids]);
+        if(members.length!==ids.length)throw new BadRequestException('存在已停用或非本租户人员');
+        await this.change(m,actor,task,'AI_PENDING',{posts,members});
+      }else if(task.kind==='APPEAL'&&body.action==='DECIDE'){
+        only(data,['approve','opinion','scope']);
+        if(typeof data.approve!=='boolean')throw new BadRequestException('请选择审批结果');
+        const first=task.payload.role==='LIU_LIQIU',opinion=expenseText(data.opinion,'审批意见',2000,true);
+        const decision={[first?'firstOpinion':'secondOpinion']:{opinion,by:actor.userId,at:new Date(),approve:data.approve}};
+        if(first&&data.approve){
+          const second=await configured(m,tenant,'ZHU_YONGYUAN');
+          const next=await this.change(m,actor,task,second?.id?'PENDING':'CONFIG',{...decision,role:'ZHU_YONGYUAN'},second?.id??null);
+          await this.notify(m,actor,root,next);
+        }else{
+          if(data.approve&&!['ANALYSIS','UPSTREAM'].includes(data.scope))throw new BadRequestException('请确认重判影响范围');
+          const status=data.approve?'REJUDGE':'REJECTED';
+          const next=await this.change(m,actor,task,status,{...decision,scope:data.approve?data.scope:null});
+          const [final]=await m.query('SELECT * FROM classified_tasks WHERE tenant_id=$1 AND id=$2 AND status=\'APPEALING\'',[tenant,task.parent_id]);
+          if(!final)throw new ConflictException('判定版本不一致');
+          await this.change(m,actor,final,status,{});
+          if(data.approve){
+            const [person]=await m.query("SELECT * FROM classified_tasks WHERE tenant_id=$1 AND id=$2 FOR UPDATE",[tenant,final.parent_id]);
+            if(person.status==='DONE')await this.notify(m,actor,root,await this.change(m,actor,person,'REJUDGE',{}));
+            if(data.scope==='UPSTREAM'){
+              const departments:Row[]=await m.query(`SELECT * FROM classified_tasks WHERE tenant_id=$1 AND status='DONE' AND id IN
+                (SELECT department_id FROM classified_shares WHERE tenant_id=$1 AND personal_id=$2) FOR UPDATE`,[tenant,person.id]);
+              for(const source of departments)await this.notify(m,actor,root,await this.change(m,actor,source,'VERIFY_SOURCE',{reviewReason:opinion}));
+            }
+          }
+          await this.notify(m,actor,root,next,'RESULT',task.payload.appellant);
+        }
+      }else if(task.kind==='REVIEW'&&body.action==='APPROVE'){
+        only(data,['opinion','checked','vacantChecked','limitsChecked']);
+        const tasks=await m.query('SELECT * FROM classified_tasks WHERE tenant_id=$1 AND root_id=$2 AND revision=$3 AND status<>\'SUPERSEDED\'',args);
+        const summary=reconcile(root.loss,tasks,new Date());
+        if(data.checked!==true||data.limitsChecked!==true||data.vacantChecked!==true)throw new ConflictException('须人工核验责任、个人上限及无人岗位');
+        const opinion=expenseText(data.opinion,'整单审核意见',4000,true);
+        const sign={[task.payload.role]:{opinion,actor:actor.userId,at:new Date(),...summary,limitsChecked:true,vacantChecked:true}};
+        if(task.payload.role==='LIU_LIQIU'&&requiresGeneralManager(root.loss)){
+          const gm=await configured(m,tenant,'GENERAL_MANAGER');
+          const next=await this.change(m,actor,task,gm?.id?'PENDING':'CONFIG',{...sign,role:'GENERAL_MANAGER'},gm?.id??null);
+          await this.notify(m,actor,root,next);
+        }else{
+          if(requiresGeneralManager(root.loss)&&(!task.payload.LIU_LIQIU||task.payload.role!=='GENERAL_MANAGER'))throw new ConflictException('缺少整单审批');
+          const next=await this.change(m,actor,task,'DONE',sign);
+          await this.archive(m,actor,root,tasks,next);
+          const recipients=new Set([root.initiator_id,...tasks.map((t:Row)=>t.assignee_id).filter(Boolean)]);
+          for(const recipient of recipients)await this.notify(m,actor,root,next,'COMPLETED',recipient);
+        }
+      }else throw new ForbiddenException('不允许该业务操作');
+      return {id};
+    }));
+  }
+  private async validUnit(m:Manager,id:string|null){
+    if(id&&!(await m.query('SELECT id FROM organization_units WHERE id=$1 AND enabled FOR SHARE',[id])).length)throw new BadRequestException('部门不存在或停用');
+  }
+  async advance(m:Manager,actor:Actor){
+    const roots:Row[]=await m.query(`SELECT e.* FROM classified_expenses e WHERE e.tenant_id=$1 AND e.status='ACTIVE'
+      AND EXISTS(SELECT FROM classified_tasks t WHERE t.tenant_id=e.tenant_id AND t.root_id=e.id AND t.revision=e.revision AND t.kind='FINAL')
+      AND NOT EXISTS(SELECT FROM classified_tasks t WHERE t.tenant_id=e.tenant_id AND t.root_id=e.id AND t.revision=e.revision AND
+      (t.kind='REVIEW' OR t.status NOT IN ('DONE','REJECTED','PROPOSED','RESOLVED','SUPERSEDED') OR (t.kind='FINAL' AND t.assignee_id IS NOT NULL AND (t.deadline IS NULL OR t.deadline>=now()))))
+      ORDER BY created_at LIMIT 100 FOR UPDATE SKIP LOCKED`,[actor.tenantId]);
+    for(const root of roots){
+      const tasks=await m.query('SELECT * FROM classified_tasks WHERE tenant_id=$1 AND root_id=$2 AND revision=$3 AND status<>\'SUPERSEDED\'',[actor.tenantId,root.id,root.revision]);
+      const summary=reconcile(root.loss,tasks,new Date());
+      const reviewer=await configured(m,actor.tenantId,'LIU_LIQIU');
+      await this.issue(m,actor,root,{kind:'REVIEW',number:'RV'+root.document_no,assignee:reviewer?.id,amount:root.loss,payload:{role:'LIU_LIQIU',...summary}});
+      await this.basics.auditIn(m,actor,resource,root.id,'classified.review',null,summary,'system');
+    }
+    return roots.length;
+  }
+  private async archive(m:Manager,actor:Actor,root:Row,tasks:Row[],review:Row){
+    const args=[actor.tenantId,root.id,root.revision,actor.userId];
+    await m.query(`INSERT INTO abnormal_responsibility_documents(tenant_id,id,current_revision,created_by,updated_by,document_no,category_code,category_name,
+      subcategory_names,initiated_on,confirmed_at,status,reason,bearing_amount,confirmation_evidence)
+      VALUES($1,$2,$3,$4::uuid,$4::text,$5,'EXTRA_LOGISTICS','额外运杂费',$6::jsonb,$7,now(),'CONFIRMED',$8,$9,$10::jsonb)
+      ON CONFLICT(tenant_id,id) DO UPDATE SET current_revision=EXCLUDED.current_revision,subcategory_names=EXCLUDED.subcategory_names,
+        confirmed_at=now(),status='CONFIRMED',reason=EXCLUDED.reason,bearing_amount=EXCLUDED.bearing_amount,confirmation_evidence=EXCLUDED.confirmation_evidence,
+        updated_by=EXCLUDED.updated_by,updated_at=now(),version=abnormal_responsibility_documents.version+1`,
+      [...args,root.document_no,JSON.stringify(root.application.categories.map((c:Row)=>c.sub_category)),root.application.initiatedOn,root.application.reason,root.loss,JSON.stringify(review.payload)]);
+    await m.query("INSERT INTO abnormal_responsibility_sources(tenant_id,document_id,source_system,source_document_id) VALUES($1,$2::uuid,'KDOS_V62',$2::text) ON CONFLICT DO NOTHING",args.slice(0,2));
+    for(const task of tasks.filter(t=>t.kind==='PERSONAL')){
+      const p=task.payload;
+      const facts=[{type:'DEPARTMENT',id:task.unit_id,name:p.unit,amount:task.amount,position:null},
+        ...tasks.filter(f=>f.kind==='FINAL'&&f.parent_id===task.id&&f.assignee_id).map(f=>({type:'PERSONNEL',id:f.assignee_id,
+          name:p.members.find((member:Row)=>member.id===f.assignee_id).display_name,amount:f.amount,position:f.payload.label}))];
+      for(const f of facts)await m.query(`INSERT INTO abnormal_responsibility_facts(tenant_id,document_id,responsibility_revision,confirmed_by,confirmed_at,
+        subject_type,subject_id,subject_name,primary_department_id,secondary_department_id,primary_department_name,secondary_department_name,
+        position_snapshot,confirmation_status,responsibility_nature,responsibility_facts,bearing_amount)
+        VALUES($1,$2,$3,$4,now(),$5,$6,$7,$8,$9,$10,$11,$12,'CONFIRMED',$13,$14,$15)`,
+        [...args,f.type,f.id,f.name,p.primaryId,p.primaryId===task.unit_id?null:task.unit_id,p.primary,p.unit,f.position,p.analysis.nature,p.analysis.basis,f.amount]);
+    }
+    await m.query("UPDATE classified_tasks SET status='EFFECTIVE',version=version+1,updated_at=now(),updated_by=$4 WHERE tenant_id=$1 AND root_id=$2 AND revision=$3 AND kind='FINAL' AND status<>'SUPERSEDED'",args);
+    await m.query("UPDATE classified_expenses SET status='ARCHIVED',archived_at=now(),updated_at=now(),updated_by=$4,version=version+1 WHERE tenant_id=$1 AND id=$2 AND revision=$3",args);
+    await this.basics.auditIn(m,actor,resource,root.id,'classified.archived',root.status,review.payload);
+  }
+}

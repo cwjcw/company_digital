@@ -11,10 +11,11 @@ export const abnormalExpenseBasicResources=[
   {code:'abnormal-department-responsibility-rules',label:'部门责任划分规则',table:'abnormal_department_responsibility_rules',kind:'department-rules'},
   {code:'abnormal-personnel-responsibility-rules',label:'人员责任比例规则（现行参考）',table:'abnormal_personnel_responsibility_rules',kind:'personnel-rules'},
   {code:'abnormal-judgment-factors',label:'责任判定因素',table:'abnormal_judgment_factors',kind:'judgment-factors'},
-  {code:'abnormal-occurrence-stages',label:'异常发生环节',table:'abnormal_occurrence_stages',kind:'occurrence-stages'}
+  {code:'abnormal-ai-amount-rules',label:'AI判定金额规则',table:'abnormal_ai_amount_rules',kind:'ai-amount-rules'}
 ] as const;
 export type AbnormalExpenseBasicResource=typeof abnormalExpenseBasicResources[number]['code'];
 export const abnormalExpenseConfigurationResources=[
+  {code:'abnormal-occurrence-stages',label:'异常发生环节',table:'abnormal_occurrence_stages',kind:'occurrence-stages'},
   {code:'abnormal-work-calendar',label:'公司工作日历',table:'abnormal_work_calendar',kind:'calendar'},
   {code:'abnormal-workflow-roles',label:'异常费用审批配置',table:'abnormal_workflow_roles',kind:'workflow-roles'}
 ] as const;
@@ -26,7 +27,7 @@ const policy=[text('policy_number','制度编号'),text('policy_version','制度
 export const abnormalWorkflowRoleOptions=[
   ...['1','2','3','4'].map(value=>({value:`RECEIVING_DIVISION_${value}`,label:`接收部门：事业${value}部`})),
   {value:'RECEIVING_PURCHASING',label:'接收部门：采购部'},
-  ...[['MARKETING','营销中心负责人'],['FINANCE','财务中心负责人'],['ZHU_YONGYUAN','终审角色：朱永远'],['LIU_LIQIU','终审角色：刘丽秋'],['LIU_YIXIANG','条件终审：刘义响'],['CC_HUANG_KAILIANG','归档抄送：黄开亮'],['CC_JIANG_CAI_E','归档抄送：蒋彩娥'],['CONFIG_ADMIN','流程配置管理员'],['AI_ANALYST','AI服务读取主体']].map(([value,label])=>({value:value!,label:label!})),
+  ...[['QUALITY_CENTER','品质原因判定中心'],['PLANNING_CENTER','交期原因判定中心'],['CUSTOMER_CENTER','客情与客户原因判定中心'],['GENERAL_MANAGER','总经理'],['MARKETING','营销中心负责人'],['FINANCE','财务中心负责人'],['ZHU_YONGYUAN','终审角色：朱永远'],['LIU_LIQIU','终审角色：刘丽秋'],['LIU_YIXIANG','条件终审：刘义响'],['CC_HUANG_KAILIANG','归档抄送：黄开亮'],['CC_JIANG_CAI_E','归档抄送：蒋彩娥'],['CONFIG_ADMIN','流程配置管理员'],['AI_ANALYST','AI服务读取主体']].map(([value,label])=>({value:value!,label:label!})),
   ...abnormalDepartmentRoles.map(([value,label])=>({value:`DEPARTMENT_ROLE_${value}`,label:`制度部门角色：${label}`}))
 ];
 export const abnormalExpenseNewBasicFields:Record<Exclude<AbnormalExpenseBasicResource,'abnormal-cost-orders'>|AbnormalExpenseConfigurationResource,TablePermissionFieldDefinition[]>={
@@ -57,6 +58,12 @@ export const abnormalExpenseNewBasicFields:Record<Exclude<AbnormalExpenseBasicRe
   'abnormal-judgment-factors':[
     text('rule_code','规则编码'),text('factor_name','判定因素'),text('conditions','适用条件'),text('principle','判定原则'),text('required_evidence','所需证据'),
     {key:'origin',label:'规则来源',type:'dictionary',required:true,editable:true,options:[{value:'POLICY',label:'原制度'},{value:'USER_CONFIRMED',label:'用户确认原则'},{value:'POLICY_AND_USER',label:'原制度及用户原则'}]},text('rule_version','规则版本'),enabled
+  ],
+  'abnormal-ai-amount-rules':[
+    text('rule_code','规则编码'),text('rule_name','规则名称'),text('step','判定步骤'),text('conditions','适用条件'),
+    text('principle','判定逻辑'),text('calculation','计算规则'),text('allowed_fields','允许调整'),text('forbidden_fields','禁止调整'),
+    text('required_evidence','证据要求'),text('policy_reference','制度依据'),text('rule_version','规则版本'),enabled,
+    {key:'sort_order',label:'排序',type:'number',format:'integer',required:true,editable:true}
   ],
   'abnormal-occurrence-stages':[text('stage_code','环节编码'),text('stage_name','异常发生环节'),enabled,{key:'sort_order',label:'排序',type:'number',format:'integer',required:true,editable:true},text('remark','备注',false)],
   'abnormal-work-calendar':[

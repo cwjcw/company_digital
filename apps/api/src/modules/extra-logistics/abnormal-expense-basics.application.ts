@@ -70,6 +70,7 @@ export class AbnormalExpenseBasicsApplication {
       if(!major)throw new BadRequestException('异常大类不存在');write.major_category=major.name;
     }
     if(code==='abnormal-workflow-roles')await this.workflowReferences(m,write,actor);
+    if(old&&code==='abnormal-ai-amount-rules'&&write.rule_version===old.rule_version&&Object.keys(write).some(k=>k!=='is_enabled'&&write[k]!==old[k]))throw new ConflictException('调整判定金额规则时必须更新规则版本');
     if(old&&['abnormal-cost-bearing-rules','abnormal-department-responsibility-rules','abnormal-personnel-responsibility-rules','abnormal-judgment-factors'].includes(code)){
       const changed=Object.keys(write).some(field=>!['is_enabled','remark'].includes(field)&&JSON.stringify(write[field])!==JSON.stringify(old[field]));
       if(changed){
@@ -120,8 +121,8 @@ export class AbnormalExpenseBasicsApplication {
     if(row.user_ids.length&&(await m.query('SELECT id FROM users WHERE tenant_id=$1 AND id=ANY($2::uuid[]) AND (enabled=true OR $3::boolean=false)',[actor.tenantId,row.user_ids,row.is_enabled])).length!==row.user_ids.length)throw new BadRequestException('对应人员不存在、已停用或不属于当前租户');
     if(row.is_enabled){
       if((row.role_code.startsWith('RECEIVING_')||row.role_code.startsWith('DEPARTMENT_ROLE_'))&&!row.department_id)throw new BadRequestException('请配置真实对应部门');
-      if(['ZHU_YONGYUAN','LIU_LIQIU','LIU_YIXIANG','CC_HUANG_KAILIANG','CC_JIANG_CAI_E','AI_ANALYST'].includes(row.role_code)&&row.user_ids.length!==1)throw new BadRequestException('固定审批/抄送角色必须唯一对应一名有效人员');
-      if(['MARKETING','FINANCE'].includes(row.role_code)&&!row.department_id)throw new BadRequestException('营销/财务角色必须对应真实部门');
+      if(['GENERAL_MANAGER','ZHU_YONGYUAN','LIU_LIQIU','LIU_YIXIANG','CC_HUANG_KAILIANG','CC_JIANG_CAI_E','AI_ANALYST'].includes(row.role_code)&&row.user_ids.length!==1)throw new BadRequestException('固定审批/抄送角色必须唯一对应一名有效人员');
+      if(['QUALITY_CENTER','PLANNING_CENTER','CUSTOMER_CENTER','MARKETING','FINANCE'].includes(row.role_code)&&!row.department_id)throw new BadRequestException('营销/财务角色必须对应真实部门');
     }
   }
 }
