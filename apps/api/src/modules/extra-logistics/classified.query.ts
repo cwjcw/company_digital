@@ -3,7 +3,7 @@ import { buildDataScopeClause } from '../../common/filtering/data-scope';
 import { expenseAdmin,type ExpenseActor as Actor,type ExpenseRow as Row } from './abnormal-expense.policy';
 import { ClassifiedApplication,taskAccess } from './classified.application';
 import { logisticsCan,logisticsField,LOGISTICS } from './extra-logistics.policy';
-import { canAppeal,references } from './classified.domain';
+import { appealAlreadyFiled,canAppeal,references } from './classified.domain';
 import { expenseUuid } from './abnormal-expense-basics.domain';
 import { expenseCenters,virtualExpense,virtualLabels } from '@kdos/contracts';
 import ExcelJS from 'exceljs';
@@ -37,7 +37,7 @@ export class ClassifiedQuery {
       const rows:Row[]=await m.query(`SELECT record.id,record.document_no,record.status,record.loss,record.application->>'initiator' initiator,
         record.application->>'initiatedOn' AS "day",record.application->>'severity' severity,record.application->'item_codes' items,
         (SELECT jsonb_agg(DISTINCT t.kind) FROM classified_tasks t WHERE t.tenant_id=record.tenant_id AND t.root_id=record.id
-          AND record.status='ACTIVE' AND t.revision=record.revision AND t.assignee_id=$2::uuid AND t.status IN ('PENDING','MAPPING','FAILED','PROPOSED','MANUAL','REJUDGE','VERIFY_SOURCE','RIGHTS_PENDING')) mine
+          AND record.status='ACTIVE' AND t.revision=record.revision AND t.assignee_id=$2::uuid AND t.status IN ('PENDING','MAPPING','FAILED','PROPOSED','MANUAL','REJUDGE','VERIFY_SOURCE')) mine
         FROM classified_expenses record WHERE record.tenant_id=$1 AND (${scope}) ORDER BY record.created_at DESC`,params);
       return rows;
     });
@@ -81,7 +81,7 @@ export async function classifiedDetail(basics:ClassifiedApplication['basics'],id
       const [root]=await m.query(`SELECT record.id,record.document_no,record.loss,record.application,record.status,record.revision,record.version,record.initiator_id,record.lifecycle,
         ${ownScope(actor,params)} AS readable FROM classified_expenses record WHERE record.tenant_id=$1 AND record.id=$2`,params);
       if(!root)throw new NotFoundException('无权查看该单据');
-      const tasks:Row[]=await m.query(`SELECT t.*,u.display_name AS recipient FROM classified_tasks t LEFT JOIN users u ON u.id=t.assignee_id AND u.tenant_id=t.tenant_id
+      const tasks:Row[]=await m.query(`SELECT t.*,u.display_name AS recipient,${appealAlreadyFiled} AS appeal_used FROM classified_tasks t LEFT JOIN users u ON u.id=t.assignee_id AND u.tenant_id=t.tenant_id
         WHERE t.tenant_id=$1 AND t.root_id=$2 AND t.revision=$3 ORDER BY t.number`,[actor.tenantId,id,root.revision]);
       const mine=mayTask(actor)?tasks.filter(t=>t.assignee_id===actor.userId||t.payload.appellant===actor.userId||t.payload.firstOpinion?.by===actor.userId||t.payload.LIU_LIQIU?.actor===actor.userId):[];
       if(!root.readable&&!mine.length)throw new NotFoundException('无权查看该单据');
@@ -99,19 +99,29 @@ export async function classifiedDetail(basics:ClassifiedApplication['basics'],id
       const result=selected.map(t=>{
         const owned=t.assignee_id===actor.userId;
         const action=!canWrite?null:t.status==='CONFIG'&&expenseAdmin(actor)?'ASSIGN':!owned?null:
-          t.kind==='PERSONAL'&&['REJUDGE','MANUAL'].includes(t.status)?'REASSESS':
+          t.kind==='PERSONAL'&&t.status==='MANUAL'&&!t.payload.humanDecision?'REASSESS':
           t.kind==='DEPARTMENT'&&t.status==='VERIFY_SOURCE'?'VERIFY_SOURCE':
-          t.kind==='FINAL'&&t.status==='RIGHTS_PENDING'?'CONTEST':
           t.kind==='FINAL'?canAppeal(t,actor.userId!,new Date())?'APPEAL':null:
           t.status==='MAPPING'?'MAP':t.status==='FAILED'?'RETRY':t.status!=='PENDING'?null:
           t.kind==='APPEAL'?'DECIDE':t.kind==='REVIEW'?'APPROVE':t.kind;
         const payload={...t.payload};
         if(!full&&!owned)delete payload.approver;
+        if(t.kind==='APPEAL'&&!full&&!owned)delete payload.amendment;
+        let humanReview;
+        if(action==='DECIDE'&&payload.role==='ZHU_YONGYUAN'){
+          const final=tasks.find(f=>f.id===t.parent_id);
+          const personal=tasks.find(p=>p.id===final?.parent_id);
+          if(personal)humanReview={version:personal.version,amount:personal.amount,company:personal.payload.company,
+            nature:final?.payload.nature,posts:personal.payload.posts.filter((p:Row)=>p.active).map((p:Row)=>({id:p.id,label:p.label})),
+            finals:tasks.filter(f=>f.kind==='FINAL'&&f.parent_id===personal.id&&f.status!=='SUPERSEDED').map(f=>({
+              id:f.id,label:f.payload.label,role:f.payload.role,recipient:f.recipient,amount:f.amount,ratio:f.payload.ratio,
+            }))};
+        }
         if(t.kind==='PERSONAL'&&!full&&!owned){
           delete payload.sopFiles;delete payload.supplement;
-          delete payload.members;delete payload.posts;delete payload.analysis;
+          delete payload.members;delete payload.posts;delete payload.analysis;delete payload.humanDecision;
         }
-        return {...t,payload,action};
+        return {...t,payload,action,humanReview};
       });
       const admin=expenseAdmin(actor);
       const canRevise=root.status==='RETURNED'&&root.initiator_id===actor.userId&&logisticsCan(actor,'create')&&root.readable;

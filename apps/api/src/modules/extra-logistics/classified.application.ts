@@ -11,7 +11,7 @@ import { ExtraLogisticsSalesQuery } from './extra-logistics-sales.query';
 import { resolveDepartmentApprover } from '../organization-directory/department-approval-resolver';
 import { NotificationService } from '../notifications/notification.service';
 import { EXTRA_LOGISTICS_EVENT } from '../notifications/notification-event.registry';
-import { canAppeal,checked,departmentAmounts,only,positions,reconcile } from './classified.domain';
+import { appealAlreadyFiled,canAppeal,checked,departmentAmounts,humanAllocation,only,positions,reconcile } from './classified.domain';
 
 const day=()=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date());
 const resource='extra-logistics-expenses';
@@ -42,9 +42,9 @@ export class ClassifiedApplication {
       for(const admin of admins)await this.notify(m,actor,root,task,'CONFIG_ERROR',admin.id);
       return;
     }
-    const title=task.status==='MANUAL'?'判责待人工核验':task.status==='FAILED'?'判责任务需重试':kind==='RETRACTED'?'异常费用状态已变更':kind==='RECONFIRM'?'重判结果待复核':kind==='CONFIG_ERROR'?'审批人待配置':kind==='COMPLETED'?'异常费用已归档':kind==='RESULT'?'申诉已处理':label[task.kind];
+    const title=task.status==='MANUAL'?'判责待人工核验':task.status==='FAILED'?'判责任务需重试':kind==='RETRACTED'?'异常费用状态已变更':kind==='RECONFIRM'?'判定结果已更新':kind==='CONFIG_ERROR'?'审批人待配置':kind==='COMPLETED'?'异常费用已归档':kind==='RESULT'?'申诉已处理':label[task.kind];
     const message=task.kind==='FINAL'&&kind==='ASSIGNED'?`${task.number} ${task.payload.label} 拟承担${task.amount}元，尚未生效。送达后5个自然日内可申诉，截止时间见详情。`:kind==='RECONFIRM'?
-      task.number+' 判定已变更，复核期限待确认。您可以提交复核意见，当前结果尚未生效。':'请登录查看获权详情。';
+      task.number+' 判定已更新。原承担 '+task.payload.previousAmount+' 元，现承担 '+task.amount+' 元。原申诉期限不变，详情见单据。':'请登录查看获权详情。';
     const link=(process.env.PUBLIC_WEB_URL??process.env.WEB_BASE_URL??'https://knplan.cuixiaoyuan.cn').replace(/\/$/,'')+'/abnormal-expense/extra-logistics?case='+root.id;
     await this.notices.enqueueEvent(actor.tenantId,{eventType:EXTRA_LOGISTICS_EVENT,channel:'WECHAT_WORK',createdBy:actor.userId,
       dedupKey:['v62',root.id,root.version,task.id,task.version,kind,target].join(':'),payload:{classified:true,expenseId:root.id,taskId:task.id,taskVersion:task.version,
@@ -52,13 +52,16 @@ export class ClassifiedApplication {
   }
   async issue(m:Manager,actor:Actor,root:Row,input:Row){
     const recipient=input.assignee??null;
+    const [priorDelivery]=input.kind==='FINAL'&&recipient?await m.query(`SELECT delivered_at,deadline,amount FROM classified_tasks
+      WHERE tenant_id=$1 AND root_id=$2 AND unit_id=$3 AND assignee_id=$4 AND kind='FINAL' AND delivered_at IS NOT NULL
+      ORDER BY delivered_at LIMIT 1`,[actor.tenantId,root.id,input.unitId,recipient]):[];
     const [task]=await m.query(`INSERT INTO classified_tasks(tenant_id,root_id,revision,kind,number,parent_id,category_id,unit_id,assignee_id,status,amount,ratio,payload,created_by,updated_by,decision_version,delivered_at,deadline)
       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14::uuid,$14::text,$15,$16,$17) RETURNING *`,
       [actor.tenantId,root.id,root.revision,input.kind,input.number,input.parentId??null,input.categoryId??null,input.unitId??null,recipient,
-        input.status??(recipient?'PENDING':'CONFIG'),input.amount,input.ratio??null,JSON.stringify(input.payload),actor.userId,input.decisionVersion??1,input.deliveredAt??null,input.deadline??null]);
+        input.status??(recipient?'PENDING':'CONFIG'),input.amount,input.ratio??null,JSON.stringify(input.payload),actor.userId,input.decisionVersion??1,priorDelivery?.delivered_at??null,priorDelivery?.deadline??null]);
     await this.basics.auditIn(m,actor,resource,task.id,'classified.issued',null,{root:root.id,revision:root.revision,kind:task.kind,number:task.number,assignee:recipient,status:task.status});
-    if(input.decisionVersion>1||task.status==='RIGHTS_PENDING'){
-      if(recipient&&input.status==='RIGHTS_PENDING')await this.notify(m,actor,root,task,'RECONFIRM');
+    if(priorDelivery){
+      await this.notify(m,actor,root,{...task,payload:{...task.payload,previousAmount:priorDelivery.amount}},'RECONFIRM');
     }else if(recipient||task.status==='CONFIG')await this.notify(m,actor,root,task);
     return task as Row;
   }
@@ -164,7 +167,7 @@ export class ClassifiedApplication {
       const tasks:Row[]=await m.query('SELECT * FROM classified_tasks WHERE tenant_id=$1 AND root_id=$2 AND revision=$3 ORDER BY number FOR UPDATE',[...args,root.revision]);
       if(body.action==='REJUDGE'&&root.status!=='ARCHIVED'&&!tasks.some(t=>t.status==='CORRECTION_REQUIRED'))
         throw new ConflictException('仅归档或原部门确认需要更正时可退回');
-      if(root.status==='ACTIVE'&&tasks.some(t=>['APPEALING','RIGHTS_PENDING','RIGHTS_REVIEW'].includes(t.status)||t.kind==='FINAL'&&t.assignee_id&&(!t.deadline||t.deadline>=new Date())))
+      if(root.status==='ACTIVE'&&tasks.some(t=>(t.kind==='APPEAL'&&!['REJECTED','RESOLVED'].includes(t.status))||t.kind==='FINAL'&&t.assignee_id&&(!t.deadline||t.deadline>=new Date())))
         throw new ConflictException('须先保护未结束的申诉和复核权利');
       const status=body.action==='REJUDGE'?'RETURNED':body.action==='VOID'?'VOID':'WITHDRAWN';
       const lifecycle={reason,by:actor.userId,at:new Date(),action:body.action};
@@ -224,7 +227,7 @@ export class ClassifiedApplication {
       const tenant=actor.tenantId;
       const [root]=await m.query("SELECT * FROM classified_expenses WHERE tenant_id=$1 AND id=$2 AND status='ACTIVE' FOR UPDATE",[tenant,expenseUuid(id)]);
       if(!root)throw new ConflictException('申请单不存在或已结束');
-      const [task]=await m.query('SELECT * FROM classified_tasks WHERE tenant_id=$1 AND root_id=$2 AND id=$3 AND revision=$4 FOR UPDATE',[tenant,id,expenseUuid(body.taskId),root.revision]);
+      const [task]=await m.query('SELECT t.*, '+appealAlreadyFiled+' AS appeal_used FROM classified_tasks t WHERE t.tenant_id=$1 AND t.root_id=$2 AND t.id=$3 AND t.revision=$4 FOR UPDATE',[tenant,id,expenseUuid(body.taskId),root.revision]);
       if(!task||task.version!==body.expectedVersion)throw new ConflictException('任务版本已变化，请刷新');
       if(task.status==='CONFIG'&&body.action==='ASSIGN'&&expenseAdmin(actor)){
         only(data,[]);
@@ -251,38 +254,23 @@ export class ClassifiedApplication {
         await this.change(m,actor,task,'APPEALING',{});
         return {id};
       }
-      if(task.kind==='FINAL'&&task.status==='RIGHTS_PENDING'&&body.action==='CONTEST'){
-        only(data,['reason']);
-        const feedback={reason:expenseText(data.reason,'复核意见',4000,true),at:new Date(),by:actor.userId};
-        const next=await this.change(m,actor,task,'RIGHTS_REVIEW',{feedback});
-        const reviewer=await configured(m,tenant,'LIU_LIQIU');
-        await this.notify(m,actor,root,next,'RETURNED',reviewer?.id??null);
-        return {id};
-      }
       if(task.kind==='DEPARTMENT'&&task.status==='VERIFY_SOURCE'&&body.action==='VERIFY_SOURCE'){
         only(data,['opinion','confirmed']);
         const opinion=expenseText(data.opinion,'复核意见',4000,true);
         if(typeof data.confirmed!=='boolean')throw new BadRequestException('请确认原部门判定是否有效');
         await this.change(m,actor,task,data.confirmed?'DONE':'CORRECTION_REQUIRED',{sourceReview:{by:actor.userId,at:new Date(),opinion}});
+        await this.finishSourceReview(m,actor,root,task.id,data.confirmed);
         return {id};
       }
-      if(task.kind==='PERSONAL'&&['MANUAL','REJUDGE'].includes(task.status)&&body.action==='REASSESS'){
+      if(task.kind==='PERSONAL'&&task.status==='MANUAL'&&body.action==='REASSESS'){
         only(data,['opinion','confirmed','sopFiles']);
-        if(data.confirmed!==true)throw new ConflictException('原事实、部门金额或人员需调整时必须退回核实');
+        if(task.payload.humanDecision||data.confirmed!==true)throw new ConflictException('当前判定不可重新交给 AI');
         const opinion=expenseText(data.opinion,'补充依据',4000,true);
         const files=await this.files(m,data.sopFiles??[],'SOP',actor,id);
-        const finals:Row[]=await m.query("SELECT * FROM classified_tasks WHERE tenant_id=$1 AND parent_id=$2 AND kind='FINAL' AND status<>'SUPERSEDED' FOR UPDATE",[tenant,task.id]);
-        if(finals.length){
-          if(finals.some(f=>!['REJUDGE','REJECTED','PROPOSED'].includes(f.status)||f.assignee_id&&(!f.deadline||new Date()<=f.deadline)))
-            throw new ConflictException('请等待同表全部人员送达、原申诉期结束并完成在途审批');
-          const blocked=await m.query(`SELECT 1 FROM classified_shares s JOIN classified_tasks d ON d.tenant_id=s.tenant_id AND d.id=s.department_id
-            WHERE s.tenant_id=$1 AND s.personal_id=$2 AND d.status<>'DONE'`,[tenant,task.id]);
-          if(blocked.length)throw new ConflictException('原部门判定尚未完成复核');
-        }
-        await this.change(m,actor,task,'AI_PENDING',{supplement:{opinion,by:actor.userId,at:new Date()},sopFiles:files,reassessing:!!finals.length});
+        await this.change(m,actor,task,'AI_PENDING',{supplement:{opinion,by:actor.userId,at:new Date()},sopFiles:files});
         return {id};
       }
-      if(task.status==='FAILED'&&task.kind==='PERSONAL'&&body.action==='RETRY'){
+      if(task.status==='FAILED'&&task.kind==='PERSONAL'&&!task.payload.humanDecision&&body.action==='RETRY'){
         only(data,[]);
         await this.change(m,actor,task,'AI_PENDING',{});
         return {id};
@@ -319,32 +307,7 @@ export class ClassifiedApplication {
         if(members.length!==ids.length)throw new BadRequestException('存在已停用或非本租户人员');
         await this.change(m,actor,task,'AI_PENDING',{posts,members});
       }else if(task.kind==='APPEAL'&&body.action==='DECIDE'){
-        only(data,['approve','opinion','scope']);
-        if(typeof data.approve!=='boolean')throw new BadRequestException('请选择审批结果');
-        const first=task.payload.role==='LIU_LIQIU',opinion=expenseText(data.opinion,'审批意见',2000,true);
-        const decision={[first?'firstOpinion':'secondOpinion']:{opinion,by:actor.userId,at:new Date(),approve:data.approve}};
-        if(first&&data.approve){
-          const second=await configured(m,tenant,'ZHU_YONGYUAN');
-          const next=await this.change(m,actor,task,second?.id?'PENDING':'CONFIG',{...decision,role:'ZHU_YONGYUAN'},second?.id??null);
-          await this.notify(m,actor,root,next);
-        }else{
-          if(data.approve&&!['ANALYSIS','UPSTREAM'].includes(data.scope))throw new BadRequestException('请确认重判影响范围');
-          const status=data.approve?'REJUDGE':'REJECTED';
-          const next=await this.change(m,actor,task,status,{...decision,scope:data.approve?data.scope:null});
-          const [final]=await m.query('SELECT * FROM classified_tasks WHERE tenant_id=$1 AND id=$2 AND status=\'APPEALING\'',[tenant,task.parent_id]);
-          if(!final)throw new ConflictException('判定版本不一致');
-          await this.change(m,actor,final,status,{});
-          if(data.approve){
-            const [person]=await m.query("SELECT * FROM classified_tasks WHERE tenant_id=$1 AND id=$2 FOR UPDATE",[tenant,final.parent_id]);
-            if(person.status==='DONE')await this.notify(m,actor,root,await this.change(m,actor,person,'REJUDGE',{}));
-            if(data.scope==='UPSTREAM'){
-              const departments:Row[]=await m.query(`SELECT * FROM classified_tasks WHERE tenant_id=$1 AND status='DONE' AND id IN
-                (SELECT department_id FROM classified_shares WHERE tenant_id=$1 AND personal_id=$2) FOR UPDATE`,[tenant,person.id]);
-              for(const source of departments)await this.notify(m,actor,root,await this.change(m,actor,source,'VERIFY_SOURCE',{reviewReason:opinion}));
-            }
-          }
-          await this.notify(m,actor,root,next,'RESULT',task.payload.appellant);
-        }
+        await this.decideAppeal(m,actor,root,task,data);
       }else if(task.kind==='REVIEW'&&body.action==='APPROVE'){
         only(data,['opinion','checked','vacantChecked','limitsChecked']);
         const tasks=await m.query('SELECT * FROM classified_tasks WHERE tenant_id=$1 AND root_id=$2 AND revision=$3 AND status<>\'SUPERSEDED\'',args);
@@ -367,6 +330,102 @@ export class ClassifiedApplication {
       return {id};
     }));
   }
+  private async decideAppeal(m:Manager,actor:Actor,root:Row,task:Row,data:Row){
+    const first=task.payload.role==='LIU_LIQIU';
+    only(data,first||!data.approve?['approve','opinion']:['approve','opinion','scope','personalVersion','allocation']);
+    if(typeof data.approve!=='boolean')throw new BadRequestException('请选择审批结果');
+    const opinion=expenseText(data.opinion,'审批意见',2000,true);
+    const decision={opinion,by:actor.userId,at:new Date(),approve:data.approve};
+    if(first&&data.approve){
+      const second=await configured(m,actor.tenantId,'ZHU_YONGYUAN');
+      const next=await this.change(m,actor,task,second?.id?'PENDING':'CONFIG',{firstOpinion:decision,role:'ZHU_YONGYUAN'},second?.id??null);
+      await this.notify(m,actor,root,next);
+      return;
+    }
+    const args=[actor.tenantId,task.parent_id];
+    const [final]=await m.query("SELECT * FROM classified_tasks WHERE tenant_id=$1 AND id=$2 AND status='APPEALING' FOR UPDATE",args);
+    if(!final)throw new ConflictException('判定版本不一致');
+    if(!data.approve){
+      const next=await this.change(m,actor,task,'REJECTED',{[first?'firstOpinion':'secondOpinion']:decision});
+      await this.change(m,actor,final,'REJECTED',{});
+      await this.notify(m,actor,root,next,'RESULT',task.payload.appellant);
+      return;
+    }
+    if(task.payload.role!=='ZHU_YONGYUAN'||task.payload.firstOpinion?.approve!==true)throw new ForbiddenException('缺少申诉初审');
+    if(!['ANALYSIS','UPSTREAM'].includes(data.scope))throw new BadRequestException('请确认人工判定影响范围');
+    const [person]=await m.query("SELECT * FROM classified_tasks WHERE tenant_id=$1 AND id=$2 FOR UPDATE",[actor.tenantId,final.parent_id]);
+    if(!person||person.status!=='DONE'||person.version!==data.personalVersion)
+      throw new ConflictException('责任分摊版本已更新，请刷新后重新确认');
+    const finals=await this.currentFinals(m,actor,person.id);
+    const allocation=humanAllocation(person,finals,data.allocation);
+    const amendment={...decision,mode:data.allocation.mode,before:{company:person.payload.company,nature:final.payload.nature,
+      rows:finals.map(f=>({id:f.id,number:f.number,ratio:f.payload.ratio,amount:f.amount}))},after:allocation};
+    const next=await this.change(m,actor,task,'REJUDGE',{secondOpinion:decision,scope:data.scope,amendment,personalId:person.id});
+    if(data.scope==='UPSTREAM'){
+      const sources:Row[]=await this.sourceTasks(m,actor,person.id);
+      if(!sources.length||sources.some(t=>t.status!=='DONE'))throw new ConflictException('原部门责任仍在复核');
+      await this.change(m,actor,person,'REJUDGE',{});
+      for(const source of sources)await this.notify(m,actor,root,await this.change(m,actor,source,'VERIFY_SOURCE',{reviewReason:opinion}));
+      return;
+    }
+    await this.applyHumanDecision(m,actor,root,next,person,finals);
+  }
+
+  private currentFinals(m:Manager,actor:Actor,parentId:string):Promise<Row[]>{
+    return m.query("SELECT * FROM classified_tasks WHERE tenant_id=$1 AND parent_id=$2 AND kind='FINAL' AND status<>'SUPERSEDED' ORDER BY number FOR UPDATE",[actor.tenantId,parentId]);
+  }
+
+  private sourceTasks(m:Manager,actor:Actor,parentId:string):Promise<Row[]>{
+    return m.query(`SELECT * FROM classified_tasks WHERE tenant_id=$1 AND id IN
+      (SELECT department_id FROM classified_shares WHERE tenant_id=$1 AND personal_id=$2) ORDER BY id FOR UPDATE`,[actor.tenantId,parentId]);
+  }
+
+  private async finishSourceReview(m:Manager,actor:Actor,root:Row,sourceId:string,confirmed:boolean){
+    const [appeal]=await m.query(`SELECT * FROM classified_tasks WHERE tenant_id=$1 AND root_id=$2 AND revision=$3
+      AND kind='APPEAL' AND status='REJUDGE' AND payload->>'personalId' IN
+        (SELECT personal_id::text FROM classified_shares WHERE tenant_id=$1 AND department_id=$4) FOR UPDATE`,
+      [actor.tenantId,root.id,root.revision,sourceId]);
+    if(!appeal)return;
+    const [person]=await m.query('SELECT * FROM classified_tasks WHERE tenant_id=$1 AND id=$2 FOR UPDATE',[actor.tenantId,appeal.payload.personalId]);
+    const sources=await this.sourceTasks(m,actor,person.id);
+    if(!confirmed){
+      const finals=await this.currentFinals(m,actor,person.id),final=finals.find(t=>t.id===appeal.parent_id)!;
+      await this.change(m,actor,final,'PROPOSED',{});
+      const next=await this.change(m,actor,appeal,'RESOLVED',{correctionRequired:true});
+      for(const source of sources.filter(t=>t.status==='VERIFY_SOURCE'))await this.change(m,actor,source,'DONE',{reviewReason:null});
+      await this.notify(m,actor,root,next,'RESULT',appeal.payload.appellant);
+    }else if(sources.every(t=>t.status==='DONE')){
+      await this.applyHumanDecision(m,actor,root,appeal,person,await this.currentFinals(m,actor,person.id));
+    }
+  }
+
+  private async applyHumanDecision(m:Manager,actor:Actor,root:Row,appeal:Row,person:Row,finals:Row[]){
+    const amendment=appeal.payload.amendment;
+    const {company,nature,rows}=amendment.after;
+    if(finals.length!==rows.length||sumMoney([company,...rows.map((row:Row)=>row.amount)])!==person.amount)
+      throw new ConflictException('人工确认金额或责任人员不一致');
+    const personalRatio=nature==='A'?50:nature==='B'?30:0;
+    const current={by:amendment.by,at:amendment.at,opinion:amendment.opinion,mode:amendment.mode,appealId:appeal.id};
+    await this.change(m,actor,person,'DONE',{company,humanDecision:{...current,...amendment}});
+    for(const f of finals){
+      const updated=rows.find((row:Row)=>row.id===f.id);
+      if(!updated)throw new ConflictException('责任人员已变更');
+      const changed=f.amount!==updated.amount||f.payload.nature!==nature||Number(f.payload.ratio)!==Number(updated.ratio);
+      const status=f.id===appeal.parent_id?'PROPOSED':f.status;
+      if(!changed&&status===f.status)continue;
+      const history=[...(f.payload.humanHistory??[]),{version:f.decision_version,amount:f.amount,nature:f.payload.nature,ratio:f.payload.ratio,basis:f.payload.basis}];
+      const payload={...f.payload,humanHistory:history,humanDecision:current,previousAmount:f.amount,amount:updated.amount,nature,ratio:updated.ratio,
+        basis:amendment.opinion,personalRatio,companyRatio:100-personalRatio};
+      const [next]=await m.query(`WITH changed AS (UPDATE classified_tasks SET amount=$3,ratio=$4,payload=$5::jsonb,status=$6,decision_version=decision_version+1,
+        version=version+1,updated_at=now(),updated_by=$7 WHERE tenant_id=$1 AND id=$2 RETURNING *) SELECT * FROM changed`,
+        [actor.tenantId,f.id,updated.amount,updated.ratio,JSON.stringify(payload),status,actor.userId]);
+      await this.basics.auditIn(m,actor,resource,f.id,'classified.human_decision',f,next);
+      if(changed&&next.assignee_id)await this.notify(m,actor,root,next,next.delivered_at?'RECONFIRM':'ASSIGNED');
+    }
+    const next=await this.change(m,actor,appeal,'RESOLVED',{appliedAt:new Date()});
+    await this.notify(m,actor,root,next,'RESULT',appeal.payload.appellant);
+  }
+
   private async validUnit(m:Manager,id:string|null){
     if(id&&!(await m.query('SELECT id FROM organization_units WHERE id=$1 AND enabled FOR SHARE',[id])).length)throw new BadRequestException('部门不存在或停用');
   }
@@ -404,7 +463,7 @@ export class ClassifiedApplication {
         subject_type,subject_id,subject_name,primary_department_id,secondary_department_id,primary_department_name,secondary_department_name,
         position_snapshot,confirmation_status,responsibility_nature,responsibility_facts,bearing_amount)
         VALUES($1,$2,$3,$4,now(),$5,$6,$7,$8,$9,$10,$11,$12,'CONFIRMED',$13,$14,$15)`,
-        [...args,f.type,f.id,f.name,p.primaryId,p.primaryId===task.unit_id?null:task.unit_id,p.primary,p.unit,f.position,p.analysis.nature,p.analysis.basis,f.amount]);
+        [...args,f.type,f.id,f.name,p.primaryId,p.primaryId===task.unit_id?null:task.unit_id,p.primary,p.unit,f.position,p.humanDecision?.after.nature??p.analysis.nature,p.humanDecision?.opinion??p.analysis.basis,f.amount]);
     }
     await m.query("UPDATE classified_tasks SET status='EFFECTIVE',version=version+1,updated_at=now(),updated_by=$4 WHERE tenant_id=$1 AND root_id=$2 AND revision=$3 AND kind='FINAL' AND status<>'SUPERSEDED'",args);
     await m.query("UPDATE classified_expenses SET status='ARCHIVED',archived_at=now(),updated_at=now(),updated_by=$4,version=version+1 WHERE tenant_id=$1 AND id=$2 AND revision=$3",args);

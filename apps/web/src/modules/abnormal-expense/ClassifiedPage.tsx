@@ -15,8 +15,8 @@ import './classified.css';
 type Row=Record<string,any>;
 const base='/abnormal-expense/classified',filesUrl='/abnormal-expense/extra-logistics/files';
 const labels:Record<string,string>={DEPARTMENT:'部门责任判定表',PERSONAL:'个人费用判定表',FINAL:'最终判定表',APPEAL:'申诉单',REVIEW:'整单责任汇总审批'};
-const status:Record<string,string>={RETURNED:'待重新提交',WITHDRAWN:'已撤销',VOID:'已作废',SUPERSEDED:'历史版本',RIGHTS_PENDING:'重判后复核期限待确认',RIGHTS_REVIEW:'复核意见待处理',VERIFY_SOURCE:'原部门待复核',CORRECTION_REQUIRED:'原判定需更正',ACTIVE:'处理中',ARCHIVED:'已归档',CONFIG:'待配置',PENDING:'待处理',PROPOSED:'拟判定',DONE:'已完成',MAPPING:'待匹配部门',AI_PENDING:'待分析',RUNNING:'分析中',MANUAL:'待人工核验',FAILED:'分析失败',APPEALING:'申诉中',REJUDGE:'待重新判定',REJECTED:'申诉驳回',EFFECTIVE:'已生效',RESOLVED:'已复核'};
-const actions:Record<string,string>={CONTEST:'发起申诉流程',VERIFY_SOURCE:'复核原部门责任',REASSESS:'补充证据重新判定',ASSIGN:'重新解析审批人',DEPARTMENT:'提交部门判定',MAP:'确认部门匹配',PERSONAL:'提交 AI 判定',APPEAL:'发起申诉流程',DECIDE:'提交审批意见',APPROVE:'整单审核通过',RETRY:'重试 AI 判定'};
+const status:Record<string,string>={RETURNED:'待重新提交',WITHDRAWN:'已撤销',VOID:'已作废',SUPERSEDED:'历史版本',VERIFY_SOURCE:'原部门待复核',CORRECTION_REQUIRED:'原判定需更正',ACTIVE:'处理中',ARCHIVED:'已归档',CONFIG:'待配置',PENDING:'待处理',PROPOSED:'拟判定',DONE:'已完成',MAPPING:'待匹配部门',AI_PENDING:'待分析',RUNNING:'分析中',MANUAL:'待人工核验',FAILED:'分析失败',APPEALING:'申诉中',REJUDGE:'待重新判定',REJECTED:'申诉驳回',EFFECTIVE:'已生效',RESOLVED:'已处理'};
+const actions:Record<string,string>={VERIFY_SOURCE:'复核原部门责任',REASSESS:'补充证据重新判定',ASSIGN:'重新解析审批人',DEPARTMENT:'提交部门判定',MAP:'确认部门匹配',PERSONAL:'提交 AI 判定',APPEAL:'发起申诉流程',DECIDE:'提交审批意见',APPROVE:'整单审核通过',RETRY:'重试 AI 判定'};
 const roleName=(id:string)=>abnormalDepartmentRoleOptions.find(r=>r.value===id)?.label??id;
 const choices=(rows:Row[])=>rows.map(u=>({value:u.id,label:u.pathLabel}));
 const required=[{required:true,message:'请填写此项'}];
@@ -158,11 +158,45 @@ function TaskDetails({root,task:t}:{root:Row;task:Row}){
         return <tr key={s.id}><td>{source?.number}</td><td>{source?.payload.category}</td><td>{source?.amount}</td><td>{roleName(s.role)}</td><td>{s.ratio}%</td><td>{s.amount}</td></tr>;
       })}</tbody></table></div>}
     {p.posts?.map((post:Row)=>post.active&&<p key={post.id}>{post.label} · {post.users.map((id:string)=>p.members.find((m:Row)=>m.id===id)?.display_name).join('、')||'无'} · 参考 {post.ratio}% · 建议 {p.analysis?.posts?.find((r:Row)=>r.id===post.id)?.ratio??'待计算'} · {p.analysis?.posts?.find((r:Row)=>r.id===post.id)?.reason}</p>)}
-    {p.analysis&&<Alert type={p.analysis.nature?'info':'warning'} message={p.analysis.nature?'AI建议 · '+p.analysis.nature+'类， 公司承担 '+p.company+' 元':p.analysis.reason??p.analysis.error} description={[p.analysis.basis,p.analysis.facts,p.analysis.sop,p.analysis.skillReason,p.analysis.history,p.analysis.unknown].filter(Boolean).join(' · ')}/>}
-    {t.kind==='FINAL'&&<><p>{p.nature}类 · 公司 {p.companyRatio}% · 责任人 {p.personalRatio}% · 岗位参考 {p.reference}% · 建议 {p.ratio}% · 岗位人数 {p.count} · 判定版本 {t.decision_version}</p><p>{p.basis}</p>
-      {p.feedback&&<p>复核意见 · {p.feedback.reason}</p>}{t.assignee_id&&<p>{t.status.startsWith('RIGHTS_')?'重判后复核期限待正式确认。已暂停归档。':t.delivered_at?'送达 '+local(t.delivered_at)+' · 申诉截止 '+local(t.deadline):'待送达，申诉期尚未开始'}</p>}</>}
-    {t.kind==='APPEAL'&&<><p>{p.appellantName} · 来源 {p.originalNumber} · 发起时间 {local(t.created_at)} · 原判定版本 {p.originalRevision} · 申诉理由 {p.reason}</p><Files value={p.files} root={root.id}/><p>一审 {p.firstOpinion?.opinion??'—'} ·  二审 {p.secondOpinion?.opinion??'—'}</p></>}
+    {p.analysis&&<Alert type={p.analysis.nature?'info':'warning'} message={p.analysis.nature?'AI建议 · '+p.analysis.nature+'类'+(p.humanDecision?'':'，公司承担 '+p.company+' 元'):p.analysis.reason??p.analysis.error} description={[p.analysis.basis,p.analysis.facts,p.analysis.sop,p.analysis.skillReason,p.analysis.history,p.analysis.unknown].filter(Boolean).join(' · ')}/>}
+    {t.kind==='PERSONAL'&&p.humanDecision&&<p>人工确认 · {p.humanDecision.after.nature}类 · 公司承担 {p.company} 元 · {local(p.humanDecision.at)} · {p.humanDecision.opinion}</p>}
+    {t.kind==='FINAL'&&<><p>{p.nature}类 · 公司 {p.companyRatio}% · 责任人 {p.personalRatio}% · 岗位参考 {p.reference}% · {p.humanDecision?.mode==='AMOUNT'?'逐项确认金额':(p.humanDecision?'确认 ':'建议 ')+p.ratio+'%'} · 岗位人数 {p.count} · 判定版本 {t.decision_version}</p><p>{p.basis}</p>
+      {t.assignee_id&&<p>{t.delivered_at?'首次送达 '+local(t.delivered_at)+' · 申诉截止 '+local(t.deadline):'待送达，申诉期尚未开始'}{t.appeal_used?' · 已提交申诉':''}</p>}
+      {p.humanDecision&&<p>人工确认 · {local(p.humanDecision.at)} · {p.humanDecision.opinion}</p>}
+      {p.humanHistory?.map((h:Row)=><p key={h.version}>第 {h.version} 版 · {h.nature}类 · {h.ratio}% · {h.amount} 元</p>)}</>}
+    {t.kind==='APPEAL'&&<><p>{p.appellantName} · 来源 {p.originalNumber} · 发起时间 {local(t.created_at)} · 原判定版本 {p.originalRevision} · 申诉理由 {p.reason}</p><Files value={p.files} root={root.id}/><p>一审 {p.firstOpinion?.opinion??'—'} · 二审 {p.secondOpinion?.opinion??'—'}</p>{p.correctionRequired&&<p>原部门责任需更正，金额确认待后续处理。</p>}</>}
     {t.kind==='REVIEW'&&<><p>金额核验通过 · 按整单损失 {root.loss} 元审批 · 第三方责任未自动抵减</p><p>公司承担 {p.company} 元 · 实名人员 {p.assigned} 元 · 无明确人员 {p.unassigned} 元</p><p>整单审核 {p.LIU_LIQIU?.opinion??'—'} ·  总经理 {p.GENERAL_MANAGER?.opinion??'—'}</p></>}
+  </>;
+}
+function appealIsOpen(task:Row,now=Date.now()){
+  return task.action==='APPEAL'&&!task.appeal_used&&!!task.delivered_at&&!!task.deadline&&
+    now>=Date.parse(task.delivered_at)&&now<=Date.parse(task.deadline);
+}
+
+function HumanDecisionFields({review}:{review:Row}){
+  const form=Form.useFormInstance();
+  const approve=Form.useWatch('approve',form);
+  const mode=Form.useWatch(['allocation','mode'],form);
+  if(!approve)return null;
+  return <>
+    <p>部门承担 {review.amount} 元 · 当前性质 {review.nature} 类 · 公司承担 {review.company} 元</p>
+    <Form.Item label="人工判定影响范围" name="scope" rules={required}>
+      <Radio.Group options={[{value:'ANALYSIS',label:'确认本部门个人判定'},{value:'UPSTREAM',label:'先交原部门复核事实及分担'}]}/>
+    </Form.Item>
+    <Form.Item label="人工确认方式" name={['allocation','mode']} rules={required}>
+      <Radio.Group options={[{value:'KEEP',label:'确认现有比例与金额'},{value:'RATIO',label:'调整岗位比例'},{value:'AMOUNT',label:'确认逐项金额'}]}/>
+    </Form.Item>
+    {mode&&mode!=='KEEP'&&<Form.Item preserve={false} initialValue={review.nature} name={['allocation','nature']} label="事故性质" rules={required}>
+      <Radio.Group options={['A','B','C'].map(value=>({value,label:value+'类'}))}/>
+    </Form.Item>}
+    {mode==='RATIO'&&<div className="classified-grid">{review.posts.map((post:Row)=><Form.Item key={post.id} preserve={false}
+      name={['allocation','ratios',post.id]} initialValue={review.finals.find((f:Row)=>f.role===post.id)?.ratio} label={post.label+'比例（%）'} rules={required}>
+      <InputNumber stringMode min="0" max="100" step="0.01"/>
+    </Form.Item>)}</div>}
+    {mode==='AMOUNT'&&<div className="classified-grid">{review.finals.map((final:Row)=><Form.Item key={final.id} preserve={false}
+      name={['allocation','amounts',final.id]} initialValue={final.amount} label={final.label+' · '+(final.recipient??'无人')+'（元）'} rules={required}>
+      <InputNumber stringMode min="0" step="0.01"/>
+    </Form.Item>)}</div>}
   </>;
 }
 const isChecked=[{validator:(_:unknown,value:boolean)=>value?Promise.resolve():Promise.reject(Error('请核验后勾选'))}];
@@ -190,6 +224,10 @@ export function ClassifiedPage(){
   const close=()=>{setTask(undefined);setCreating(false);setError('');};
   const submit=async(values:Row,confirmed=false):Promise<void>=>{
     if(busy)return;
+    if(task?.action==='APPEAL'){
+      const current=root?.tasks.find((row:Row)=>row.id===task.id);
+      if(!current||!appealIsOpen(current)){setError('结果未送达、已申诉或超过申诉期');return;}
+    }
     const data:Row={...values};
     for(const field of ['product_files','evidence_files','sopFiles','files'])if(data[field])data[field]=data[field].map((f:Row)=>f.id);
     if(creating){
@@ -206,6 +244,16 @@ export function ClassifiedPage(){
       if(missing.length&&!confirmed){modal.confirm({title:'以下岗位尚未填写人员',content:missing.join('、')+'。继续提交将保留岗位金额，不分给其他人。',cancelText:'返回填写',okText:'继续提交',onOk:()=>submit(values,true)});return;}
       data.people=people;data.confirmed=confirmed;
     }else if(task?.action==='DEPARTMENT')delete data.type;
+    if(task?.action==='DECIDE'){
+      if(task.humanReview&&data.approve){
+        data.personalVersion=task.humanReview.version;
+        const {mode,nature,ratios,amounts}=data.allocation??{};
+        data.allocation=mode==='KEEP'?{mode}:mode==='RATIO'?{mode,nature,ratios}:{mode,nature,amounts};
+      }else{
+        delete data.scope;
+        delete data.allocation;
+      }
+    }
     setBusy(true);setError('');
     try{
       const body=revision?{expectedVersion:revision.version,values:data}:creating?data:{taskId:task?.id,action:task?.action,expectedVersion:task?.version,data};
@@ -242,7 +290,7 @@ export function ClassifiedPage(){
         {Object.keys(labels).map(kind=>{
           const tasks=root.tasks.filter((t:Row)=>t.kind===kind);
           return !!tasks.length&&<section key={kind}><h3>{labels[kind]}</h3>{tasks.map((t:Row)=><div key={t.id} className="classified-task">
-            <TaskDetails root={root} task={t}/>{t.action&&<Button type="primary" onClick={()=>start(t)}>{actions[t.action]}</Button>}
+            <TaskDetails root={root} task={t}/>{t.action&&(t.action!=='APPEAL'||appealIsOpen(t))&&<Button type="primary" onClick={()=>start(t)}>{actions[t.action]}</Button>}
           </div>)}</section>;
         })}</>:'正在读取…'}
     </Modal>
@@ -257,12 +305,11 @@ export function ClassifiedPage(){
           {['REVIEW','APPEAL'].includes(task.kind)&&<Collapse items={[{key:'related',label:task.kind==='REVIEW'?'查看部门、人员、最终判定和全部申诉明细':'原判定及责任依据',children:root.tasks.filter((other:Row)=>task.kind==='REVIEW'?other.kind!=='REVIEW':other.id===task.parent_id).map((other:Row)=><div className="classified-task" key={other.id}><b>{labels[other.kind]}</b><TaskDetails task={other} root={root}/></div>)}]}/>}
           <TaskDetails root={root} task={task}/>
           {taskOptions&&<DecisionFields task={task} root={root} options={o!}/>}
-          {task.action==='CONTEST'&&<><Alert type="warning" message="重判申诉期限尚待确认。提交意见后继续暂停归档，保留复核权。"/><Form.Item name="reason" label="复核意见" rules={required}><Input.TextArea/></Form.Item></>}
           {task.action==='REASSESS'&&<><Form.Item name="confirmed" valuePropName="checked" rules={isChecked}><Checkbox>已复核原业务事实、部门金额和责任人员，仍然适用</Checkbox></Form.Item><Form.Item label="补充依据" name="opinion" rules={required}><Input.TextArea/></Form.Item><Form.Item label="补充附件" name="sopFiles"><Files purpose="SOP" task={task.id}/></Form.Item></>}
           {task.action==='VERIFY_SOURCE'&&<><Form.Item name="confirmed" label="原部门责任" rules={required}><Radio.Group options={[{value:true,label:'原判定仍适用'},{value:false,label:'需更正，暂停审核'}]}/></Form.Item><Form.Item name="opinion" label="复核意见" rules={required}><Input.TextArea/></Form.Item></>}
-          {task.action==='DECIDE'&&task.payload.role==='ZHU_YONGYUAN'&&<Form.Item noStyle shouldUpdate>{()=>form.getFieldValue('approve')===true?<Form.Item label="重判影响范围" name="scope" rules={required}><Radio.Group options={[{value:'ANALYSIS',label:'责任性质或岗位比例'},{value:'UPSTREAM',label:'先交原部门复核上游事实及分担'}]}/></Form.Item>:null}</Form.Item>}
           {task.action==='APPEAL'&&<><Form.Item label="申诉理由" name="reason" rules={required}><Input.TextArea rows={4}/></Form.Item><Form.Item label="补充证据" name="files"><Files task={task.id} purpose="EVIDENCE"/></Form.Item></>}
           {task.action==='DECIDE'&&<Form.Item label="申诉审批" name="approve" rules={required}><Radio.Group options={[{value:true,label:'通过'},{value:false,label:'驳回'}]}/></Form.Item>}
+          {task.action==='DECIDE'&&task.humanReview&&<HumanDecisionFields review={task.humanReview}/>}
           {task.action==='APPROVE'&&Object.entries({checked:'已核实整单责任、证据及各项金额',limitsChecked:'已核验个人标准工资上限、分期和特殊制度约束',vacantChecked:'已单独核实无人岗位金额，不转嫁其他人员'}).map(([keyName,text])=><Form.Item key={keyName} name={keyName} valuePropName="checked" rules={isChecked}><Checkbox>{text}</Checkbox></Form.Item>)}
           {['DECIDE','APPROVE'].includes(task.action)&&<Form.Item name="opinion" label="审核意见" rules={required}><Input.TextArea rows={4}/></Form.Item>}
         </>}

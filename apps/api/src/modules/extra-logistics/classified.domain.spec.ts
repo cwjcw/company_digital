@@ -1,5 +1,5 @@
 import { abnormalPersonnelReferences, expenseChildNumber, expenseLevel, mappedUnit, requiresGeneralManager, splitEvenly, splitMoney, sumMoney } from '@kdos/contracts';
-import { appealDeadline,canAppeal,departmentAmounts,positions,proposedDecisions,reconcile } from './classified.domain';
+import { appealDeadline,canAppeal,departmentAmounts,humanAllocation,positions,proposedDecisions,reconcile } from './classified.domain';
 const rules=abnormalPersonnelReferences.map(r=>({role_code:r.code,general_ratio:r.general,serious_ratio:r.serious,major_ratio:r.major,catastrophic_ratio:r.catastrophic}));
 const people=['018f0000-0000-7000-8000-000000000001','018f0000-0000-7000-8000-000000000002','018f0000-0000-7000-8000-000000000003','018f0000-0000-7000-8000-000000000004','018f0000-0000-7000-8000-000000000005'];
 const posts=positions('12000',rules,{DIRECT:people.slice(0,2),SUPERVISOR:[people[2]!],MANAGER:[people[3]!],DIRECTOR:[people[4]!]},true);
@@ -57,11 +57,23 @@ describe('classified freight',()=>{
     expect(mappedUnit('PMC','b',child,{})).toBeNull();
     expect(()=>departmentAmounts('1',{shares:[{role:'PMC',ratio:'100'}]},[{role:'PMC',ratio:'0'}])).toThrow('调整原因');
   });
+  it('accepts exact human amounts within the pool and preserves equal direct shares',()=>{
+    const number='YCWL202612140010101',amount='1920.00';
+    const proposal=proposedDecisions(number,amount,posts,output,['APPLICATION']);
+    const finals=proposal.finals.map((f,i)=>({id:String(i),number:f.number,assignee_id:f.userId,amount:f.amount,payload:{...f,nature:'B'}}));
+    const person={number,amount,payload:{posts,company:proposal.company}};
+    const amounts=Object.fromEntries(finals.map(f=>[f.id,f.amount]));
+    amounts['0']='60.00';amounts['1']='60.00';amounts['2']='139.20';
+    const decision=humanAllocation(person,finals,{mode:'AMOUNT',nature:'B',amounts});
+    expect(decision.rows.slice(0,3).map(r=>r.amount)).toEqual(['60.00','60.00','139.20']);
+    expect(()=>humanAllocation(person,finals,{mode:'AMOUNT',nature:'B',amounts:{...amounts,'0':'60.01'}})).toThrow('承担总额');
+    expect(()=>humanAllocation(person,finals,{mode:'AMOUNT',nature:'B',amounts:{...amounts,'0':'60.01','1':'59.99'}})).toThrow('须均摊');
+  });
   it('protects the delivery boundary and pending appeals',()=>{
     const delivered=new Date('2026-12-30T23:59:45+08:00'),deadline=appealDeadline(delivered);
     expect(deadline.toISOString()).toBe('2027-01-04T15:59:45.000Z');
     const final={kind:'FINAL',status:'PROPOSED',assignee_id:'u',deadline,delivered_at:delivered};
-    expect(canAppeal(final,'u',deadline)).toBe(true);expect(canAppeal(final,'x',deadline)).toBe(false);
+    expect(canAppeal(final,'u',deadline)).toBe(true);expect(canAppeal({...final,appeal_used:true},'u',deadline)).toBe(false);expect(canAppeal(final,'x',deadline)).toBe(false);
     expect(canAppeal(final,'u',new Date(+deadline+1))).toBe(false);expect(canAppeal({...final,delivered_at:null},'u',deadline)).toBe(false);
     expect(()=>reconcile('12.00',[final],deadline)).toThrow();
   });

@@ -61,24 +61,72 @@ export function proposedDecisions(number:string,total:string,posts:Post[],output
     }
     return {id:post.id,ratio:row.ratio};
   });
-  const personalRatio=output.nature==='A'?50:output.nature==='B'?30:0;
+  return allocatePersonnel(number,total,posts,output.nature,shares);
+}
+
+export function allocatePersonnel(number:string,total:string,posts:Post[],nature:string,shares:{id:string;ratio:string}[]){
+  if(!['A','B','C'].includes(nature))throw new BadRequestException('请选择有效事故性质');
+  const personalRatio=nature==='A'?50:nature==='B'?30:0;
   const pool=splitMoney(total,[{id:'company',ratio:String(100-personalRatio)},{id:'persons',ratio:String(personalRatio)}]);
   const amounts=splitMoney(pool.persons!,shares);
   let serial=0;
-  const finals=posts.flatMap((post,i)=>{
+  const finals=posts.flatMap(post=>{
     if(!post.active)return [];
     const ids=post.users.length?post.users:['NONE'],money=splitEvenly(amounts[post.id]!,ids);
     return ids.map(user=>({number:expenseChildNumber(number,++serial),role:post.id,label:post.label,userId:user==='NONE'?null:user,
-      reference:post.ratio,ratio:shares[i]!.ratio,count:post.users.length,amount:money[user]!}));
+      reference:post.ratio,ratio:shares.find(s=>s.id===post.id)!.ratio,count:post.users.length,amount:money[user]!}));
   });
   return {company:pool.company!,personalRatio,finals};
 }
+
+export function humanAllocation(personal:Row,finals:Row[],input:Row){
+  only(input,['mode','nature','ratios','amounts']);
+  if(input.mode==='KEEP'){
+    only(input,['mode']);
+    return {company:personal.payload.company,nature:finals[0]!.payload.nature,rows:finals.map(f=>({id:f.id,ratio:f.payload.ratio,amount:f.amount}))};
+  }
+  if(!['RATIO','AMOUNT'].includes(input.mode))throw new BadRequestException('请选择人工判定方式');
+  only(input,input.mode==='RATIO'?['mode','nature','ratios']:['mode','nature','amounts']);
+  const posts:Post[]=personal.payload.posts;
+  const ratios=input.mode==='RATIO'?input.ratios:Object.fromEntries(finals.map(f=>[f.payload.role,f.payload.ratio]));
+  if(input.mode==='RATIO')only(ratios,posts.filter(p=>p.active).map(p=>p.id));
+  const calculation=checked(()=>allocatePersonnel(personal.number,personal.amount,posts,input.nature,
+    posts.map(p=>({id:p.id,ratio:p.active?ratios[p.id]:'0'}))));
+  const rows=finals.map(f=>{
+    const row=calculation.finals.find(r=>r.number===f.number&&r.userId===f.assignee_id&&r.role===f.payload.role);
+    if(!row)throw new ConflictException('责任岗位或人员已变更，请刷新');
+    return {id:f.id,ratio:row.ratio,amount:row.amount};
+  });
+  if(input.mode==='AMOUNT'){
+    only(input.amounts,rows.map(r=>r.id));
+    for(const row of rows)row.amount=checked(()=>sumMoney([input.amounts[row.id]]));
+    if(sumMoney([calculation.company,...rows.map(r=>r.amount)])!==personal.amount)
+      throw new BadRequestException('人工确认金额与事故性质对应的个人承担总额不一致');
+    for(const post of posts.filter(p=>p.active)){
+      const members=rows.filter(row=>finals.find(f=>f.id===row.id)?.payload.role===post.id);
+      const memberAmounts=members.map(row=>scaled(row.amount,2));
+      if(memberAmounts.some(amount=>memberAmounts.some(other=>amount>other+1n)))
+        throw new BadRequestException('同岗位人员金额须均摊，最多相差一分钱');
+    }
+  }
+  return {company:calculation.company,nature:input.nature,rows};
+}
+
 export function appealDeadline(deliveredAt:Date){
   // Asia/Shanghai has no DST. Retain the local wall time on the fifth following date.
   return new Date(deliveredAt.getTime()+5*86400000);
 }
+// A responsibility matter has a stable root, actual department and person even when its number or role changes.
+export const appealAlreadyFiled = `EXISTS (
+  SELECT 1 FROM classified_tasks appeal JOIN classified_tasks source
+    ON source.tenant_id=appeal.tenant_id AND source.root_id=appeal.root_id AND source.id=appeal.parent_id
+  WHERE appeal.kind='APPEAL' AND appeal.tenant_id=t.tenant_id AND appeal.root_id=t.root_id
+    AND source.unit_id IS NOT DISTINCT FROM t.unit_id AND source.assignee_id=t.assignee_id
+)`;
+
 export function canAppeal(final:Row,person:string,now:Date){
-  return final.kind==='FINAL'&&final.status==='PROPOSED'&&!!person&&final.assignee_id===person&&!!final.delivered_at&&!!final.deadline&&
+
+  return final.kind==='FINAL'&&final.status==='PROPOSED'&&!final.appeal_used&&!!person&&final.assignee_id===person&&!!final.delivered_at&&!!final.deadline&&
     now>=new Date(final.delivered_at)&&now<=new Date(final.deadline);
 }
 export function reconcile(loss:string,tasks:Row[],now:Date){

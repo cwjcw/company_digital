@@ -1,3 +1,4 @@
+import { SystemFilterSourceProvider } from '../../common/filtering/system-filter-sources';
 import { expenseProductionEvidence } from '../master-plan-system/expense-production.query';
 import { AdminApplicationService } from '../admin/admin-application.service';
 import { resolveDepartmentApprover } from '../organization-directory/department-approval-resolver';
@@ -1117,7 +1118,7 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     expect(await db.query('SELECT document_id FROM abnormal_responsibility_sources WHERE source_document_id=$1',[request])).toEqual([]);expect(await snapshot()).toEqual(before);
   });
 
-  it.each(['REJECT','UPSTREAM','ANALYSIS'])('V6.2 merges classifications and enforces appeal %s under retry',async mode=>{
+  it.each(['FIRST_REJECT','REJECT','UPSTREAM','ANALYSIS'])('V6.2 merges classifications and enforces appeal %s under retry',async mode=>{
     await db.transaction(async m=>{
       const runner={query:(sql:string,params?:unknown[])=>m.query(sql,params)} as QueryRunner;
 
@@ -1161,12 +1162,16 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     }
     const personal=(await tasks()).filter(t=>t.kind==='PERSONAL');
     expect(personal.map(t=>t.amount).sort()).toEqual(['11520.00','480.00']);
-    for(const t of personal)await service.act(a.id,{action:'PERSONAL',taskId:t.id,expectedVersion:t.version,data:{people:{DIRECT:[user]},confirmed:true}},randomUUID(),actor);
+    const peer=mode==='ANALYSIS'?randomUUID():null;
+    if(peer)await db.query("INSERT INTO users(id,tenant_id,username,display_name,enabled,wechat_user_id) VALUES($1,$2,$3,'合成同岗影响人员',true,'TEST_PEER')",
+      [peer,tenant,'impact_'+peer]);
+    for(const t of personal)await service.act(a.id,{action:'PERSONAL',taskId:t.id,expectedVersion:t.version,
+      data:{people:{DIRECT:[user],...(peer&&t.unit_id===primary?{TEAM_LEAD:[peer]}:{})},confirmed:true}},randomUUID(),actor);
     expect((await tasks()).filter(t=>t.status==='AI_PENDING')).toHaveLength(2);
     const adminReader=aiReadActor(actor);
     const ai=new ClassifiedAiJobs(db,new ClassifiedAiQuery(new ResponsibilityHistoryQuery(db),service),service,{
       complete:async(_alias:string,_system:string,evidence:ExpenseRow)=>({content:{
-        nature:evidence.appeals.length&&mode==='ANALYSIS'?'A':'B',review:false,skill:'YES',special:'NONE',sop:'合成规则',basis:'合成操作偏差',facts:'合成事实',unknown:'无',history:'未知',skillReason:'合成培训',evidence:['APPLICATION',...evidence.appeals.map((a:ExpenseRow)=>a.id)],
+        nature:'B',review:false,skill:'YES',special:'NONE',sop:'合成规则',basis:'合成操作偏差',facts:'合成事实',unknown:'无',history:'未知',skillReason:'合成培训',evidence:['APPLICATION'],
         posts:evidence.posts.map((post:ExpenseRow)=>({id:post.id,ratio:post.ratio}))
       }})
     } as never);
@@ -1176,7 +1181,7 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     const results=(await tasks()).filter(t=>t.kind==='FINAL');
     expect((await tasks()).filter(t=>t.kind==='PERSONAL').map(t=>t.payload.analysis.error)).toEqual([undefined,undefined]);
     expect(results).toHaveLength(10);
-    const final=results.find(t=>t.assignee_id)!;
+    const final=results.find(t=>t.assignee_id===user&&t.unit_id===primary)!;
     expect(final.delivered_at).toBeNull();
     expect(await db.transaction(m=>service.advance(m,actor))).toBe(0);
     const appeal={action:'APPEAL',taskId:final.id,expectedVersion:final.version,data:{reason:'合成申诉'}};
@@ -1186,55 +1191,87 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     const deliveries=await notifications.claimForDispatcher(tenant,'classified-test',100);
     const expectedIds=await db.query(`SELECT id FROM notification_outbox WHERE tenant_id=$1 AND payload->>'expenseId'=$2
       AND payload->>'kind'='ASSIGNED' AND (payload->>'taskId')::uuid=ANY($3::uuid[])`,[tenant,a.id,results.filter(f=>f.assignee_id).map(f=>f.id)]);
-    expect(expectedIds).toHaveLength(2);
+    expect(expectedIds).toHaveLength(peer?3:2);
     const claims=deliveries.filter(c=>expectedIds.some((outbox:ExpenseRow)=>outbox.id===c.notificationId));
-    expect(claims).toHaveLength(2);
+    expect(claims).toHaveLength(expectedIds.length);
     for(const claim of claims)expect(claim.content).toContain(a.number);
     for(const claim of claims)await notifications.markDeliverySuccess(tenant,claim.notificationId,'classified-test',{deliveryId:claim.recipients[0].deliveryId,errcode:'0'});
     const delivered=(await tasks()).find(t=>t.id===final.id)!;
+    const peerBefore=(await tasks()).find(t=>t.assignee_id===peer&&peer);
     expect(delivered.deadline.getTime()-delivered.delivered_at.getTime()).toBe(432000000);
     const appealKey=randomUUID();
     appeal.expectedVersion=delivered.version;
+    const visibleFinal=(await view.detail(a.id,actor)).tasks.find((t:ExpenseRow)=>t.id===final.id);
+    expect(visibleFinal.action).toBe('APPEAL');
     await service.act(a.id,appeal,appealKey,actor);await service.act(a.id,appeal,appealKey,actor);
+    const duplicate=async()=>{
+      const current=(await tasks()).find(t=>t.id===final.id)!;
+      expect((await view.detail(a.id,actor)).tasks.find((t:ExpenseRow)=>t.id===final.id).action).toBeNull();
+      await expect(service.act(a.id,{...appeal,expectedVersion:current.version},randomUUID(),actor)).rejects.toMatchObject({status:409});
+    };
+    await duplicate();
     expect((await tasks()).filter(t=>t.kind==='APPEAL')).toHaveLength(1);
     const decide=async(kind:string,action:string,data:ExpenseRow)=>{
       const task=(await tasks()).find(t=>t.kind===kind)!;
       expect(task.status).toBe('PENDING');
       await service.act(a.id,{action,taskId:task.id,expectedVersion:task.version,data},randomUUID(),{...actor,userId:task.assignee_id});
     };
-    await decide('APPEAL','DECIDE',{approve:true,opinion:'合成初审'});
-    await decide('APPEAL','DECIDE',{approve:mode!=='REJECT',opinion:'合成二审',scope:mode});
-    const resultNotices=await notifications.claimForDispatcher(tenant,'classified-test',100);
-    expect(resultNotices.some(c=>c.content.includes(a.number)&&c.content.includes('申诉已处理'))).toBe(true);
-    expect(await db.transaction(m=>service.advance(m,actor))).toBe(0);
-    await db.query("UPDATE classified_tasks SET deadline=now()-interval '1 day',delivered_at=now()-interval '6 days' WHERE root_id=$1 AND delivered_at IS NOT NULL",[a.id]);
-    if(mode!=='REJECT'){
-      expect(await db.transaction(m=>service.advance(m,actor))).toBe(0);
-      const recheck=(await tasks()).find(t=>t.kind==='PERSONAL'&&t.status==='REJUDGE')!;
-      const run=()=>service.act(a.id,{action:'REASSESS',taskId:recheck.id,expectedVersion:recheck.version,data:{opinion:'重新核实',confirmed:true}},randomUUID(),actor);
-      if(mode==='UPSTREAM'){
-        await expect(run()).rejects.toMatchObject({status:409});
-        for(const t of (await tasks()).filter(t=>t.status==='VERIFY_SOURCE')){
-          await service.act(a.id,{action:'VERIFY_SOURCE',taskId:t.id,expectedVersion:t.version,data:{opinion:'原金额仍正确',confirmed:true}},randomUUID(),actor);
+    const elapse=()=>db.query("UPDATE classified_tasks SET deadline=now()-interval '1 day',delivered_at=now()-interval '6 days' WHERE root_id=$1 AND delivered_at IS NOT NULL",[a.id]);
+    if(mode==='FIRST_REJECT'){
+      await decide('APPEAL','DECIDE',{approve:false,opinion:'一审驳回'});
+    }else{
+      await decide('APPEAL','DECIDE',{approve:true,opinion:'合成初审'});
+      await duplicate();
+      if(mode==='REJECT'){
+        await decide('APPEAL','DECIDE',{approve:false,opinion:'二审驳回'});
+      }else{
+        if(mode==='UPSTREAM')await elapse();
+        const person=(await tasks()).find(t=>t.id===final.parent_id)!;
+        const assigned=(await tasks()).find(t=>t.kind==='APPEAL')!.assignee_id;
+        const reviewer=(await view.detail(a.id,{...actor,userId:assigned})).tasks.find((t:ExpenseRow)=>t.kind==='APPEAL');
+        expect(reviewer.humanReview.version).toBe(person.version);
+        const decision={approve:true,opinion:'合成人工确认依据',scope:mode,personalVersion:person.version,
+          allocation:mode==='ANALYSIS'?{mode:'RATIO',nature:'A',ratios:{DIRECT:'25',TEAM_LEAD:'20',SUPERVISOR:'25',MANAGER:'20',DIRECTOR:'10'}}:{mode:'KEEP'}};
+        await expect(decide('APPEAL','DECIDE',{...decision,personalVersion:person.version-1})).rejects.toMatchObject({status:409});
+        await decide('APPEAL','DECIDE',decision);
+        if(mode==='UPSTREAM'){
+          expect(await db.transaction(m=>service.advance(m,actor))).toBe(0);
+          const sources=(await tasks()).filter(t=>t.status==='VERIFY_SOURCE');
+          expect(sources).toHaveLength(2);
+          for(const t of sources)await service.act(a.id,{action:'VERIFY_SOURCE',taskId:t.id,expectedVersion:t.version,data:{opinion:'原金额仍正确',confirmed:true}},randomUUID(),actor);
+        }
+        const after=await tasks();
+        const settled=after.find(t=>t.kind==='APPEAL')!;
+        expect(settled.status).toBe('RESOLVED');
+        expect(settled.payload.amendment.before.rows.find((r:ExpenseRow)=>r.id===final.id).amount).toBe(delivered.amount);
+        const confirmed=after.find(t=>t.id===final.id)!;
+        expect(confirmed.decision_version).toBe(2);
+        expect(confirmed.amount).toBe(mode==='ANALYSIS'?'1440.00':delivered.amount);
+        expect(after.find(t=>t.id===person.id)!.payload.analysis.nature).toBe('B');
+        const guard=async()=>await withScheduled(async()=>expect(await ai.process(tenant,async()=>adminReader)).toBe(false));
+        await guard();
+        if(peerBefore){
+          expect(confirmed.deadline).toEqual(delivered.deadline);
+          const changed=after.find(t=>t.id===peerBefore.id)!;
+          expect(changed.deadline).toEqual(peerBefore.deadline);
+          expect(changed.amount).toBe('1152.00');
+          const peerActor={...actor,userId:peer!};
+          expect((await view.detail(a.id,peerActor)).tasks.find((t:ExpenseRow)=>t.id===changed.id).action).toBe('APPEAL');
+          const notices=await notifications.claimForDispatcher(tenant,'classified-test',100);
+          const [update]=await db.query(`SELECT id,status,last_error,payload->>'message' AS message FROM notification_outbox
+            WHERE tenant_id=$1 AND payload->>'taskId'=$2 AND payload->>'kind'='RECONFIRM'`,[tenant,changed.id]);
+          expect(update).toMatchObject({status:'PROCESSING',message:changed.number+' 判定已更新。原承担 '+peerBefore.amount+' 元，现承担 '+changed.amount+' 元。原申诉期限不变，详情见单据。'});
+          expect(notices.find(n=>n.notificationId===update.id)?.recipients.map(r=>r.userId)).toEqual([peer]);
         }
       }
-      await run();
-      await withScheduled(async()=>{expect(await ai.process(tenant,async()=>adminReader)).toBe(true);});
-      const after=await tasks();
-      expect(after.filter(t=>t.status==='SUPERSEDED')).toHaveLength(5);
-      expect(after.filter(t=>t.decision_version===2)).toHaveLength(5);
-      expect(after.find(t=>t.kind==='APPEAL')?.status).toBe('RESOLVED');
-      expect(after.find(t=>t.id===final.id)?.amount).toBe(final.amount);
-      if(mode==='ANALYSIS'){
-        const affected=after.find(t=>t.status==='RIGHTS_PENDING')!;
-        expect(affected.deadline).toBeNull();
-        const feedback={action:'CONTEST',expectedVersion:affected.version,taskId:affected.id,data:{reason:'需复核'}};
-        await expect(service.act(a.id,feedback,randomUUID(),{...actor,userId:KDOS_SYSTEM_TASK_USER_ID})).rejects.toMatchObject({status:403});
-        await service.act(a.id,feedback,randomUUID(),actor);
-        expect(await db.transaction(m=>service.advance(m,actor))).toBe(0);
-        return;
-      }
     }
+    await duplicate();
+    const resultNotices=await db.query("SELECT count(*)::int AS n FROM notification_outbox WHERE tenant_id=$1 AND payload->>'expenseId'=$2 AND payload->>'kind'='RESULT'",[tenant,a.id]);
+    expect(resultNotices[0].n).toBe(1);
+    await elapse();
+    const unfiled=(await tasks()).find(t=>t.kind==='FINAL'&&t.assignee_id===user&&t.unit_id===secondary)!;
+    expect((await view.detail(a.id,actor)).tasks.find((t:ExpenseRow)=>t.id===unfiled.id).action).toBeNull();
+    await expect(service.act(a.id,{...appeal,taskId:unfiled.id,expectedVersion:unfiled.version},randomUUID(),actor)).rejects.toMatchObject({status:409});
     await db.query("INSERT INTO abnormal_workflow_roles(tenant_id,role_code,user_ids) VALUES($1,'GENERAL_MANAGER',$2::jsonb) ON CONFLICT DO NOTHING",[tenant,JSON.stringify([user])]);
     expect(await db.transaction(m=>service.advance(m,actor))).toBe(1);
     const checks={checked:true,vacantChecked:true,limitsChecked:true,opinion:'合成整单通过'};
@@ -1246,13 +1283,13 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     const counts=await new ResponsibilityHistoryQuery(db).batch({categoryCode:'EXTRA_LOGISTICS',subjects:[{type:'PERSONNEL',id:user},{type:'PRIMARY_DEPARTMENT',id:primary}]},actor);
     expect(counts.subjects).toHaveLength(2);
     const [facts]=await db.query('SELECT count(*)::int n,count(distinct document_id)::int roots FROM abnormal_responsibility_facts WHERE document_id=$1',[a.id]);
-    expect(facts).toEqual({n:4,roots:1});
+    expect(facts).toEqual({n:peer?5:4,roots:1});
     const current=await view.detail(a.id,actor);
     const command={expectedVersion:current.version,reason:'合成试验',action:mode==='UPSTREAM'?'WITHDRAW':'REJUDGE'};
     await expect(service.lifecycle(a.id,command,randomUUID(),{...actor,isSystemAdmin:false,permissions:[]})).rejects.toMatchObject({status:403});
     const changed=await service.lifecycle(a.id,command,randomUUID(),actor);
     expect((await db.query("SELECT status FROM abnormal_responsibility_documents WHERE id=$1",[a.id]))[0].status).toBe(mode==='UPSTREAM'?'WITHDRAWN':'PENDING_REVIEW');
-    if(mode==='REJECT'){
+    if(mode==='REJECT'||mode==='ANALYSIS'){
       const key=randomUUID(),revision={id:a.id,version:changed.version};
       expect(await service.submit(input,key,actor,revision)).toEqual(a);
       expect(await service.submit(input,key,actor,revision)).toEqual(a);
@@ -1261,13 +1298,26 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
       expect(updated.tasks).toHaveLength(2);
       expect(updated.shares).toEqual([]);
       expect(updated.revision).toBe(2);
+      if(mode==='ANALYSIS'){
+        const replacement=await db.transaction(async m=>{
+          const [root]=await m.query('SELECT * FROM classified_expenses WHERE id=$1',[a.id]);
+          return service.issue(m,actor,root,{kind:'FINAL',number:final.number,parentId:updated.tasks[0].id,unitId:primary,
+            assignee:user,amount:final.amount,status:'PROPOSED',payload:final.payload});
+        });
+        expect(replacement.deadline).not.toBeNull();
+        // Even a still-open stored deadline must not make the same matter eligible again.
+        await db.query("UPDATE classified_tasks SET delivered_at=now()-interval '1 hour',deadline=now()+interval '1 day' WHERE id=$1",[replacement.id]);
+        await expect(service.act(a.id,{...appeal,taskId:replacement.id,expectedVersion:replacement.version},randomUUID(),actor)).rejects.toMatchObject({status:409});
+      }
+      await elapse();
       await service.lifecycle(a.id,{...command,action:'VOID',expectedVersion:updated.version},randomUUID(),actor);
       expect((await view.detail(a.id,actor)).status).toBe('VOID');
     }
   },30000);
   it('separates leader and approver, preserving a manual clear and rejecting inactive, unauthorized and stale assignments',async()=>{
     await db.query(`ALTER TABLE organization_units ADD COLUMN IF NOT EXISTS updated_at timestamptz, ADD COLUMN IF NOT EXISTS updated_by text,
-      ADD COLUMN IF NOT EXISTS sort_order integer, ADD COLUMN IF NOT EXISTS division text, ADD COLUMN IF NOT EXISTS created_by uuid`);
+      ADD COLUMN IF NOT EXISTS sort_order integer, ADD COLUMN IF NOT EXISTS division text, ADD COLUMN IF NOT EXISTS created_by uuid,
+      ADD COLUMN IF NOT EXISTS wechat_department_id text, ADD COLUMN IF NOT EXISTS created_at timestamptz`);
     const manager=new AdminApplicationService(db,null!,null!,null!,null!);
     const operator={userId:user,name:'测试管理员',requestId:randomUUID()};
     const unit=await manager.createOrganization(tenant,{name:'合成部门',level:1,leaderUserIds:[user]},operator);
@@ -1287,6 +1337,14 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     await db.query("INSERT INTO users(id,tenant_id,username,display_name) VALUES($1,$2,'synthetic_delegate','合成授权')",[person,tenant]);
     await patch(person,2);
     expect((await read())?.id).toBe(person);
+    const organizationRegistry=new TableFilterRegistry();
+    new SystemFilterSourceProvider(organizationRegistry,db,null!).onModuleInit();
+    const organizationRows=new TableFilterController(new FieldCandidateService(db),organizationRegistry,{listEnabled:async()=>[]} as never,db);
+    const organization=await organizationRows.rows({resource:'organization',search:'合成部门'},{user:{...actor,sub:user}} as never);
+    expect(organization.rows).toEqual(expect.arrayContaining([expect.objectContaining({
+      id:unit.id,version:3,approvalUserId:person,approverLabel:'合成授权',leaderNames:['合成发起人'],
+    })]));
+
     await db.query("UPDATE users SET enabled=false WHERE id=$1",[person]);
     expect(await read()).toBeNull();
     expect((await db.query('SELECT leader_user_ids FROM organization_units WHERE id=$1',[unit.id]))[0].leader_user_ids).toEqual([user]);

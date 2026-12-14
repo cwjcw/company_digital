@@ -77,7 +77,7 @@ const SOURCES: Source[] = [
     authorize: authorized(systemModule, "仅系统管理员或系统管理模块管理员可以访问组织架构"),
     columns: {
       name: "name", parentId: "parent_id", wechatDepartmentId: "wechat_department_id", level: "level", division: "division",
-      approvalUserId: "approval_user_id", version: "version", leaderUserIds: "leader_user_ids", enabled: "enabled", sortOrder: "sort_order",
+      id: "id", approvalUserId: "approval_user_id", version: "version", leaderUserIds: "leader_user_ids", enabled: "enabled", sortOrder: "sort_order",
       createdBy: "created_by", createdAt: "created_at", updatedBy: "updated_by", updatedAt: "updated_at"
     },
     expressions: {
