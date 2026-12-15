@@ -107,10 +107,18 @@ function source(departments = groups): WecomSyncPayload {
     editor = new AdminApplicationService(db,null!,null!,null!,null!);
     service = new ContactSyncApplicationService(db,db.getRepository(User),db.getRepository(Contact),db.getRepository(OrganizationUnit),
       null!,db.getRepository(Role),db.getRepository(UserRole));
+    await db.query(`ALTER TABLE user_roles ADD CONSTRAINT test_user_roles_user_reference FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE`);
     await db.getRepository(User).insert([
       {id:"f79ac1f8-d926-4767-be19-3a4c14a8745b",tenantId:tenant,username:"historic-10005",displayName:"周江柳",employeeNo:"10005",wechatUserId:"zhoujiangliu",enabled:false,passwordHash:"fixture"},
       {id:"61bbbcaf-aa78-47a9-beb3-45e7ea13086b",tenantId:tenant,username:"current-10005",displayName:"周江柳",employeeNo:null,wechatUserId:"zhoujiangliu1",enabled:true,passwordHash:"fixture"},
       {id:"f026a269-e47b-4c04-89ff-cfe7f9ac4558",tenantId:tenant,username:"chen-10022",displayName:"陈思思",employeeNo:"10022",wechatUserId:"chensisi",enabled:true,passwordHash:"fixture"}
+    ]);
+    const whiteboard = "9c22f749-fca9-46f5-85c5-a5c26f61d001";
+    await db.getRepository(Role).insert({id:whiteboard,name:"白板"});
+    await db.getRepository(UserRole).insert([
+      {userId:"f79ac1f8-d926-4767-be19-3a4c14a8745b",roleId:whiteboard},
+      {userId:"61bbbcaf-aa78-47a9-beb3-45e7ea13086b",roleId:whiteboard},
+      {userId:"f026a269-e47b-4c04-89ff-cfe7f9ac4558",roleId:whiteboard}
     ]);
     await db.getRepository(Contact).insert([
       {wechatUserId:"zhoujiangliu",employeeNo:"10005",name:"周江柳",enabled:false},
@@ -152,13 +160,17 @@ function source(departments = groups): WecomSyncPayload {
     expect(plan.cases[0]).toMatchObject({employeeNo:"10005",oldUser:{wechat_user_id:"zhoujiangliu"},retainedUser:{wechat_user_id:"zhoujiangliu1"}});
     const result = await service.applyConfirmedIdentityResolutions(tenant,actor);
     expect(result).toMatchObject({applied:["identity-10005","identity-10022"],historyRetained:true,permissionsUnion:false});
-    const retired = await db.getRepository(User).findOneByOrFail({id:"f79ac1f8-d926-4767-be19-3a4c14a8745b"});
+    const retired = await db.getRepository(User).findOneBy({id:"f79ac1f8-d926-4767-be19-3a4c14a8745b"});
     const current = await db.getRepository(User).findOneByOrFail({id:"61bbbcaf-aa78-47a9-beb3-45e7ea13086b"});
     const chen = await db.getRepository(User).findOneByOrFail({id:"f026a269-e47b-4c04-89ff-cfe7f9ac4558"});
-    expect(retired).toMatchObject({enabled:false,employeeNo:null,wechatUserId:null});
+    expect(retired).toBeNull();
     expect(current).toMatchObject({enabled:true,employeeNo:"10005",wechatUserId:"zhoujiangliu1"});
     expect(chen).toMatchObject({enabled:true,employeeNo:"10022",wechatUserId:"chensisi1"});
     expect(await rawQuery("SELECT count(*)::int AS value FROM wecom_identity_change_history")).toEqual([{value:2}]);
+    expect(await rawQuery("SELECT count(*)::int AS value FROM user_roles WHERE user_id='f79ac1f8-d926-4767-be19-3a4c14a8745b'")).toEqual([{value:0}]);
+    const history = await rawQuery("SELECT before_json->'retiredUserArchive'->'roleLinks' AS roles,after_json->'retiredUser'->>'physicallyDeleted' AS deleted FROM wecom_identity_change_history WHERE change_key='identity-10005'");
+    expect(history[0]).toMatchObject({roles:[{roleId:"9c22f749-fca9-46f5-85c5-a5c26f61d001",roleName:"白板"}],deleted:"true"});
+    expect(await rawQuery("SELECT count(*)::int AS value FROM user_roles WHERE user_id='61bbbcaf-aa78-47a9-beb3-45e7ea13086b'")).toEqual([{value:1}]);
     expect(await rawQuery("SELECT count(*)::int AS value FROM audit_logs WHERE action='wecom.identity.change.confirmed'")).toEqual([{value:2}]);
     await expect(service.applyConfirmedIdentityResolutions(tenant,actor)).resolves.toMatchObject({applied:["identity-10005","identity-10022"]});
     expect(await rawQuery("SELECT count(*)::int AS value FROM wecom_identity_change_history")).toEqual([{value:2}]);

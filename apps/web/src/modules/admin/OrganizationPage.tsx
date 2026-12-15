@@ -64,8 +64,10 @@ export function OrganizationPage() {
       setWaitingFor(undefined);
       if (latest.status === "SUCCEEDED" || latest.status === "SUCCEEDED_WITH_WARNINGS") {
         void Promise.all(["organization","organization-units"].map(key => queryClient.invalidateQueries({queryKey:[key]})));
-        if (waitingFor === latest.id) latest.status === "SUCCEEDED_WITH_WARNINGS"
-          ? message.warning("组织架构同步已完成，但存在待核实数据异常") : message.success("组织架构同步完成");
+        if (waitingFor === latest.id) {
+          if (latest.status === "SUCCEEDED_WITH_WARNINGS") message.warning("组织架构同步已完成，但存在待核实数据异常");
+          else message.success("组织架构同步完成");
+        }
       } else if (waitingFor === latest.id) {
         message.error(latest.errorMessage ?? "组织架构同步失败");
       }

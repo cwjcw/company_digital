@@ -448,7 +448,7 @@ export class ContactSyncApplicationService {
       oldUser:users.find((row:any)=>row.id===item.oldId) ?? null,
       retainedUser:users.find((row:any)=>row.id===item.retainedId) ?? null,
       oldUserReferences:references[item.oldId] ?? [],
-      action:item.employeeNo==="10005" ? "clear the retired account binding and employee number; disable API keys and sessions; retain disabled user row and history references" :
+      action:item.employeeNo==="10005" ? "archive the retired user's identity and Whiteboard role; remove only the retired user_roles links and user row when no other references exist; otherwise retain a disabled archived user" :
         "rebind the existing stable KDOS UUID to the confirmed current WeCom ID; revoke existing sessions and API keys",
       preconditions:["all stored user identifiers, WeCom IDs, employee numbers, names and enabled states must still match the confirmed case", "no different KDOS user may own the target employee number or current WeCom ID", "no role/permission union or audit/business-record rewrite is performed"]
     }))};
@@ -482,16 +482,41 @@ export class ContactSyncApplicationService {
         } else if (item.employeeNo==="10022" && duplicate) throw new ConflictException(`工号${item.employeeNo}另有用户占用，已中止`);
         const [targetIdentity] = await manager.query("SELECT id FROM users WHERE tenant_id=$1 AND wechat_user_id=$2 AND id<>$3 LIMIT 1 FOR UPDATE",[tenantId,item.newWechatId,item.retainedId]);
         if (targetIdentity) throw new ConflictException(`企业微信身份${item.newWechatId}已绑定其他KDOS UUID，已中止`);
-        const before = { oldUser:{id:oldUser.id,displayName:oldUser.display_name,employeeNo:oldUser.employee_no,wechatUserId:oldUser.wechat_user_id,enabled:oldUser.enabled},
+        const before: Record<string,unknown> = { oldUser:{id:oldUser.id,displayName:oldUser.display_name,employeeNo:oldUser.employee_no,wechatUserId:oldUser.wechat_user_id,enabled:oldUser.enabled},
           retainedUser:{id:retainedUser.id,displayName:retainedUser.display_name,employeeNo:retainedUser.employee_no,wechatUserId:retainedUser.wechat_user_id,enabled:retainedUser.enabled} };
         let after: Record<string,unknown>;
         if (item.employeeNo==="10005") {
-          await manager.query("UPDATE users SET employee_no=NULL,wechat_user_id=NULL,enabled=false,updated_at=now(),version=version+1 WHERE id=$1",[item.oldId]);
-          await manager.query("UPDATE users SET employee_no=$2,updated_at=now(),version=version+1 WHERE id=$1",[item.retainedId,item.employeeNo]);
+          const referenceColumns = await manager.query(`SELECT ns.nspname AS schema_name, rel.relname AS table_name, att.attname AS column_name
+            FROM pg_constraint con JOIN pg_class rel ON rel.oid=con.conrelid JOIN pg_namespace ns ON ns.oid=rel.relnamespace
+            JOIN unnest(con.conkey) WITH ORDINALITY AS key(attnum,ord) ON true
+            JOIN pg_attribute att ON att.attrelid=rel.oid AND att.attnum=key.attnum
+            WHERE con.contype='f' AND con.confrelid='users'::regclass AND ns.nspname=current_schema()
+            ORDER BY rel.relname,att.attname`);
+          const references: Array<{table:string;column:string;count:number}> = [];
+          for (const ref of referenceColumns) {
+            const [count] = await manager.query(`SELECT count(*)::int AS count FROM ${this.dataSource.driver.escape(ref.table_name)} WHERE ${this.dataSource.driver.escape(ref.column_name)}::text=$1`,[item.oldId]);
+            if (count.count) references.push({table:ref.table_name,column:ref.column_name,count:count.count});
+          }
+          const roleLinks = await manager.query(`SELECT ur.id,ur.role_id,r.name AS role_name FROM user_roles ur JOIN roles r ON r.id=ur.role_id WHERE ur.user_id=$1 FOR UPDATE`,[item.oldId]);
+          const onlyWhiteboardRoleLinks = roleLinks.every((role:any)=>role.role_name==="白板");
+          const removableReferences = references.every(ref=>ref.table==="user_roles" && ref.column==="user_id") &&
+            references.reduce((sum,ref)=>sum+ref.count,0)===roleLinks.length && onlyWhiteboardRoleLinks;
+          const oldUserArchive = {id:oldUser.id,username:oldUser.username,displayName:oldUser.display_name,employeeNo:oldUser.employee_no,
+            wechatUserId:oldUser.wechat_user_id,enabled:oldUser.enabled,departmentPaths:oldUser.department_paths,
+            roleLinks:roleLinks.map((role:any)=>({roleId:role.role_id,roleName:role.role_name}))};
           await manager.query("UPDATE api_keys SET enabled=false,updated_at=now(),version=version+1 WHERE user_id=$1 AND enabled",[item.oldId]);
           await manager.query("UPDATE refresh_tokens SET revoked_at=now(),updated_at=now(),version=version+1 WHERE user_id=$1 AND revoked_at IS NULL",[item.oldId]);
           await manager.query("UPDATE contacts SET enabled=false,updated_at=now(),version=version+1 WHERE wechat_user_id=$1",[item.oldWechatId]);
-          after={retiredUser:{id:item.oldId,employeeNo:null,wechatUserId:null,enabled:false},retainedUser:{id:item.retainedId,employeeNo:item.employeeNo,wechatUserId:item.newWechatId,enabled:true},physicalUserDeletion:false,immutableReferencesRewritten:false};
+          if (removableReferences) {
+            await manager.query("DELETE FROM user_roles WHERE user_id=$1",[item.oldId]);
+            await manager.query("DELETE FROM users WHERE id=$1",[item.oldId]);
+          } else {
+            await manager.query("UPDATE users SET employee_no=NULL,wechat_user_id=NULL,enabled=false,updated_at=now(),version=version+1 WHERE id=$1",[item.oldId]);
+          }
+          await manager.query("UPDATE users SET employee_no=$2,updated_at=now(),version=version+1 WHERE id=$1",[item.retainedId,item.employeeNo]);
+          before.retiredUserArchive=oldUserArchive;
+          after={retiredUser:{id:item.oldId,employeeNo:null,wechatUserId:null,enabled:false,physicallyDeleted:removableReferences},retainedUser:{id:item.retainedId,employeeNo:item.employeeNo,wechatUserId:item.newWechatId,enabled:true},
+            immutableReferencesRewritten:false,retainedReferences:removableReferences?[]:references,archivedRoleLinks:oldUserArchive.roleLinks};
         } else {
           const [newContact] = await manager.query("SELECT wechat_user_id,employee_no,name FROM contacts WHERE wechat_user_id=$1 FOR UPDATE",[item.newWechatId]);
           if (newContact && (newContact.employee_no!==item.employeeNo || newContact.name!=="陈思思")) throw new ConflictException("当前企业微信通讯录身份属性不符合已确认人员，已中止");
