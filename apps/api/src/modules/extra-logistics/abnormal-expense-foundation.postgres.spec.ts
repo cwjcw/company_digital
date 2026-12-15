@@ -7,6 +7,7 @@ import { ClassifiedAiJobs, ClassifiedAiQuery } from './classified.ai';
 import { aiReadActor } from './extra-logistics-ai.authorization';
 import { ClassifiedExpense1797206460000 } from '../../migrations/1797206460000-ClassifiedExpense';
 import { ClassifiedApplication } from './classified.application';
+import { OrganizationGovernance1797292800000 } from '../../migrations/1797292800000-OrganizationGovernance';
 import { DepartmentApprover1797206400000 } from '../../migrations/1797206400000-DepartmentApprover';
 import { LegacyAbnormalCostReadonly1796622300000 } from '../../migrations/1796622300000-LegacyAbnormalCostReadonly';
 import { AbnormalCostApplicationService } from '../abnormal-cost/abnormal-cost.application.service';
@@ -1318,6 +1319,8 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     await db.query(`ALTER TABLE organization_units ADD COLUMN IF NOT EXISTS updated_at timestamptz, ADD COLUMN IF NOT EXISTS updated_by text,
       ADD COLUMN IF NOT EXISTS sort_order integer, ADD COLUMN IF NOT EXISTS division text, ADD COLUMN IF NOT EXISTS created_by uuid,
       ADD COLUMN IF NOT EXISTS wechat_department_id text, ADD COLUMN IF NOT EXISTS created_at timestamptz`);
+    await db.query("CREATE TABLE contacts(wechat_user_id varchar PRIMARY KEY)");
+    await new OrganizationGovernance1797292800000().up({query:(sql:string)=>db.query(sql)} as QueryRunner);
     const manager=new AdminApplicationService(db,null!,null!,null!,null!);
     const operator={userId:user,name:'测试管理员',requestId:randomUUID()};
     const unit=await manager.createOrganization(tenant,{name:'合成部门',level:1,leaderUserIds:[user]},operator);
@@ -1340,7 +1343,10 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     const organizationRegistry=new TableFilterRegistry();
     new SystemFilterSourceProvider(organizationRegistry,db,null!).onModuleInit();
     const organizationRows=new TableFilterController(new FieldCandidateService(db),organizationRegistry,{listEnabled:async()=>[]} as never,db);
-    const organization=await organizationRows.rows({resource:'organization',search:'合成部门'},{user:{...actor,sub:user}} as never);
+    const previousOrganizationTenant=process.env.KDOS_DEFAULT_TENANT_CODE;
+    process.env.KDOS_DEFAULT_TENANT_CODE=tenant;
+    const organization=await organizationRows.rows({resource:'organization',search:'合成部门'},{user:{...actor,sub:user}} as never)
+      .finally(()=>{if(previousOrganizationTenant===undefined)delete process.env.KDOS_DEFAULT_TENANT_CODE;else process.env.KDOS_DEFAULT_TENANT_CODE=previousOrganizationTenant;});
     expect(organization.rows).toEqual(expect.arrayContaining([expect.objectContaining({
       id:unit.id,version:3,approvalUserId:person,approverLabel:'合成授权',leaderNames:['合成发起人'],
     })]));

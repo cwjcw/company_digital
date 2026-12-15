@@ -499,6 +499,7 @@ export class AuthGuard implements CanActivate {
       displayName: linkedUser?.displayName ?? `API Key：${record.name}`,
       actorName: linkedUser?.displayName ?? `API Key：${record.name}`,
       apiKeyId: record.id,
+      tenantId: linkedUser?.tenantId,
       roles: ["API Key"], divisions: "*", permissions: record.scopes
     };
     return true;

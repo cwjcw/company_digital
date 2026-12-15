@@ -12,8 +12,8 @@ All Planning routes use `/api/v1/planning`, bearer JWT/API identity and tenant c
 
 ## 企业微信组织架构
 
-- 企业微信通讯录导出是组织架构、成员归属和部门负责人的权威来源；同步任务使用 `basic_code.export_contacts`，不得在本项目复制企业微信凭据。
-- 导出中的 `department_id` 映射到稳定外部部门 ID；`is_leader_in_dept` 必须按同一行的成员—部门关系解析，不能误用 `direct_leader` 替代部门负责人。
+- 企业微信部门、人员和归属是权威来源。同步通过共享 `WeChatPusher`、`export_contacts` 核对两个应用的拓扑和成员视图。数据边界、接口、手工审批人和回退见 [组织架构表](../docskill/系统管理/组织架构/组织架构表.md)。
+- 导出中的 `department_id` 映射到稳定外部部门 ID；实时同步以 `department/list` 的 `department_leader` 作为部门负责人来源。
 - 一次全量同步同时更新部门拓扑、成员状态和负责人集合。部门负责人权限按最新关系实时计算，并自动覆盖其负责部门的完整子树。
 - 组织名称和路径只用于显示。同步、业务部门字段和权限计算均使用稳定 ID，以兼容父子部门同名及不同分支重名。
 - 企业微信根部门“厦门凯南展示制品有限公司”或“凯南展示制品有限公司”进入 KDOS 时统一显示为“凯南”；该规则同时应用于部门拓扑、通讯录成员路径和系统用户路径，不改变企业微信部门 ID。

@@ -1,0 +1,10 @@
+.organization-governance-table .kdos-column-title {
+  position: relative;
+  justify-content: center;
+}
+
+.organization-governance-table .kdos-column-menu-trigger {
+  position: absolute;
+  right: 0;
+  margin-left: 0;
+}

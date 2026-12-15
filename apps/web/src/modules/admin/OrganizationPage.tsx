@@ -1,66 +1,169 @@
-import { useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ApartmentOutlined, ReloadOutlined } from "@ant-design/icons";
-import { Alert, Button, Modal, message, Space, Tag, Tooltip } from "antd";
+import { useEffect, useRef, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { MoreOutlined, SyncOutlined } from "@ant-design/icons";
+import { App, Button, Descriptions, Dropdown, Form, Modal, Space, Tag, Tooltip } from "antd";
+import { organizationLevelLabel } from "@kdos/contracts";
 import { ReadableSelect } from "../../shared/ReadableSelect";
 import { api } from "../../api";
-import { PageHeader } from "../../shared/legacy-ui";
-import { KdosDataTable,canManageTablePermissions } from "../../shared/KdosDataTable";
+import { KdosDataTable, type KdosDataColumn } from "../../shared/KdosDataTable";
 import { blankPlatformQuery, platformRowsKey, platformRowsUrl, type PlatformTablePage } from "../../shared/platform-table";
+import "./OrganizationPage.css";
 
 type OrganizationRow = {
-  id: string; wechatDepartmentId: string | null; name: string; pathLabel: string; level: number;
-  approverLabel?:string; approvalUserId: string|null; leaderNames: string[]; memberCount: number; enabled: boolean; updatedAt: string;
+  id: string; name: string; enabled: boolean; canUpdate?: boolean;
 };
+type ApproverOption = {value: string; label: string; invalid?: boolean};
+type Editor = {
+  id: string; version: number; name?: string; level?: number | null; parentName?: string | null; pathLabel?: string | null;
+  approvalUserId: string | null; approvalUserIds: string[]; options: ApproverOption[]; selected: ApproverOption[];
+};
+type SyncStatus = {
+  lastSuccessAt: string | null;
+  canSync: boolean;
+  latest: {id: string; status: "RUNNING" | "SUCCEEDED" | "FAILED"; errorMessage?: string} | null;
+};
+
+const runPath = "/integrations/wecom/contacts/runs";
+const syncKey = ["organization-sync-status"];
+const hiddenByDefault = ["wechatDepartmentId", "syncedAt"] as const;
+const newDefaultFields = ["parentName", "approverLabel", "subtreeMemberCount"] as const;
+const dateTime = (value?: string | null) => value
+  ? new Date(value).toLocaleString("zh-CN", {timeZone:"Asia/Shanghai",hour12:false}) : "—";
+const labelCount = (value?: number | null) => <Tooltip title={value == null ? "归属数据尚未完整核验" : "企业微信已核验的应用可见范围"}>
+  <span>{value ?? "未同步"}</span>
+</Tooltip>;
 
 export function OrganizationPage() {
   const queryClient = useQueryClient();
-  /* KN-FILTER-001：组织架构通过平台统一读取入口，服务端完成权限→租户→搜索→FilterGroup→排序→分页。 */
+  const {message} = App.useApp();
   const [tableQuery, setTableQuery] = useState(blankPlatformQuery());
   const rows = useQuery({
     queryKey: platformRowsKey("organization", tableQuery),
     queryFn: () => api<PlatformTablePage<OrganizationRow>>(platformRowsUrl("organization", tableQuery)),
-    placeholderData: (previous) => previous
+    placeholderData: previous => previous
   });
-  type Options = {approvalUserId:string|null;version:number;options:{value:string;label:string}[]};
-  const [editor,setEditor] = useState<(Options & {id:string;name:string})>();
-  const [saving,setSaving] = useState(false);
-  const edit = async (unit:OrganizationRow)=>{
-    try {
-      const detail=await api<Options>(`/admin/organization-units/${unit.id}/approver`);
-      setEditor({...detail,id:unit.id,name:unit.pathLabel});
-    } catch(error){message.error((error as Error).message);}
-  };
-  const save=async()=>{
-    if(!editor)return;
-    setSaving(true);
-    try{
-      await api(`/admin/organization-units/${editor.id}/approver`,{method:"PATCH",body:JSON.stringify({approvalUserId:editor.approvalUserId,expectedVersion:editor.version})});
+  const [editor, setEditor] = useState<Editor>();
+  const [waitingFor, setWaitingFor] = useState<string>();
+  const observedRun = useRef<string | undefined>(undefined);
+  const status = useQuery({
+    queryKey: syncKey,
+    queryFn: () => api<SyncStatus>(`${runPath}/status`),
+    refetchInterval: query => waitingFor || query.state.data?.latest?.status === "RUNNING" ? 2000 : 30000,
+    retry: false
+  });
+  const refreshDirectory = () => Promise.all(["organization","organization-units"].map(key => queryClient.invalidateQueries({queryKey:[key]})));
+  const latest = status.data?.latest;
+
+  useEffect(() => {
+    if (!latest || latest.status === "RUNNING") {
+      if (latest) observedRun.current = latest.id;
+      return;
+    }
+    if (observedRun.current === latest.id || waitingFor === latest.id) {
+      observedRun.current = undefined;
+      setWaitingFor(undefined);
+      if (latest.status === "SUCCEEDED") {
+        void Promise.all(["organization","organization-units"].map(key => queryClient.invalidateQueries({queryKey:[key]})));
+        if (waitingFor === latest.id) message.success("组织架构同步完成");
+      } else if (waitingFor === latest.id) {
+        message.error(latest.errorMessage ?? "组织架构同步失败");
+      }
+    }
+  }, [latest, waitingFor, queryClient, message]);
+
+  const edit = useMutation({
+    mutationFn: (id: string) => api<Omit<Editor,"id">>(`/admin/organization-units/${id}/approver`).then(detail => ({id,...detail})),
+    onSuccess: setEditor,
+    onError: (error: Error) => message.error(error.message)
+  });
+  const save = useMutation({
+    mutationFn: (detail: Editor) => api(`/admin/organization-units/${detail.id}/approver`, {
+      method:"PATCH", body:JSON.stringify({approvalUserIds:detail.approvalUserIds, expectedVersion:detail.version})
+    }),
+    onSuccess: async () => {
+      message.success("权限审批人已保存");
       setEditor(undefined);
-      await Promise.all(["organization","organization-units"].map(key=>queryClient.invalidateQueries({queryKey:[key]})));
-    }catch(error){message.error((error as Error).message);}finally{setSaving(false);}
+      await refreshDirectory();
+    },
+    onError: (error: Error) => message.error(error.message)
+  });
+  const startSync = useMutation({
+    mutationFn: () => api<{id:string}>(runPath, {method:"POST"}),
+    onSuccess: async ({id}) => {
+      setWaitingFor(id);
+      await queryClient.invalidateQueries({queryKey:syncKey});
+    },
+    onError: (error: Error) => {
+      message.error(error.message);
+      void queryClient.invalidateQueries({queryKey:syncKey});
+    }
+  });
+  const canEdit = rows.data?.rows.some(row => row.canUpdate) ?? false;
+  const columns: KdosDataColumn<OrganizationRow>[] = ([
+    {title:"部门名称",dataIndex:"name",width:128,ellipsis:true},
+    {title:"部门层级",dataIndex:"level",width:94,render:organizationLevelLabel},
+    {title:"上级部门",dataIndex:"parentName",width:96,ellipsis:true,render:(value?:string) => value || "—"},
+    {title:"部门完整路径",dataIndex:"pathLabel",width:166,ellipsis:true,render:(value?:string) => <Tooltip title={value}>{value || "未确认"}</Tooltip>},
+    {title:"部门负责人",dataIndex:"leaderNames",width:96,ellipsis:true,render:(names?:string[]) => names?.join("、") || "—"},
+    {title:"权限审批人",dataIndex:"approverLabel",width:122,ellipsis:true,render:(value?:string) => <Tooltip title={value}>
+      <span style={value?.includes("（已失效）") ? {color:"var(--ant-color-warning-text, #ad6800)"} : undefined}>{value || "待配置"}</span>
+    </Tooltip>},
+    {title:"直属在职人数",dataIndex:"memberCount",width:108,render:labelCount},
+    {title:"含下级部门在职人数",dataIndex:"subtreeMemberCount",width:146,render:labelCount},
+    {title:"部门状态",dataIndex:"enabled",width:88,render:(enabled:boolean) => <Tag color={enabled ? "success" : "default"}>{enabled ? "启用" : "停用"}</Tag>},
+    {title:"部门 ID",dataIndex:"wechatDepartmentId",width:112},
+    {title:"最近同步时间",dataIndex:"syncedAt",width:170,render:dateTime},
+    ...(canEdit ? [{title:"操作",key:"__actions",width:56,fixed:"right" as const,render:(_:unknown,row:OrganizationRow) =>
+      row.canUpdate && <Dropdown trigger={["click"]} menu={{items:[{key:"edit",label:"编辑"}],onClick:() => edit.mutate(row.id)}}>
+        <Button type="text" icon={<MoreOutlined/>} aria-label={`${row.name}操作`} loading={edit.isPending && edit.variables === row.id}/>
+      </Dropdown>}] : [])
+  ] satisfies KdosDataColumn<OrganizationRow>[]).map(column => ({...column,align:"center"}));
+  const invalidOptions = editor?.selected.filter(option => option.invalid) ?? [];
+  const optionLabel = (value: string) => {
+    const invalid = invalidOptions.find(option => option.value === value);
+    return invalid ? `${invalid.label}（已失效）` : editor?.options.find(option => option.value === value)?.label;
   };
-  const columns = [
-    { title: "组织路径", dataIndex: "pathLabel", width: 360, render: (value: string) => <Tooltip title={value}><span>{value}</span></Tooltip> },
-    { title: "部门名称", dataIndex: "name", width: 180 },
-    { title: "企业微信部门 ID", dataIndex: "wechatDepartmentId", width: 180, render: (value: string | null) => value || "—" },
-    { title: "层级", dataIndex: "level", width: 90 },
-    { title: "部门负责人", dataIndex: "leaderNames", width: 240, render: (names: string[]) => names?.length ? <Space wrap>{names.map((name) => <Tag color="blue" key={name}>{name}</Tag>)}</Space> : "—" },
-    { title: "权限审批人", dataIndex:"approvalUserId",width:200,render:(_id:string,unit:OrganizationRow)=>
-      !canManageTablePermissions("organization")?unit.approverLabel||"待配置":<Button type="link" disabled={!unit.enabled} onClick={()=>void edit(unit)}>{unit.approverLabel||"待配置"}</Button> },
-    { title: "直属在职成员", dataIndex: "memberCount", width: 130 },
-    { title: "状态", dataIndex: "enabled", width: 100, render: (enabled: boolean) => <Tag color={enabled ? "success" : "default"}>{enabled ? "启用" : "停用"}</Tag> },
-    { title: "最近更新", dataIndex: "updatedAt", width: 190, render: (value: string) => value ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "—" }
-  ];
-  return <div>
-    <PageHeader title="组织架构表" actions={<Button icon={<ReloadOutlined />} loading={rows.isFetching} onClick={() => void queryClient.invalidateQueries({ queryKey: ["organization"] })}>刷新同步结果</Button>} />
-    <Alert showIcon icon={<ApartmentOutlined />} type="info" message="组织架构随企业微信通讯录全量同步，当前计划每天 03:00 自动更新；部门字段始终保存稳定部门 ID。" style={{ marginBottom: 12 }} />
-    <Modal title={`权限审批人 · ${editor?.name??""}`} open={!!editor} onCancel={()=>setEditor(undefined)} onOk={()=>void save()} confirmLoading={saving} okText="保存" cancelText="取消">
-      {editor&&<ReadableSelect aria-label="权限审批人" style={{width:"100%"}} allowClear placeholder="待配置" options={editor.options}
-        value={editor.options.some(u=>u.value===editor.approvalUserId)?editor.approvalUserId:undefined}
-        onChange={value=>setEditor({...editor,approvalUserId:value??null})}/>}
-      <p>清空后新审批任务将等待配置。已派发任务保持原审批人。</p>
+  const running = Boolean(waitingFor) || latest?.status === "RUNNING";
+  const syncLabel = running ? "同步中" : latest?.status === "SUCCEEDED" ? "同步成功" : latest?.status === "FAILED" ? "同步失败" : "待同步";
+
+  return <>
+    <KdosDataTable resource="organization" rowKey="id" loading={rows.isLoading} dataSource={rows.data?.rows}
+      columns={columns} shellClassName="organization-governance-table" systemFields={false} defaultHiddenFields={hiddenByDefault} newDefaultVisibleFields={newDefaultFields}
+      exportFilename={() => "organization.xlsx"}
+      serverData={{total: rows.data?.total ?? 0, onQueryChange: setTableQuery}} scroll={{x:"max-content"}}
+      toolbarActions={() => status.data && <Space wrap size={8}>
+        {status.data.canSync && <Button aria-label="立即同步" icon={<SyncOutlined/>} loading={startSync.isPending || running}
+          onClick={() => startSync.mutate()}>立即同步</Button>}
+        <span>最近成功 {dateTime(status.data.lastSuccessAt)}</span>
+        <Tooltip title={latest?.errorMessage}>
+          <Tag color={running ? "processing" : latest?.status === "FAILED" ? "error" : latest?.status === "SUCCEEDED" ? "success" : "default"}>{syncLabel}</Tag>
+        </Tooltip>
+      </Space>}
+    />
+    <Modal title="编辑权限审批人" open={!!editor} width={660} onCancel={() => setEditor(undefined)}
+      onOk={() => editor && save.mutate(editor)} confirmLoading={save.isPending} okText="保存" cancelText="取消">
+      {editor && <>
+        <Descriptions column={{xs:1,sm:2}} size="small" style={{marginBottom:16}} items={[
+          {key:"name",label:"部门名称",children:editor.name ?? "—"},
+          {key:"level",label:"部门层级",children:organizationLevelLabel(editor.level)},
+          {key:"parent",label:"上级部门",children:editor.parentName ?? "—"},
+          {key:"path",label:"部门完整路径",children:editor.pathLabel ?? "未确认"}
+        ]}/>
+        <Form layout="vertical">
+          <Form.Item label="权限审批人">
+            <ReadableSelect aria-label="权限审批人" mode="multiple" allowClear placeholder="按姓名搜索人员" options={editor.options}
+              labelRender={({value}) => optionLabel(String(value))}
+              value={editor.approvalUserIds} onChange={(value: string[]) => setEditor({...editor,approvalUserIds:value})}/>
+          </Form.Item>
+          {editor.approvalUserIds.length > 1 && <Form.Item label="首位审批人" extra="现有单人审批流程使用首位配置。">
+            <ReadableSelect aria-label="首位审批人" options={editor.options.filter(option => editor.approvalUserIds.includes(option.value))}
+              labelRender={({value}) => optionLabel(String(value))}
+              value={editor.approvalUserIds[0]} onChange={(value: string) => setEditor({...editor,
+                approvalUserIds:[value,...editor.approvalUserIds.filter(id => id !== value)]
+              })}/>
+          </Form.Item>}
+        </Form>
+      </>}
     </Modal>
-    <KdosDataTable resource="organization" rowKey="id" loading={rows.isLoading} dataSource={rows.data?.rows} columns={columns} serverData={{ total: rows.data?.total ?? 0, onQueryChange: setTableQuery }} scroll={{ x: "max-content" }} />
-  </div>;
+  </>;
 }

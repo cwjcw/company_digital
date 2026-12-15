@@ -1,7 +1,8 @@
 import { ForbiddenException, Injectable, type OnModuleInit } from "@nestjs/common";
 import { DataSource } from "typeorm";
+import { canEditOrganizationApprover, canReadOrganization, organizationGovernanceColumns, organizationGovernanceScope } from "../../modules/organization-directory/organization-governance.access";
 import { AdminQueryService } from "../../modules/admin/admin-query.service";
-import { tablePermissionFieldsFor, type TableResourceCode } from "@kdos/contracts";
+import { organizationLevelLabel, tablePermissionFieldsFor, type TableResourceCode } from "@kdos/contracts";
 import { TableFilterRegistry, type TableFilterActor } from "./table-filter.registry";
 
 /**
@@ -73,27 +74,19 @@ const SOURCES: Source[] = [
   },
   {
     code: "organization",
-    table: "organization_units",
-    authorize: authorized(systemModule, "仅系统管理员或系统管理模块管理员可以访问组织架构"),
-    columns: {
-      name: "name", parentId: "parent_id", wechatDepartmentId: "wechat_department_id", level: "level", division: "division",
-      id: "id", approvalUserId: "approval_user_id", version: "version", leaderUserIds: "leader_user_ids", enabled: "enabled", sortOrder: "sort_order",
-      createdBy: "created_by", createdAt: "created_at", updatedBy: "updated_by", updatedAt: "updated_at"
-    },
+    table: "organization_governance",
+    authorize: authorized(canReadOrganization, "当前用户没有组织架构查看权限"),
+    columns: organizationGovernanceColumns,
     expressions: {
-      /* 计算列以真实关系/聚合实现，属于 virtual/aggregate binding，不改变存储。 */
-      pathLabel: `(WITH RECURSIVE chain AS (
-          SELECT unit.id, unit.parent_id, unit.name, unit.name::text AS path, 1 AS depth FROM organization_units unit WHERE unit.id = record.id
-          UNION ALL
-          SELECT parent.id, parent.parent_id, parent.name, parent.name || ' / ' || chain.path, chain.depth + 1
-          FROM organization_units parent JOIN chain ON parent.id = chain.parent_id
-        ) SELECT path FROM chain ORDER BY depth DESC LIMIT 1)`,
-      /* 返回 jsonb 数组（前端按数组渲染）；筛选时按聚合文本做包含匹配。 */
-      approverLabel: `CASE WHEN record.approval_user_id IS NULL THEN '待配置' ELSE COALESCE((SELECT member.display_name FROM users member WHERE member.id=record.approval_user_id AND member.enabled),'人员已停用，待配置') END`,
-      leaderNames: `(SELECT COALESCE(jsonb_agg(member.display_name ORDER BY member.display_name),'[]'::jsonb) FROM jsonb_array_elements_text(record.leader_user_ids) AS leader(user_id) JOIN users member ON member.id = leader.user_id::uuid)`,
-      memberCount: `(SELECT count(*) FROM users member WHERE member.enabled = true AND member.department_paths @> to_jsonb(ARRAY[record.name::text]))`
+      approverLabel: `COALESCE((SELECT string_agg(COALESCE(member.display_name,'人员不可用') ||
+        CASE WHEN member.enabled IS TRUE THEN '' ELSE '（已失效）' END, '、' ORDER BY chosen.position)
+        FROM unnest(array_remove(ARRAY[record.approval_user_id] || record.additional_approval_user_ids,NULL)) WITH ORDINALITY AS chosen(user_id,position)
+        LEFT JOIN users member ON member.id=chosen.user_id AND member.tenant_id=$1),'待配置')`,
+      leaderNames: `(SELECT COALESCE(jsonb_agg(member.display_name ORDER BY member.display_name),'[]'::jsonb)
+        FROM jsonb_array_elements_text(record.leader_user_ids) AS leader(user_id)
+        JOIN users member ON member.id=leader.user_id::uuid AND member.tenant_id=$1)`
     },
-    searchColumns: ["name", "wechatDepartmentId", "division"]
+    searchColumns: ["name", "parentName", "pathLabel", "leaderNames", "approverLabel", "wechatDepartmentId", "division"]
   },
   {
     code: "contacts",
@@ -168,7 +161,13 @@ export class SystemFilterSourceProvider implements OnModuleInit {
           );
           return rows.map((row) => ({ value: String(row.value), label: String(row.label) }));
         }
-        : source.dictionaryCandidates;
+        : source.code === "organization" ? async (field: string, search: string, limit: number) => {
+          if (field !== "level") return [];
+          const levels: Array<{ business_level: number }> = await this.dataSource.query(
+            "SELECT DISTINCT business_level FROM organization_governance WHERE business_level IS NOT NULL ORDER BY business_level");
+          return levels.map(({business_level}) => ({ value: String(business_level), label: organizationLevelLabel(business_level) }))
+            .filter(({value,label}) => !search || value.includes(search) || label.includes(search)).slice(0,limit);
+        } : source.dictionaryCandidates;
       this.registry.register({
         code: source.code,
         table: source.table,
@@ -191,7 +190,22 @@ export class SystemFilterSourceProvider implements OnModuleInit {
         } : undefined,
         dictionaryCandidates,
         searchColumns: source.searchColumns,
-        buildScope: () => "1=1",
+        ...(source.code === "organization" ? {
+          defaultSort: {field:"level",order:"asc" as const,stableColumns:["sort_order","name","id"]},
+          rowCapabilityKeys: ["canUpdate"] as const,
+          rowCapabilityExpressions: (actor: TableFilterActor, params: unknown[]) => ({
+            canUpdate: canEditOrganizationApprover(actor) ? `record.enabled AND (${organizationGovernanceScope(actor,params,"update")})` : "FALSE"
+          }),
+          canReadResource: canReadOrganization,
+          exportDisplayValue: (field: {key:string}, value: unknown) => {
+            if (field.key === "level") return organizationLevelLabel(value == null ? null : Number(value));
+            if (field.key === "enabled") return value ? "启用" : "停用";
+            if (["memberCount","subtreeMemberCount"].includes(field.key) && value == null) return "未同步";
+            if (field.key === "leaderNames" && Array.isArray(value)) return value.join("、");
+            return undefined;
+          }
+        } : {}),
+        buildScope: source.code === "organization" ? organizationGovernanceScope : () => "1=1",
         buildContext: source.code === "users" ? (context, params) => this.userContext(context, params) : undefined
       });
     }

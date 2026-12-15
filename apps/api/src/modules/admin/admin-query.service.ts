@@ -1,4 +1,6 @@
-import { Injectable } from "@nestjs/common";
+import type { TableFilterActor } from "../../common/filtering/table-filter.registry";
+import { isOrganizationAdministrator, requireOrganizationApproverScope } from "../organization-directory/organization-governance.access";
+import { Injectable, NotFoundException } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { Brackets, IsNull, Not, Repository } from "typeorm";
 import { tablePermissionFieldsFor, type TablePermissionFieldDefinition } from "@kdos/contracts";
@@ -184,12 +186,27 @@ export class AdminQueryService {
     }));
   }
 
-  async approverOptions(id:string, tenantId:string) {
-    const unit = await this.organizationUnits.findOneByOrFail({id, enabled:true});
-    const members = await this.users.find({where:{tenantId,enabled:true},select:["id","displayName","employeeNo","username","departmentPaths"],order:{displayName:"ASC"}});
-    return {version:unit.version,approvalUserId:unit.approvalUserId,options:members.map(u=>({
-      value:u.id,label:[u.displayName,u.employeeNo||u.username,u.departmentPaths?.map(path=>path.join("/")).join("、")].filter(Boolean).join(" · ")
-    }))};
+  async approverOptions(id: string, actor: TableFilterActor) {
+    await requireOrganizationApproverScope(this.users.manager,actor,id);
+    const tenantId = actor.tenantId;
+    const [unit] = await this.users.manager.query(`SELECT version,name,business_level AS level,parent_name AS "parentName",path_label AS "pathLabel",
+      approval_user_id AS "approvalUserId", additional_approval_user_ids AS "additionalIds"
+      FROM organization_governance WHERE id=$1 AND enabled`, [id]);
+    if (!unit) throw new NotFoundException("部门不存在或已停用");
+    const selectedIds: string[] = [unit.approvalUserId,...unit.additionalIds].filter(Boolean);
+    const members: Array<{id:string; label:string; enabled:boolean}> = await this.users.manager.query(`SELECT id,
+      concat_ws(' · ',display_name,NULLIF(employee_no,'')) AS label,enabled
+      FROM users WHERE tenant_id=$1 AND (enabled OR id=ANY($2::uuid[])) ORDER BY display_name,id`, [tenantId,selectedIds]);
+    const options = members.filter(member => member.enabled).map(member => ({ value: member.id, label: member.label }));
+    const byId = new Map(members.map(member => [member.id,member]));
+    const selected = selectedIds.map(value => {
+      const member = byId.get(value);
+      return {value, label: member?.label ?? "人员不可用", invalid: member?.enabled !== true};
+    });
+    const department = Object.fromEntries(["name","level","parentName","pathLabel"]
+      .filter(key => isOrganizationAdministrator(actor) || actor.permissions.includes(`organization:${key}:read`))
+      .map(key => [key,unit[key]]));
+    return {...department,version:unit.version,approvalUserId:unit.approvalUserId,approvalUserIds:selectedIds,selected,options};
   }
 
   async listOrganizationUnits() {

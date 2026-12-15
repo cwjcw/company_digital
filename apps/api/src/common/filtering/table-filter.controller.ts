@@ -151,6 +151,10 @@ export class TableFilterController {
     if (!selected.length) throw new ForbiddenException("当前权限组没有可读字段");
     const run = source.runQuery ?? ((sql: string, values: unknown[]) => this.dataSource.query(sql, values));
     const [{ count }] = await run(`SELECT count(*)::integer count FROM ${source.table} record WHERE ${where}`, params) as Array<{ count: number }>;
+    const capabilities = new Set<string>(source.rowCapabilityKeys ?? []);
+    for (const [key, expression] of Object.entries(source.rowCapabilityExpressions?.(actor,params) ?? {})) {
+      if (capabilities.has(key)) selected.push(`(${expression}) AS "${key}"`);
+    }
     const paged = [...params, pageSize, (page - 1) * pageSize];
     const rows = await run(
       `SELECT ${selected.join(",")} FROM ${source.table} record WHERE ${where} ORDER BY ${orderBy} LIMIT $${paged.length - 1} OFFSET $${paged.length}`,

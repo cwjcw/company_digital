@@ -20,6 +20,7 @@ COPY packages/workflow-sdk/package.json packages/workflow-sdk/package.json
 RUN pnpm install --frozen-lockfile
 
 COPY apps/api apps/api
+COPY automation/wecom_sync/live_snapshot.py automation/wecom_sync/wecom_snapshot.py /app/automation/wecom_sync/
 COPY .agents/skills/extra-logistics-expense-judgment .agents/skills/extra-logistics-expense-judgment
 COPY docskill/异常费用/额外运杂费 docskill/异常费用/额外运杂费
 COPY data-operations/e10 data-operations/e10
@@ -39,7 +40,7 @@ RUN pnpm --filter @kdos/canonical-model --filter @tracker/shared --filter @kdos/
 FROM node:24-bookworm-slim AS runtime
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends python3 python3-tds python3-pkg-resources ca-certificates \
+  && apt-get install -y --no-install-recommends python3 python3-tds python3-pkg-resources python3-requests python3-openpyxl ca-certificates \
   && rm -rf /var/lib/apt/lists/*
 
 ARG KDOS_BUILD_SHA=unknown
@@ -52,6 +53,7 @@ COPY --from=build /app/apps/api/node_modules ./node_modules
 COPY --from=build /app/apps/api/package.json ./package.json
 COPY --from=build /app/apps/api/dist ./dist
 COPY --from=build /app/data-operations/e10 /app/data-operations/e10
+COPY --from=build /app/automation/wecom_sync /app/automation/wecom_sync
 COPY --from=build /app/data-operations/tplus /app/data-operations/tplus
 COPY --from=build /app/data-operations/abnormal-orders /app/data-operations/abnormal-orders
 COPY --from=build /app/data-operations/sales-deliveries /app/data-operations/sales-deliveries

@@ -1,5 +1,5 @@
 import {
-  BadRequestException, Body, ConflictException, Controller, Delete, ForbiddenException, Get, Ip, NotFoundException, Param, Patch, Post, Put, Query, Req,
+  BadRequestException, Body, ConflictException, Controller, Delete, ForbiddenException, Get, Ip, NotFoundException, Param, ParseUUIDPipe, Patch, Post, Put, Query, Req,
   Res, UploadedFile, UseGuards, UseInterceptors
 } from "@nestjs/common";
 import { createHash, randomBytes } from "node:crypto";
@@ -1004,17 +1004,22 @@ export class AdminController {
     return { imported: grouped.size, sourceRows: Math.max(0, sheet.rowCount - 1) };
   }
 
+  private organizationActor(req: UserRequest) {
+    return {tenantId:req.user.tenantId ?? process.env.KDOS_DEFAULT_TENANT_CODE ?? "KAINAN",
+      userId:req.user.sub,permissions:req.user.permissions ?? [],isSystemAdmin:req.user.isSystemAdmin,
+      moduleAdminCodes:req.user.moduleAdminCodes,tableDataScopes:req.user.tableDataScopes};
+  }
+
   @Get("organization-units/:id/approver")
-  approvalOptions(@Param("id") id: string, @Req() req: UserRequest) {
-    requireTableAdministrator(req, "organization");
-    return this.adminQueries.approverOptions(id, req.user.tenantId ?? process.env.KDOS_DEFAULT_TENANT_CODE ?? "KAINAN");
+  approvalOptions(@Param("id", new ParseUUIDPipe()) id: string, @Req() req: UserRequest) {
+    return this.adminQueries.approverOptions(id,this.organizationActor(req));
   }
 
   @Patch("organization-units/:id/approver")
-  setApprover(@Param("id") id: string, @Body() body: {approvalUserId:string|null; expectedVersion:number}, @Req() req: UserRequest) {
-    requireTableAdministrator(req, "organization");
-    return this.adminApplication.setApprover(req.user.tenantId ?? process.env.KDOS_DEFAULT_TENANT_CODE ?? "KAINAN", id, body, {
-      userId:req.user.sub, name:req.user.displayName ?? req.user.username, requestId:req.requestId
+  setApprover(@Param("id", new ParseUUIDPipe()) id: string, @Body() body: {approvalUserId?: string|null; approvalUserIds?: string[]; expectedVersion:number}, @Req() req: UserRequest) {
+    const access = this.organizationActor(req);
+    return this.adminApplication.setApprover(access.tenantId, id, body, {
+      userId:req.user.sub, name:req.user.displayName ?? req.user.username, requestId:req.requestId, access
     });
   }
 
@@ -1034,22 +1039,13 @@ export class AdminController {
     if (body.division !== undefined) patch.division = body.division || null;
     if (body.sortOrder !== undefined) patch.sortOrder = Number(body.sortOrder);
     if (body.enabled !== undefined) patch.enabled = body.enabled;
-    return this.organizationUnits.update(id, patch);
+    return this.adminApplication.updateLocalOrganization(id, patch);
   }
 
   @Delete("organization-units/:id")
   async deleteOrganizationUnit(@Param("id") id: string, @Req() req: UserRequest) {
     this.admin(req);
-    return this.dataSource.transaction(async (manager) => {
-      const all = await manager.find(OrganizationUnit);
-      if (!all.some((unit) => unit.id === id)) throw new BadRequestException("组织单元不存在");
-      const ids = new Set<string>([id]);
-      let changed = true;
-      while (changed) { changed = false; for (const unit of all) if (unit.parentId && ids.has(unit.parentId) && !ids.has(unit.id)) { ids.add(unit.id); changed = true; } }
-      await manager.delete(RoleOrganizationScope, [...ids].map((organizationUnitId) => ({ organizationUnitId })));
-      await manager.delete(OrganizationUnit, [...ids].map((unitId) => ({ id: unitId })));
-      return { deleted: ids.size };
-    });
+    return this.adminApplication.deleteLocalOrganization(id);
   }
 
   @Post("users")

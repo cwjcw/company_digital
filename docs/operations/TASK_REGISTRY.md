@@ -56,7 +56,7 @@
 | 任务 ID | 业务 / 调用入口 | 仓库中发现的触发定义 | 建议唯一归属 | 生产状态 | 后续动作 |
 | --- | --- | --- | --- | --- | --- |
 | FIN-001 | 财务E10客户同步；`automation/finance_customer_sync/main.py` | `kdos-finance-customer-sync.timer` 每天01:00 | n8n | TIMER_ENABLED / RUN_SUCCESS_UNVERIFIED | 优先迁移；138条初始客户保留；只增不覆盖分类 |
-| IAM-001 | 企业微信通讯录；`automation/wecom_sync/main.py sync` | `kdos-wecom-contact-sync.timer` 每天03:00并开机后运行 | n8n | TIMER_ENABLED / RUN_SUCCESS_UNVERIFIED | 先验证备份、停用账号动作和漏跑补偿 |
+| IAM-001 | 企业微信通讯录；`automation/wecom_sync/main.py sync` | `kdos-wecom-contact-sync.timer` 每天北京时间 03:00，Persistent 与开机补偿 | 现状保留 | TIMER_ENABLED / LAST_SUCCESS 2026-11-04 03:00:30 CST / FAILED 2026-12-15 03:00:40 CST | 工号唯一键冲突修复待发布；见组织架构专项 |
 | ERP-001 | E10 staging，来源`e10-main` | `kdos-erp-order-sync@.timer` 每30分钟 | n8n（后续） | TIMER_LAST_SUCCESS 2026-11-18 10:00 CST | 10:00五条流均完成；保留原调度，失败由运行预警覆盖 |
 | ERP-002 | T+凯南 staging，来源`tplus-kainan` | 同一 Timer 模板每30分钟 | n8n（后续） | TIMER_LAST_SUCCESS 2026-11-18 10:00 CST | 10:00五条流均完成；保留原调度，失败由运行预警覆盖 |
 | ERP-003 | T+科加 staging，来源`tplus-kejia`；另有`sync-kejia-orders.sh` | systemd 每30分钟；激活的 n8n `cfxCKnLl0YqRZYDj` 每天01:00 调用复合脚本 | **现状保留（用户认定业务任务不重复）** | TWO_TRIGGERS_KNOWN / TIMER_LAST_SUCCESS 2026-11-18 10:08 CST / N8N_LAST_SUCCESS 2026-11-18 01:00 CST | 10:00定时及10:08补偿运行均成功；技术上共享 staging 采集代码和 flock；n8n 额外执行 `sales-orders-v1` 投影。按用户业务判断不做合并、停用或迁移 |
@@ -704,3 +704,7 @@ V5.1运行记录入口：本节以上带日期的“未启用/拟用”均为当
 沿用 abnormal-ai-worker 与 document-worker。原始附件私有存储，提取完成后领取个人表，十分钟未完成重取并作废旧尝试，旧版本迟到结果不可推进。权限、证据、规则错误停止，任务人核验后重试。仅投影数据送模型。复用已有企业微信事务发件箱，去重键包含根申请、任务、版本、事件和收件人，投递再次核对资格。具名结果仅在本人成功回执后计时，失败保留待送达。销货、独立订单、通讯录的权威入口与频率不变。无新增 Timer、cron、工作流或机器人。
 
 上线核实时核对 deploy SHA、健康、Worker 新鲜心跳、对应 DUE 运行审计与 n8n 执行历史。回滚保留新表、原始附件、审计、审批快照和历史索引，禁止 down 清表或覆盖生产库。代码记录不表示已发布，执行证据见当次交付报告。
+
+### IAM-001 组织架构完整性与手工触发
+
+保留当前用户级 `kdos-wecom-contact-sync.timer`，时区 Asia/Shanghai，无额外定时入口。修复版定时脚本按原路径备份并发起共享 API run，持原 flock 等待结果，手工按钮发起同一 Application run。数据库运行锁覆盖采集和应用，短查询保持可用。状态按 tenant 与 run ID 管理。失败由既有 systemd 日志及运行表登记，启用消息中心“组织架构同步异常”规则后沿用既有 Dispatcher。运行重启后再次触发可重试。回退须一起恢复 API 版本和已版本化的定时脚本，并保留迁移后的数据；生产部署、首次实时同步及自动执行复核仍待正式门禁。

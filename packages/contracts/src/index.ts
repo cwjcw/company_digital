@@ -323,6 +323,17 @@ const fields = (items: Array<[string, string, TablePermissionFieldType?, boolean
   ...auditPermissionFields
 ];
 
+export function organizationLevelLabel(level: number | null | undefined): string {
+  if (level == null) return "未确认";
+  if (level === 0) return "集团根节点";
+  if (level > 99) return `${level}级部门`;
+  const digits = "零一二三四五六七八九";
+  const tens = Math.floor(level / 10);
+  const units = level % 10;
+  const label = tens ? `${tens === 1 ? "" : digits[tens]}十${units ? digits[units] : ""}` : digits[units];
+  return `${label}级部门`;
+}
+
 /** Server-validated field identities used by the per-table permission editor. */
 export const tablePermissionFieldRegistry: Partial<Record<TableResourceCode, TablePermissionFieldDefinition[]>> = {
   [extraLogisticsArchiveResource]: extraLogisticsArchiveFields,
@@ -635,16 +646,17 @@ export const tablePermissionFieldRegistry: Partial<Record<TableResourceCode, Tab
   ]),
   "roles": fields([["name", "角色名称"], ["description", "角色描述"], ["roleGroupId", "角色组", "dictionary"]]),
   "organization": fields([
-    ["name", "部门名称"], ["parentId", "上级部门", "department"],
-    ["pathLabel", "组织路径", "text", false, false, { filterBinding: { kind: "virtual", note: "按组织树拼出的完整路径（只读计算列）" } }],
-    ["wechatDepartmentId", "企业微信部门 ID", "text", false],
-    ["level", "层级", "number", false], ["division", "所属事业部", "text", false],
-    ["leaderUserIds", "部门负责人", "member", false, false, { multiple: true }],
-    ["approverLabel", "权限审批人姓名", "text", false, false, {filterBinding:{kind:"virtual",note:"按在职审批人显示名筛选"}}],
-    ["approvalUserId", "权限审批人", "member", true],
-    ["leaderNames", "部门负责人姓名", "text", false, false, { filterBinding: { kind: "aggregate", note: "由负责人成员姓名聚合拼接，按包含匹配筛选" } }],
-    ["memberCount", "直属在职成员数", "number", false, false, { format: "integer", filterBinding: { kind: "aggregate", note: "按在职成员统计的聚合值（虚拟列）" } }],
-    ["enabled", "状态", "boolean"]
+    ["name", "部门名称", "text", false], ["level", "部门层级", "dictionary", false],
+    ["parentName", "上级部门", "text", false], ["pathLabel", "部门完整路径", "text", false],
+    ["leaderNames", "部门负责人", "text", false, false, { filterBinding: { kind: "aggregate", note: "部门负责人名称" } }],
+    ["approverLabel", "权限审批人", "text", false, false, { filterBinding: { kind: "virtual", note: "权限审批人显示名称及状态" } }],
+    ["memberCount", "直属在职人数", "number", false, false, { format: "integer" }],
+    ["subtreeMemberCount", "含下级部门在职人数", "number", false, false, { format: "integer" }],
+    ["enabled", "部门状态", "boolean", false], ["wechatDepartmentId", "部门 ID", "text", false],
+    ["syncedAt", "最近同步时间", "datetime", false],
+    ["parentId", "上级部门 ID", "department", false], ["division", "所属事业部", "text", false],
+    ["leaderUserIds", "部门负责人员", "member", false, false, { multiple: true }],
+    ["approvalUserId", "首位权限审批人", "member", true]
   ]),
   "contacts": fields([
     ["employeeNo", "工号"], ["name", "姓名"], ["position", "职位"], ["telephone", "电话"],

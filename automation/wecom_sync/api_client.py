@@ -1,7 +1,14 @@
 import json
+import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+
+class ContactSyncHttpError(RuntimeError):
+    def __init__(self, status: int, detail: str):
+        self.status = status
+        super().__init__(f"KDOS API 返回 {status}：{detail}")
 
 
 class ContactSyncApi:
@@ -26,12 +33,31 @@ class ContactSyncApi:
                 return json.loads(response.read().decode("utf-8"))
         except HTTPError as error:
             detail = error.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"KDOS API 返回 {error.code}：{detail}") from error
+            raise ContactSyncHttpError(error.code, detail) from error
         except URLError as error:
             raise RuntimeError(f"无法连接 KDOS API：{error.reason}") from error
 
     def backup_snapshot(self) -> dict:
         return self._request("/integrations/wecom/contacts/snapshot")
+
+    def live_run(self) -> dict | None:
+        try:
+            run = self._request("/integrations/wecom/contacts/runs", method="POST")
+        except ContactSyncHttpError as error:
+            # The timer reads the host checkout before the new API image is deployed.
+            # Keep the previously installed API contract during that release window.
+            if error.status == 404 and "Cannot POST" in str(error):
+                return None
+            raise
+        deadline = time.monotonic() + 25 * 60
+        while time.monotonic() < deadline:
+            result = self._request(f"/integrations/wecom/contacts/runs/{run['id']}")
+            if result["status"] == "SUCCEEDED":
+                return result
+            if result["status"] == "FAILED":
+                raise RuntimeError(f"同步运行 {run['id']} 失败：{result['errorMessage']}")
+            time.sleep(3)
+        raise RuntimeError(f"等待同步运行 {run['id']} 完成超时")
 
     def sync(self, payload: dict, dry_run: bool = False) -> dict:
         suffix = "?dryRun=true" if dry_run else ""

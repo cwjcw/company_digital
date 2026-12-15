@@ -60,7 +60,7 @@ export function ModulePortal({ user, onOpen, onLogout }: {
   const canSee = (module: PortalModule) => module.id === "knowledge"
     ? ["knowledge-pages", "knowledge-spaces"].every(resource => hasSessionResourcePermission(user, resource, "read"))
     : module.id === "finance" ? hasSessionResourcePermission(user,"finance-customer-mappings","create") || ["finance-customer-mappings","finance-e10-lines","finance-e10-monthly","finance-e10-dashboard","finance-e10-changes","finance-e10-movements","finance-e10-movement-departments","finance-e10-movement-customers"].some(r=>hasSessionResourcePermission(user,r,"read"))
-    : module.id !== "system" || user.isSystemAdmin === true || (user.moduleAdminCodes?.length ?? 0) > 0;
+    : module.id !== "system" || user.isSystemAdmin === true || (user.moduleAdminCodes?.length ?? 0) > 0 || hasSessionResourcePermission(user,"organization","read");
   const canSeeRdDuplicates = hasSessionResourcePermission(user, "rd-material-duplicates", "read");
   const orderedModules = (ordering ? draftOrder : moduleOrder).map((id) => portalModules.find((module) => module.id === id)!).filter(Boolean);
   const visibleModules = orderedModules.filter(canSee);

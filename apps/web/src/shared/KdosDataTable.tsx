@@ -358,6 +358,10 @@ export type KdosDataTableProps<RecordType extends DataRecord> = Omit<TableProps<
   editable?: boolean;
   /** Optional view discriminator so different views of one resource keep separate column and page-size preferences. */
   viewKey?: string;
+  /** Default visibility for users without a saved layout; users can reveal these fields. */
+  defaultHiddenFields?: readonly string[];
+  /** Newly released default columns join a saved layout unless the user has already set their visibility. */
+  newDefaultVisibleFields?: readonly string[];
   /** Optional first-open server sort for reports; user-selected table sorting takes precedence. */
   initialSort?: { field: string; order: "asc" | "desc" };
   /** Optional narrower set of columns eligible for advanced filtering; full field metadata still governs display and permissions. */
@@ -466,7 +470,7 @@ function recordKey<RecordType extends DataRecord>(row: RecordType, rowKey: Table
 
 export function KdosDataTable<RecordType extends DataRecord>({
   resource, columns, dataSource, systemFields = true, toolbar, permissionButtonLabel, searchPlaceholder = "搜索当前表格", searchValue, onSearchValueChange, shellClassName, className, density = "compact", editable = false, simple = false, viewKey, exportFilename, exportWorkflow = "STANDARD",
-  advancedFilterFields, initialSort,
+  advancedFilterFields, initialSort, defaultHiddenFields, newDefaultVisibleFields,
   filterFields, onFilterGroupChange, printContext, quickSearch = true, advancedFilterSection, contextFilterGroup, selectable, selectionActions, toolbarActions, deleteAction, rowActions, onRecordDoubleClick,
   internalVerticalScroll = false,
   pagination, scroll, serverData, ...tableProps
@@ -728,7 +732,12 @@ export function KdosDataTable<RecordType extends DataRecord>({
     const isRdBomSummary = resource === "rd-order-bom-report" && ["rd-bom-orders", "rd-bom-divisions"].includes(viewKey ?? "");
     const visible = savedVisible
       ? [...new Set(savedVisible.filter((key) => allowed.has(key)))]
-      : [...allowed].filter((key) => !isRdBomSummary || !rdBomSummaryDefaultHiddenFields.has(key));
+      : [...allowed].filter((key) => (!isRdBomSummary || !rdBomSummaryDefaultHiddenFields.has(key)) && !defaultHiddenFields?.includes(key));
+    if (savedVisible) {
+      for (const key of newDefaultVisibleFields ?? []) {
+        if (allowed.has(key) && !savedOrdered.includes(key) && !visible.includes(key)) visible.push(key);
+      }
+    }
     if (resource === "mps-process-reports" && viewKey === "PENDING" && savedVisible) {
       /*
        * Older layouts were saved while these derived fields were unavailable to the field selector.
@@ -769,7 +778,7 @@ export function KdosDataTable<RecordType extends DataRecord>({
     setPinnedKeys(pinned);
     appliedPreferenceIdentity.current = preferenceIdentity;
     setPreferenceDirty(false); setLoadedPreferenceIdentity(preferenceIdentity);
-  }, [simple, displayPreference.isLoading, displayPreference.isError, displayPreference.dataUpdatedAt, displayPreference.data, availableFieldSignature, preferenceIdentity, preferenceDirty, resource, viewKey]);
+  }, [simple, displayPreference.isLoading, displayPreference.isError, displayPreference.dataUpdatedAt, displayPreference.data, availableFieldSignature, preferenceIdentity, preferenceDirty, resource, viewKey, defaultHiddenFields, newDefaultVisibleFields]);
   useEffect(() => { setPreferenceDirty(false); }, [preferenceIdentity]);
   const startColumnResize = useCallback<KdosResizeStart>((event, key, width, minWidth) => {
     event.preventDefault();
@@ -826,7 +835,7 @@ export function KdosDataTable<RecordType extends DataRecord>({
       await saveTablePreference(resource, viewKey, "DISPLAY", null);
       queryClient.setQueryData(displayPreferenceKey, { config: null });
       if (appliedPreferenceIdentity.current !== preferenceIdentity) return;
-      setVisibleKeys([...availableFieldKeys]); setOrderedKeys([...availableFieldKeys]); setColumnWidths({}); columnWidthsRef.current = {}; setPinnedKeys([]);
+      setVisibleKeys(availableFieldKeys.filter(key => !defaultHiddenFields?.includes(key))); setOrderedKeys([...availableFieldKeys]); setColumnWidths({}); columnWidthsRef.current = {}; setPinnedKeys([]);
       setPreferenceDirty(false); tableMessage.success?.("已恢复默认字段设置");
     } catch (error) { setPreferenceDirty(true); tableMessage.error?.(error instanceof Error ? `恢复默认失败：${error.message}` : "恢复默认失败，请稍后重试"); }
     finally { setPreferenceSaving(false); }

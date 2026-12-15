@@ -54,6 +54,14 @@ def run_sync(dry_run: bool, source: Path | None) -> dict:
             raise RuntimeError("已有通讯录同步任务正在运行") from error
         api = ContactSyncApi(API_BASE_URL, CREDENTIAL_FILE)
         backup_target, removed = backup_local_state(api, BACKUP_DIR, BACKUP_RETENTION_DAYS)
+        if not dry_run and not source:
+            result = api.live_run()
+            if result is not None:
+                manifest = {"result": result, "removedExpiredBackups": removed, "source": "wecom"}
+                result_file = backup_target / "result.json"
+                result_file.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+                result_file.chmod(0o600)
+                return manifest
         if source:
             if not dry_run:
                 raise RuntimeError("历史 Excel 只允许用于 --dry-run，正式同步必须实时读取企业微信")

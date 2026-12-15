@@ -1,9 +1,11 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { DataSource, Repository } from "typeorm";
-import { AdministratorGrant, AuditLog, Permission, Role, RoleGroup, RoleOrganizationScope, User, UserRole } from "../../entities";
+import { AdministratorGrant, AuditLog, OrganizationUnit, Permission, Role, RoleGroup, RoleOrganizationScope, User, UserRole } from "../../entities";
 import { DEFAULT_USER_PASSWORD, isPrimaryAdminUsername } from "../../user-defaults";
 import bcrypt from "bcryptjs";
+import type { TableFilterActor } from "../../common/filtering/table-filter.registry";
+import { isOrganizationAdministrator, requireOrganizationApproverScope } from "../organization-directory/organization-governance.access";
 
 type PermissionInput = Partial<Permission> & { resource?: string };
 type RoleInput = {
@@ -48,27 +50,85 @@ export class AdminApplicationService {
     });
   }
 
-  async setApprover(tenantId:string,id:string,body:{approvalUserId:string|null;expectedVersion:number},actor:AdminActor) {
-    const uuid=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
-    if(!uuid.test(id)||!body||!Number.isSafeInteger(body.expectedVersion)||
-       (body.approvalUserId!==null&&!uuid.test(body.approvalUserId))||
-       Object.keys(body).some(k=>!["approvalUserId","expectedVersion"].includes(k))) throw new BadRequestException("权限审批人或组织版本无效");
-    return this.dataSource.transaction(async m=>{
-      await m.query("SELECT set_config('app.tenant_id',$1,true)",[tenantId]);
-      const [admin]=await m.query(`SELECT u.id FROM users u JOIN administrator_grants g ON g.tenant_id=u.tenant_id AND g.user_id=u.id
-        WHERE u.enabled AND u.tenant_id=$1 AND u.id=$2::uuid AND (g.system_admin OR g.module_codes ? 'system')`,[tenantId,actor.userId]);
-      if(!admin)throw new ForbiddenException("仅组织架构管理员可配置权限审批人");
-      const [unit]=await m.query('SELECT version,approval_user_id FROM organization_units WHERE id=$1 AND enabled FOR UPDATE',[id]);
-      if(!unit||unit.version!==body.expectedVersion)throw new ConflictException("部门已停用或版本已变化，请刷新");
-      if(body.approvalUserId&&!(await m.query("SELECT id FROM users WHERE id=$1 AND tenant_id=$2 AND enabled FOR SHARE",[body.approvalUserId,tenantId])).length)
-        throw new BadRequestException("审批人不存在、已停用或不属于当前租户");
-      if(unit.approval_user_id===body.approvalUserId)return {version:unit.version};
-      const [after]=await m.query(`WITH changed AS (UPDATE organization_units SET approval_user_id=$2,version=version+1,updated_by=$3,updated_at=now()
-        WHERE id=$1 RETURNING version,approval_user_id) SELECT * FROM changed`,[id,body.approvalUserId,admin.id]);
+  async updateLocalOrganization(id: string, patch: Partial<OrganizationUnit>) {
+    return this.dataSource.transaction(async manager => {
+      const unit = await manager.findOne(OrganizationUnit, {where:{id},lock:{mode:"pessimistic_write"}});
+      if (unit?.wechatDepartmentId) throw new ForbiddenException("企业微信托管部门的组织属性为只读");
+      return manager.update(OrganizationUnit,id,patch);
+    });
+  }
+
+  async deleteLocalOrganization(id: string) {
+    return this.dataSource.transaction(async manager => {
+      const units = await manager.find(OrganizationUnit, {lock:{mode:"pessimistic_write"}});
+      if (!units.some(unit => unit.id === id)) throw new BadRequestException("组织单元不存在");
+      const children = new Map<string,string[]>();
+      for (const unit of units) {
+        if (!unit.parentId) continue;
+        const siblings = children.get(unit.parentId) ?? [];
+        siblings.push(unit.id);
+        children.set(unit.parentId,siblings);
+      }
+      const ids = new Set([id]);
+      for (const unitId of ids) {
+        for (const child of children.get(unitId) ?? []) ids.add(child);
+      }
+      if (units.some(unit => ids.has(unit.id) && unit.wechatDepartmentId)) {
+        throw new ForbiddenException("企业微信托管部门须保留历史关系");
+      }
+      await manager.delete(RoleOrganizationScope,[...ids].map(organizationUnitId => ({organizationUnitId})));
+      await manager.delete(OrganizationUnit,[...ids]);
+      return {deleted:ids.size};
+    });
+  }
+
+  async setApprover(tenantId: string, id: string, body: {
+    approvalUserId?: string | null; approvalUserIds?: string[]; expectedVersion: number
+  }, actor: AdminActor & {access?: TableFilterActor}) {
+    const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+    const legacy = body && Object.hasOwn(body, "approvalUserId");
+    const submitted = legacy ? (body.approvalUserId === null ? [] : [body.approvalUserId]) : body?.approvalUserIds;
+    if (!uuid.test(id) || !body || !Number.isSafeInteger(body.expectedVersion) ||
+        (legacy && Object.hasOwn(body, "approvalUserIds")) ||
+        !Array.isArray(submitted) || submitted.some(value => typeof value !== "string" || !uuid.test(value)) ||
+        Object.keys(body).some(key => !["approvalUserId", "approvalUserIds", "expectedVersion"].includes(key))) {
+      throw new BadRequestException("权限审批人或组织版本无效");
+    }
+    const requested = submitted.map(value => (value as string).toLowerCase());
+    if (new Set(requested).size !== requested.length) throw new BadRequestException("审批人不可重复");
+    return this.dataSource.transaction(async m => {
+      await m.query("SELECT set_config('app.tenant_id',$1,true)", [tenantId]);
+      const [admin] = await m.query(`SELECT u.id FROM users u JOIN administrator_grants g ON g.tenant_id=u.tenant_id AND g.user_id=u.id
+        WHERE u.enabled AND u.tenant_id=$1 AND u.id=$2::uuid AND (g.system_admin OR g.module_codes ? 'system')`, [tenantId, actor.userId]);
+      if (!admin && (!actor.access || isOrganizationAdministrator(actor.access))) {
+        throw new ForbiddenException("当前用户无权限编辑组织架构审批人");
+      }
+      const [unit] = await m.query(`SELECT version,approval_user_id,additional_approval_user_ids
+        FROM organization_units WHERE id=$1 AND enabled FOR UPDATE`, [id]);
+      if (actor.access) await requireOrganizationApproverScope(m,actor.access,id);
+      if (!unit || unit.version !== body.expectedVersion) throw new ConflictException("部门已停用或版本已变化，请刷新");
+      const previous: string[] = [unit.approval_user_id, ...unit.additional_approval_user_ids].filter(Boolean);
+      const ordered = legacy && requested.length && previous.length > 1
+        ? [...requested, ...previous.slice(1).filter(value => !requested.includes(value))]
+        : requested;
+      const primary = legacy ? requested[0] ?? null : ordered[0] ?? null;
+      const additional = primary ? ordered.slice(1).sort() : ordered.sort();
+      if (primary === unit.approval_user_id && JSON.stringify(additional) === JSON.stringify(unit.additional_approval_user_ids)) return {version: unit.version};
+
+      const validate = [...new Set([...ordered.filter(value => !previous.includes(value)),
+        ...(primary && primary !== unit.approval_user_id ? [primary] : [])])];
+      if (validate.length && (await m.query("SELECT id FROM users WHERE id=ANY($1::uuid[]) AND tenant_id=$2 AND enabled FOR SHARE", [validate,tenantId])).length !== validate.length) {
+        throw new BadRequestException("新增或设为首位的审批人必须是当前租户的有效在职人员");
+      }
+      const [after] = await m.query(`WITH changed AS (UPDATE organization_units
+        SET approval_user_id=$2,additional_approval_user_ids=$3,version=version+1,updated_by=$4,updated_at=now()
+        WHERE id=$1 RETURNING version,approval_user_id,additional_approval_user_ids) SELECT * FROM changed`, [id,primary,additional,actor.userId]);
+      const changedFields = ["approval_user_id", "additional_approval_user_ids"].filter(key => JSON.stringify(unit[key]) !== JSON.stringify(after[key]));
+      const fieldsOf = (row: Record<string, unknown>) => Object.fromEntries(changedFields.map(key => [key,row[key]]));
       await m.query(`INSERT INTO audit_logs(tenant_id,actor_id,actor_name,resource,record_id,action,before_json,after_json,request_id,source,created_by,updated_by)
         VALUES($1,$2::uuid,$3,'organization',$4,'organization.approver.changed',$5::jsonb,$6::jsonb,$7,'web',$2::uuid,$2::text)`,
-        [tenantId,admin.id,actor.name,id,JSON.stringify(unit),JSON.stringify(after),actor.requestId]);
-      return {version:after.version};
+        [tenantId,actor.userId,actor.name,id,JSON.stringify(fieldsOf(unit)),JSON.stringify(fieldsOf(after)),actor.requestId]);
+      return {version: after.version};
     });
   }
 

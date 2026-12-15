@@ -189,6 +189,10 @@ function Shell({ logout }: { logout: () => void }) {
   useEffect(() => { if (liveSession.data) localStorage.setItem("sessionUser", JSON.stringify(liveSession.data)); }, [liveSession.data]);
   const isSystemAdmin = user.isSystemAdmin === true;
   const isAnyAdministrator = isSystemAdmin || (user.moduleAdminCodes?.length ?? 0) > 0;
+  const canReadOrganization = isSystemAdmin || isTableResourceModuleAdmin("organization",user.moduleAdminCodes) ||
+    hasSessionResourcePermission(user,"organization","read");
+  const canAccessSystemPage = (location.pathname === "/organization" && canReadOrganization) ||
+    (isAnyAdministrator && ["/administrators","/system/notifications"].includes(location.pathname));
   const systemPaths = ["/master-data", "/data-operations", "/organization", "/audit", "/admin", "/users", "/administrators", "/contacts", "/api-keys", "/system/notifications"];
   const permissionResourceCode = location.pathname.startsWith("/permissions/") ? decodeURIComponent(location.pathname.slice("/permissions/".length)) : undefined;
   const permissionResource = tableResourceRegistry.find((resource) => resource.code === permissionResourceCode);
@@ -197,8 +201,11 @@ function Shell({ logout }: { logout: () => void }) {
   const canReadRdDuplicates = hasSessionResourcePermission(user, "rd-material-duplicates", "read");
   const canReadPlm = hasSessionResourcePermission(user, "rd-plm-project-progress", "read");
   const canReadRdOrderBom = hasSessionResourcePermission(user, "rd-order-bom-report", "read");
-  if (location.pathname === "/") return <ModulePortal user={user} onOpen={(module) => navigate(module.id === "system" && !isSystemAdmin ? "/administrators" : module.path)} onLogout={logout} />;
-  if (systemPaths.includes(location.pathname) && !isSystemAdmin && !(["/administrators", "/system/notifications"].includes(location.pathname) && isAnyAdministrator)) return <Navigate to="/" replace />;
+  if (location.pathname === "/") return <ModulePortal user={user} onOpen={(module) => {
+    if (module.id !== "system" || isSystemAdmin) navigate(module.path);
+    else navigate(canReadOrganization ? "/organization" : "/administrators");
+  }} onLogout={logout} />;
+  if (systemPaths.includes(location.pathname) && !isSystemAdmin && !canAccessSystemPage) return <Navigate to="/" replace />;
   if (location.pathname.startsWith("/permissions/") && !canManagePermissionResource) return <Navigate to="/" replace />;
   if (location.pathname === "/master-plan-order-progress" && !hasSessionResourcePermission(user, "mps-order-progress-dashboard", "read")) return <Navigate to="/" replace />;
   if (["/master-plan-dashboard", "/master-plan-gaps", "/master-plan-reports"].includes(location.pathname) && !hasSessionResourcePermission(user, "mps-overview-dashboard", "read")) return <Navigate to="/" replace />;
@@ -319,7 +326,7 @@ function Shell({ logout }: { logout: () => void }) {
       ] },
       { key: "system-governance", label: "系统治理", children: [
         { key: "/system/notifications", icon: <NotificationOutlined />, label: "消息中心" },
-        { key: "/organization", icon: <ApartmentOutlined />, label: "组织架构表" },
+        { key: "/organization", icon: <ApartmentOutlined />, label: "组织架构" },
         { key: "/audit", icon: <AuditOutlined />, label: "审计日志" }
       ] },
       { key: "system-accounts", label: "账户与接口", children: [
@@ -328,7 +335,13 @@ function Shell({ logout }: { logout: () => void }) {
         { key: "/contacts", icon: <ContactsOutlined />, label: "通讯录" },
         { key: "/api-keys", icon: <ApiOutlined />, label: "API Key" }
       ] }
-    ] : [{ key: "/administrators", icon: <SafetyCertificateOutlined />, label: "管理员" }, { key: "/system/notifications", icon: <NotificationOutlined />, label: "消息中心" }] }],
+    ] : [
+      ...(isAnyAdministrator ? [{ key: "/administrators", icon: <SafetyCertificateOutlined />, label: "管理员" }] : []),
+      ...(canReadOrganization ? [{ key: "system-governance", label: "系统治理", children: [
+        ...(isAnyAdministrator ? [{ key: "/system/notifications", icon: <NotificationOutlined />, label: "消息中心" }] : []),
+        { key: "/organization", icon: <ApartmentOutlined />, label: "组织架构" }
+      ] }] : [{ key: "/system/notifications", icon: <NotificationOutlined />, label: "消息中心" }])
+    ] }],
     profile: [{ key: "profile-root", label: "个人中心", children: [
       { key: "/profile", icon: <UserOutlined />, label: "账户资料与安全" }
     ] }]
@@ -365,7 +378,7 @@ function Shell({ logout }: { logout: () => void }) {
       [reportPath]: "研发进度",
       "/hr/workforce-planning": "人力资源规划", "/hr/recruitment": "招聘与配置", "/hr/training": "培训与开发",
       "/hr/performance": "绩效管理", "/hr/compensation": "薪酬福利管理", "/hr/employee-relations/departure-check": "离职人员检查",
-      "/organization": "组织架构表", "/audit": "审计日志", "/admin": "用户与角色", "/users": "用户与角色", "/administrators": "管理员", "/contacts": "通讯录",
+      "/organization": "组织架构", "/audit": "审计日志", "/admin": "用户与角色", "/users": "用户与角色", "/administrators": "管理员", "/contacts": "通讯录",
       "/api-keys": "API Key", "/system/notifications": "消息中心", "/profile": "个人中心"
     } as Record<string, string>)[location.pathname] ?? activeModule.title;
   return <Layout className={`app-shell${sideCollapsed ? " sidebar-is-collapsed" : ""}${moduleId === "knowledge" ? " knowledge-shell" : ""}${moduleId === "finance" ? " finance-shell" : ""}`}>

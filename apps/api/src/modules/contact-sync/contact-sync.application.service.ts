@@ -1,7 +1,8 @@
-import { BadRequestException, Injectable } from "@nestjs/common";
+import { BadRequestException, ConflictException, Injectable } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import bcrypt from "bcryptjs";
 import { createHash, randomBytes } from "node:crypto";
+import { v7 as uuidv7 } from "uuid";
 import { DataSource, In, Repository } from "typeorm";
 import { ApiKey, AuditLog, Contact, OrganizationUnit, RefreshToken, Role, User, UserRole } from "../../entities";
 import { currentModificationActor, currentModificationActorId } from "../../modification-audit";
@@ -9,7 +10,7 @@ import { DEFAULT_USER_PASSWORD, isPrimaryAdminUsername } from "../../user-defaul
 import { normalizeOrganizationDisplayName, normalizeOrganizationPath } from "./contact-sync.normalization";
 import type { WecomContactSnapshot, WecomDepartmentSnapshot, WecomSyncPayload } from "./contact-sync.types";
 
-type SyncActor = { userId: string | null; name: string; requestId: string; source: "web" | "api" | "import" };
+export type SyncActor = { tenantId?: string; userId: string | null; name: string; requestId: string; source: "web" | "api" | "import" };
 
 const pathKey = (path: string[]) => path.map((part) => part.trim()).filter(Boolean).join("\u001f");
 const sameJson = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
@@ -27,9 +28,9 @@ export class ContactSyncApplicationService {
     @InjectRepository(UserRole) private readonly userRoles: Repository<UserRole>
   ) {}
 
-  async snapshot() {
+  async snapshot(tenantId = process.env.KDOS_DEFAULT_TENANT_CODE ?? "KAINAN") {
     const [users, contacts, organizations] = await Promise.all([
-      this.users.find({ order: { username: "ASC" } }),
+      this.users.find({ where: {tenantId}, order: { username: "ASC" } }),
       this.contacts.find({ order: { wechatUserId: "ASC" } }),
       this.organizations.find({ order: { level: "ASC", sortOrder: "ASC", name: "ASC" } })
     ]);
@@ -43,6 +44,7 @@ export class ContactSyncApplicationService {
 
   private async normalize(payload: WecomSyncPayload) {
     if (!payload || !Array.isArray(payload.departments) || !Array.isArray(payload.contacts)) throw new BadRequestException("企业微信同步快照格式无效");
+    const verified = payload.verifiedCoverage === true;
     const departments = payload.departments
       .map((entry, index) => {
         const path = normalizeOrganizationPath(entry.path ?? []);
@@ -52,14 +54,31 @@ export class ContactSyncApplicationService {
           path, sortOrder: Number(entry.sortOrder ?? index)
         };
       })
-      .filter((entry) => entry.externalId && entry.name && entry.path.length && !ignoredPath(entry.path));
+      .filter((entry) => entry.externalId && entry.name && entry.path.length && (verified || !ignoredPath(entry.path)));
     const departmentIds = new Set(departments.map((entry) => entry.externalId));
-    if (!departments.length && (await this.organizations.count()) > 0) {
-      throw new BadRequestException("企业微信快照未包含组织架构，为保护现有组织关系，本次通讯录同步已终止");
+    if (!departments.length || departmentIds.size !== departments.length) {
+      throw new BadRequestException("企业微信快照未包含组织架构或含重复 ID，本次同步已终止");
     }
     for (const department of departments) {
       if (department.parentExternalId && !departmentIds.has(department.parentExternalId)) {
         throw new BadRequestException(`企业微信组织快照缺少上级部门（${department.externalId}），为保护组织关系，本次同步已终止`);
+      }
+    }
+    if (verified) {
+      const byId = new Map(departments.map(department => [department.externalId, department]));
+      for (const department of departments) {
+        const names: string[] = [];
+        const seen = new Set<string>();
+        let cursor: WecomDepartmentSnapshot | undefined = department;
+        while (cursor) {
+          if (seen.has(cursor.externalId) || (!cursor.parentExternalId && cursor.externalId !== "1")) {
+            throw new BadRequestException("企业微信部门层级存在循环或无法追溯到集团根节点");
+          }
+          seen.add(cursor.externalId);
+          names.unshift(cursor.name);
+          cursor = cursor.parentExternalId ? byId.get(cursor.parentExternalId) : undefined;
+        }
+        if (!sameJson(names, department.path)) throw new BadRequestException("企业微信部门层级与路径不一致");
       }
     }
     const contacts = payload.contacts.map((entry) => ({
@@ -74,16 +93,21 @@ export class ContactSyncApplicationService {
       departmentPaths: [...new Map((entry.departmentPaths ?? []).map((path) => {
         const normalized = normalizeOrganizationPath(path);
         return [pathKey(normalized), normalized] as const;
-      })).values()].filter((path) => path.length && !ignoredPath(path)),
+      })).values()].filter((path) => path.length && (verified || !ignoredPath(path))),
+      departmentExternalIds: [...new Set(entry.departmentExternalIds ?? [])].sort(),
       enabled: Boolean(entry.enabled)
     })).filter((entry) => entry.wechatUserId && entry.name && entry.departmentPaths.length);
+    if (verified && (!contacts.length || contacts.length !== payload.contacts.length || contacts.some(entry =>
+      typeof entry.employed !== "boolean" || !entry.departmentExternalIds.length || entry.departmentExternalIds.some(id => !departmentIds.has(id))))) {
+      throw new BadRequestException("企业微信人员快照缺少有效部门归属");
+    }
     const duplicate = contacts.find((entry, index) => contacts.findIndex((candidate) => candidate.wechatUserId === entry.wechatUserId) !== index);
-    if (duplicate) throw new BadRequestException(`企业微信快照包含重复成员：${duplicate.wechatUserId}`);
+    if (duplicate) throw new BadRequestException("企业微信快照包含重复成员");
     return { departments, contacts };
   }
 
-  private async preview(departments: WecomDepartmentSnapshot[], contacts: WecomContactSnapshot[]) {
-    const [localUsers, localContacts, localOrganizations] = await Promise.all([this.users.find(), this.contacts.find(), this.organizations.find()]);
+  private async preview(departments: WecomDepartmentSnapshot[], contacts: WecomContactSnapshot[], tenantId: string) {
+    const [localUsers, localContacts, localOrganizations] = await Promise.all([this.users.find({where:{tenantId}}), this.contacts.find(), this.organizations.find()]);
     const incomingIds = new Set(contacts.map((entry) => entry.wechatUserId));
     const incomingEmployeeNos = new Set(contacts.map((entry) => entry.employeeNo).filter(Boolean));
     const matchedUsers = localUsers.filter((user) => incomingIds.has(user.wechatUserId ?? "") || incomingEmployeeNos.has(user.employeeNo) || incomingEmployeeNos.has(user.username));
@@ -96,6 +120,11 @@ export class ContactSyncApplicationService {
     };
     const desiredDepartmentIds = new Set(departments.map((entry) => entry.externalId));
     const desiredPaths = new Set(departments.map((entry) => pathKey(entry.path)));
+    const retainedById = localOrganizations.filter(entry => entry.enabled && entry.wechatDepartmentId && !desiredDepartmentIds.has(entry.wechatDepartmentId));
+    const previousCount = localOrganizations.filter(entry => entry.enabled && entry.wechatDepartmentId).length;
+    if (retainedById.length > Math.max(2, previousCount * 0.1)) {
+      throw new BadRequestException("企业微信可见部门异常减少，为保护现有组织关系，本次同步已终止");
+    }
     const identityConflicts = departments.flatMap((entry) => {
       const samePath = localOrganizations.find((local) => organizationPath(local) === pathKey(entry.path));
       return samePath?.wechatDepartmentId && samePath.wechatDepartmentId !== entry.externalId
@@ -119,13 +148,15 @@ export class ContactSyncApplicationService {
     };
   }
 
-  async sync(payload: WecomSyncPayload, actor: SyncActor, dryRun = false) {
+  async sync(payload: WecomSyncPayload, actor: SyncActor, dryRun = false, runId?: string) {
+    const tenant = actor.tenantId ?? process.env.KDOS_DEFAULT_TENANT_CODE ?? "KAINAN";
     const normalized = await this.normalize(payload);
-    const preview = await this.preview(normalized.departments, normalized.contacts);
+    if (!dryRun && payload.verifiedCoverage !== true) throw new BadRequestException("正式同步需要已核验的企业微信快照");
+    const preview = await this.preview(normalized.departments, normalized.contacts, tenant);
     if (preview.organizationIdentityConflicts.length) {
       await this.dataSource.transaction(async manager => {
         await manager.save(AuditLog, {
-          actorId: actor.userId, actorName: actor.name, resource: "contacts", recordId: null,
+          tenantId: tenant, actorId: actor.userId, actorName: actor.name, resource: "contacts", recordId: null,
           action: "wecom.organization.sync_identity_conflict", beforeJson: null,
           afterJson: { conflictCount: preview.organizationIdentityConflicts.length, conflicts: preview.organizationIdentityConflicts },
           requestId: actor.requestId, source: actor.source
@@ -138,6 +169,13 @@ export class ContactSyncApplicationService {
     }
     if (dryRun) return { dryRun: true, ...preview };
     return this.dataSource.transaction(async (manager) => {
+      const [lock] = await manager.query("SELECT pg_try_advisory_xact_lock(1279992391, 2) AS acquired");
+      if (!lock.acquired) throw new ConflictException("已有企业微信通讯录写入正在进行");
+      await manager.query("SELECT set_config('app.tenant_id',$1,true)", [tenant]);
+      if (runId && !(await manager.query(`SELECT id FROM wecom_organization_sync_runs
+        WHERE id=$1 AND tenant_id=$2 AND status='RUNNING' FOR UPDATE`, [runId,tenant])).length) {
+        throw new ConflictException("同步运行已中断");
+      }
       const existingOrganizations = await manager.find(OrganizationUnit, { lock: {mode:"pessimistic_write"}, order: { level: "ASC", sortOrder: "ASC" } });
       const existingByExternalId = new Map(existingOrganizations.filter((entry) => entry.wechatDepartmentId).map((entry) => [entry.wechatDepartmentId!, entry]));
       const existingUnmanagedByPath = new Map<string, OrganizationUnit>();
@@ -152,18 +190,20 @@ export class ContactSyncApplicationService {
         if (!unit.wechatDepartmentId) existingUnmanagedByPath.set(path, unit);
       }
       const desiredByExternalId = new Map<string, OrganizationUnit>();
-      let organizationAdds = 0; let organizationUpdates = 0;
+      let organizationAdds = 0;
+      const topologyUpdated = new Set<string>();
       for (const department of [...normalized.departments].sort((left, right) => left.path.length - right.path.length || left.sortOrder - right.sortOrder)) {
         const parent = department.parentExternalId ? desiredByExternalId.get(department.parentExternalId) : undefined;
+        const division = department.path.find(part => part.includes("事业部")) ?? null;
         let unit = existingByExternalId.get(department.externalId) ?? existingUnmanagedByPath.get(pathKey(department.path));
         if (!unit) {
-          unit = manager.create(OrganizationUnit, { wechatDepartmentId: department.externalId, name: department.name, level: department.path.length, parentId: parent?.id ?? null, division: department.path.find((part) => part.includes("事业部")) ?? null, sortOrder: department.sortOrder, enabled: true });
+          unit = manager.create(OrganizationUnit, { id: uuidv7(), wechatDepartmentId: department.externalId, name: department.name, level: department.path.length, parentId: parent?.id ?? null, division, sortOrder: department.sortOrder, enabled: true });
           organizationAdds++;
         } else {
-          const changed = unit.wechatDepartmentId !== department.externalId || unit.name !== department.name || unit.parentId !== (parent?.id ?? null) || unit.level !== department.path.length || unit.sortOrder !== department.sortOrder || !unit.enabled;
+          const changed = unit.wechatDepartmentId !== department.externalId || unit.name !== department.name || unit.parentId !== (parent?.id ?? null) || unit.level !== department.path.length || unit.division !== division || unit.sortOrder !== department.sortOrder || !unit.enabled;
           unit.wechatDepartmentId = department.externalId; unit.name = department.name; unit.parentId = parent?.id ?? null;
-          unit.level = department.path.length; unit.division = department.path.find((part) => part.includes("事业部")) ?? null; unit.sortOrder = department.sortOrder; unit.enabled = true;
-          if (changed) organizationUpdates++;
+          unit.level = department.path.length; unit.division = division; unit.sortOrder = department.sortOrder; unit.enabled = true;
+          if (changed) topologyUpdated.add(department.externalId);
         }
         unit = await manager.save(unit);
         desiredByExternalId.set(department.externalId, unit);
@@ -179,34 +219,71 @@ export class ContactSyncApplicationService {
         manager.find(Contact), manager.find(User), manager.findOneBy(Role, { name: "白板" })
       ]);
       const contactByWechatId = new Map(localContacts.map((entry) => [entry.wechatUserId, entry]));
-      const userByWechatId = new Map(localUsers.filter((entry) => entry.wechatUserId).map((entry) => [entry.wechatUserId!, entry]));
+      const userByWechatId = new Map(localUsers.filter((entry) => entry.tenantId === tenant && entry.wechatUserId).map((entry) => [entry.wechatUserId!, entry]));
       const userByEmployeeNo = new Map(localUsers.filter((entry) => entry.employeeNo).map((entry) => [entry.employeeNo!, entry]));
       const userByUsername = new Map(localUsers.map((entry) => [entry.username, entry]));
-      const incomingIds = new Set(normalized.contacts.map((entry) => entry.wechatUserId));
-      const incomingEmployeeNos = new Set(normalized.contacts.map((entry) => entry.employeeNo).filter(Boolean));
-      let contactAdds = 0; let contactUpdates = 0; let userAdds = 0; let userUpdates = 0;
+      const disabledUserIds: string[] = [];
+      const reservedEmployeeNos = new Set(normalized.contacts.flatMap(entry => entry.employeeNo ? [entry.employeeNo] : []));
+      const duplicateEmployeeNos = new Set<string>();
+      const seenEmployeeNos = new Set<string>();
+      for (const incoming of normalized.contacts) {
+        const number = incoming.employeeNo;
+        if (number && seenEmployeeNos.has(number)) duplicateEmployeeNos.add(number);
+        if (number) seenEmployeeNos.add(number);
+      }
+      let contactAdds = 0; let contactUpdates = 0; let userAdds = 0; let userUpdates = 0; let employeeNumberConflicts = 0;
       for (const incoming of normalized.contacts) {
         let contact = contactByWechatId.get(incoming.wechatUserId);
         if (!contact) { contact = manager.create(Contact, { wechatUserId: incoming.wechatUserId }); contactAdds++; }
         else if (!sameJson([contact.employeeNo, contact.name, contact.position, contact.telephone, contact.directLeaders, contact.departmentPaths, contact.enabled], [incoming.employeeNo, incoming.name, incoming.position, incoming.telephone, incoming.directLeaders, incoming.departmentPaths, incoming.enabled])) contactUpdates++;
         Object.assign(contact, { employeeNo: incoming.employeeNo, name: incoming.name, position: incoming.position, telephone: incoming.telephone, directLeaders: incoming.directLeaders, departmentPaths: incoming.departmentPaths, enabled: incoming.enabled });
         await manager.save(contact);
+        // Materialize the previously omitted directory branches without provisioning
+        // new login identities outside the historical account-management scope.
+        if (incoming.departmentPaths.every(ignoredPath)) continue;
 
-        let user = userByWechatId.get(incoming.wechatUserId) ?? (incoming.employeeNo ? userByEmployeeNo.get(incoming.employeeNo) ?? userByUsername.get(incoming.employeeNo) : undefined) ?? userByUsername.get(incoming.wechatUserId);
+        const owner = incoming.employeeNo ? userByEmployeeNo.get(incoming.employeeNo) : undefined;
+        const login = userByUsername.get(incoming.employeeNo ?? incoming.wechatUserId);
+        const canLink = (candidate: User | undefined) => candidate && candidate.tenantId === tenant &&
+          !candidate.wechatUserId && !isPrimaryAdminUsername(candidate.username);
+        const ambiguousNumber = Boolean(incoming.employeeNo && duplicateEmployeeNos.has(incoming.employeeNo));
+        const legacyAccount = ambiguousNumber ? undefined : canLink(owner) ? owner : canLink(login) ? login : undefined;
+        let user = userByWechatId.get(incoming.wechatUserId) ?? legacyAccount;
+        // A WeCom binding is an identity, not a reusable attribute of the employee number.
+        // Preserve historic credentials and grants when a number has been reissued.
+        const conflict = ambiguousNumber || Boolean(owner && owner.id !== user?.id);
+        if (conflict) employeeNumberConflicts++;
+        const employeeNo = conflict ? user?.employeeNo ?? null : incoming.employeeNo;
+        const wasNew = !user;
+        const previousEmployeeNo = user?.employeeNo;
         if (!user) {
-          const username = incoming.employeeNo ?? incoming.wechatUserId;
-          if (isPrimaryAdminUsername(username)) continue;
-          user = manager.create(User, { username, displayName: incoming.name, passwordHash: await bcrypt.hash(DEFAULT_USER_PASSWORD, 12), mustChangePassword: true, lastLoginAt: null });
+          const requested = employeeNo ?? incoming.wechatUserId;
+          const username = userByUsername.has(requested) || isPrimaryAdminUsername(requested) ||
+            (!employeeNo && reservedEmployeeNos.has(requested))
+            ? `wecom_${createHash("sha256").update(incoming.wechatUserId).digest("hex").slice(0, 24)}` : requested;
+          user = manager.create(User, { tenantId: tenant, username, displayName: incoming.name,
+            passwordHash: await bcrypt.hash(DEFAULT_USER_PASSWORD, 12), mustChangePassword: true, lastLoginAt: null });
           userAdds++;
-        } else if (!sameJson([user.displayName, user.enabled, user.employeeNo, user.wechatUserId, user.position, user.departmentPaths, user.mobile, user.email, user.alias, user.gender], [incoming.name, incoming.enabled, incoming.employeeNo, incoming.wechatUserId, incoming.position, incoming.departmentPaths, incoming.mobile, incoming.email, incoming.alias, incoming.gender])) userUpdates++;
-        Object.assign(user, { displayName: incoming.name, enabled: incoming.enabled, employeeNo: incoming.employeeNo, wechatUserId: incoming.wechatUserId, position: incoming.position, departmentPaths: incoming.departmentPaths, division: incoming.departmentPaths.flat().find((part) => part.includes("事业部")) ?? null, mobile: incoming.mobile ?? incoming.telephone, email: incoming.email, alias: incoming.alias, gender: incoming.gender });
-        const wasNew = !user.id;
-        user = await manager.save(user);
+        }
+        if (!wasNew && user.enabled && !incoming.enabled) disabledUserIds.push(user.id);
+        const values = { displayName: incoming.name, enabled: incoming.enabled && (wasNew || user.enabled), employeeNo, wechatUserId: incoming.wechatUserId,
+          position: incoming.position, departmentPaths: incoming.departmentPaths,
+          division: incoming.departmentPaths.flat().find((part) => part.includes("事业部")) ?? null,
+          mobile: incoming.mobile ?? incoming.telephone, email: incoming.email, alias: incoming.alias, gender: incoming.gender };
+        const changed = wasNew || Object.entries(values).some(([key, value]) => !sameJson(user![key as keyof User], value));
+        if (changed) {
+          Object.assign(user, values);
+          user = await manager.save(user);
+          if (!wasNew) userUpdates++;
+        }
+        if (previousEmployeeNo && previousEmployeeNo !== employeeNo) userByEmployeeNo.delete(previousEmployeeNo);
+        if (employeeNo) userByEmployeeNo.set(employeeNo, user);
+        userByUsername.set(user.username, user);
+        userByWechatId.set(incoming.wechatUserId, user);
         if (wasNew && whiteboard) await manager.createQueryBuilder().insert().into(UserRole).values({ userId: user.id, roleId: whiteboard.id }).orIgnore().execute();
       }
 
-      const synchronizedUsers = await manager.find(User);
-      const synchronizedUserByWechatId = new Map(synchronizedUsers.filter((user) => user.wechatUserId).map((user) => [user.wechatUserId!, user]));
+      const synchronizedUserByWechatId = userByWechatId;
       let organizationLeaderUpdates = 0;
       for (const [externalId, organization] of desiredByExternalId) {
         const leaderUserIds = normalized.contacts
@@ -221,20 +298,53 @@ export class ContactSyncApplicationService {
           if (!existingById.has(organization.id) && leaderUserIds.length === 1) organization.approvalUserId = leaderUserIds[0]!;
           await manager.save(organization);
           organizationLeaderUpdates += 1;
+          if (existingById.has(organization.id)) topologyUpdated.add(externalId);
         }
       }
 
-      const departedContacts = localContacts.filter((entry) => entry.enabled && !incomingIds.has(entry.wechatUserId));
-      for (const contact of departedContacts) { contact.enabled = false; await manager.save(contact); }
-      const departedUsers = localUsers.filter((user) => user.enabled && !isPrimaryAdminUsername(user.username) && (user.wechatUserId || user.employeeNo) && !incomingIds.has(user.wechatUserId ?? "") && !incomingEmployeeNos.has(user.employeeNo));
-      for (const user of departedUsers) { user.enabled = false; await manager.save(user); }
-      if (departedUsers.length) await manager.update(RefreshToken, { userId: In(departedUsers.map((entry) => entry.id)), revokedAt: null }, { revokedAt: new Date() });
+      // A visible snapshot cannot establish that an omitted person has left the company.
+      // Explicitly disabled source records are still processed and their sessions revoked.
+      if (disabledUserIds.length) await manager.update(RefreshToken, { userId: In(disabledUserIds), revokedAt: null }, { revokedAt: new Date() });
 
-      const result = { dryRun: false, ...preview, organizationAdds, organizationUpdates, organizationLeaderUpdates, organizationDeletes: 0,
-        organizationRetained: obsoleteOrganizations.length,
+      const memberships = normalized.contacts.flatMap(person => (person.departmentExternalIds ?? []).map(externalId => ({
+        department_id: desiredByExternalId.get(externalId)!.id, wechat_user_id: person.wechatUserId, employed: person.employed
+      })));
+      const organizationIds = [...desiredOrganizationIds];
+      const membershipRows = JSON.stringify(memberships);
+      await manager.query(`DELETE FROM wecom_department_memberships current WHERE department_id=ANY($1::uuid[])
+        AND NOT EXISTS (SELECT 1 FROM jsonb_to_recordset($2::jsonb) AS incoming(department_id uuid,wechat_user_id text)
+          WHERE incoming.department_id=current.department_id AND incoming.wechat_user_id=current.wechat_user_id)`, [organizationIds,membershipRows]);
+      await manager.query(`INSERT INTO wecom_department_memberships(department_id,wechat_user_id,employed)
+        SELECT department_id,wechat_user_id,employed FROM jsonb_to_recordset($1::jsonb) AS s(department_id uuid,wechat_user_id text,employed boolean)
+        ON CONFLICT (department_id,wechat_user_id) DO UPDATE SET employed=EXCLUDED.employed
+        WHERE wecom_department_memberships.employed IS DISTINCT FROM EXCLUDED.employed`, [membershipRows]);
+      await manager.query(`WITH RECURSIVE closure AS (
+          SELECT id AS ancestor,id AS child,ARRAY[id] AS seen FROM organization_units WHERE id=ANY($1::uuid[])
+          UNION ALL
+          SELECT closure.ancestor,d.id,closure.seen||d.id FROM closure JOIN organization_units d ON d.parent_id=closure.child
+          WHERE d.enabled AND NOT d.id=ANY(closure.seen)
+        ), direct AS (
+          SELECT department_id,count(*)::integer AS total FROM wecom_department_memberships WHERE employed GROUP BY department_id
+        ), subtree AS (
+          SELECT closure.ancestor, bool_and(closure.child=ANY($1::uuid[])) AS covered,count(DISTINCT m.wechat_user_id)::integer AS total
+          FROM closure LEFT JOIN wecom_department_memberships m ON m.department_id=closure.child AND m.employed GROUP BY closure.ancestor
+        )
+        UPDATE organization_units d SET
+          wecom_synced_at=CASE WHEN d.id=ANY($1::uuid[]) THEN now() ELSE d.wecom_synced_at END,
+          direct_active_count=CASE WHEN d.id=ANY($1::uuid[]) THEN COALESCE(direct.total,0) END,
+          subtree_active_count=CASE WHEN subtree.covered THEN subtree.total END
+        FROM organization_units source LEFT JOIN direct ON direct.department_id=source.id
+        LEFT JOIN subtree ON subtree.ancestor=source.id WHERE d.id=source.id
+          AND (d.id=ANY($1::uuid[]) OR d.direct_active_count IS NOT NULL OR d.subtree_active_count IS NOT NULL)`, [organizationIds]);
+
+      const result = { dryRun: false, ...preview, organizationAdds, organizationUpdates: topologyUpdated.size, organizationLeaderUpdates,
+        organizationDeletes: 0, organizationDisabled: 0, organizationRetained: obsoleteOrganizations.length,
         organizationRetainedDetails: obsoleteOrganizations.map(unit => ({ externalId: unit.wechatDepartmentId, name: unit.name, path: currentPath(unit) })),
-        contactAdds, contactUpdates, contactDepartures: departedContacts.length, userAdds, userUpdates, userDepartures: departedUsers.length };
-      await manager.save(AuditLog, { actorId: actor.userId, actorName: actor.name, resource: "contacts", recordId: null, action: "wecom.full_sync", beforeJson: { localContacts: localContacts.length, localUsers: localUsers.length, localOrganizations: existingOrganizations.length }, afterJson: { ...result, capturedAt: payload.capturedAt, sourceHash: payload.sourceHash }, requestId: actor.requestId, source: actor.source });
+        contactAdds, contactUpdates, contactDepartures: 0, userAdds, userUpdates, userDepartures: disabledUserIds.length,
+        employeeNumberConflicts, memberships: memberships.length, dataIntegrity: "VERIFIED_VISIBLE_SCOPE" };
+      await manager.save(AuditLog, { tenantId: tenant, actorId: actor.userId, actorName: actor.name, resource: "contacts", recordId: null, action: "wecom.full_sync", beforeJson: { localContacts: localContacts.length, localUsers: localUsers.length, localOrganizations: existingOrganizations.length }, afterJson: { ...result, capturedAt: payload.capturedAt, sourceHash: payload.sourceHash }, requestId: actor.requestId, source: actor.source });
+      if (runId) await manager.query(`UPDATE wecom_organization_sync_runs
+        SET status='SUCCEEDED',finished_at=clock_timestamp(),metrics=$2::jsonb WHERE id=$1 AND tenant_id=$3`, [runId,JSON.stringify(result),tenant]);
       return result;
     });
   }

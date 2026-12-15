@@ -4,7 +4,6 @@ from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 
-from basic_code import WeChatPusher, export_contacts
 from openpyxl import load_workbook
 
 
@@ -48,12 +47,14 @@ def _ignored(path: list[str]) -> bool:
 
 
 def export_live_snapshot(output: Path) -> tuple[Path, dict[str, str]]:
+    from basic_code import WeChatPusher, export_contacts
+
     pusher = WeChatPusher()
     exported = export_contacts(output, pusher=pusher)
     return exported, pusher.get_departments()
 
 
-def parse_snapshot(workbook_path: Path, department_paths: dict[str, str] | None = None) -> dict:
+def parse_snapshot(workbook_path: Path, department_paths: dict[str, str] | None = None, *, topology: dict | None = None) -> dict:
     workbook = load_workbook(workbook_path, read_only=True, data_only=True)
     sheet = workbook.worksheets[0]
     rows = sheet.iter_rows(values_only=True)
@@ -72,10 +73,14 @@ def parse_snapshot(workbook_path: Path, department_paths: dict[str, str] | None 
                 continue
             if not path or path[-1] != part:
                 path.append(part)
-        path = _normalize_organization_path(path)
-        if not path or _ignored(path):
-            continue
         department_id = _text(row.get("department_id"))
+        if topology is not None:
+            if department_id not in topology:
+                raise ValueError("联系人的部门不在组织树内")
+            path = topology[department_id]["path"]
+        path = _normalize_organization_path(path)
+        if not path or (topology is None and _ignored(path)):
+            continue
         if department_id:
             discovered_paths.setdefault(department_id, path)
         entry = grouped.setdefault(user_id, {
@@ -91,8 +96,12 @@ def parse_snapshot(workbook_path: Path, department_paths: dict[str, str] | None 
             "directLeaders": [],
             "departmentLeaderExternalIds": [],
             "departmentPaths": [],
+            "departmentExternalIds": [],
+            "employed": _text(row.get("status")) not in {"2", "5"} and _text(row.get("enable")) != "0",
             "enabled": _enabled(row),
         })
+        if department_id and department_id not in entry["departmentExternalIds"]:
+            entry["departmentExternalIds"].append(department_id)
         if path not in entry["departmentPaths"]:
             entry["departmentPaths"].append(path)
         entry["directLeaders"] = sorted(set(entry["directLeaders"] + _json_list(row.get("direct_leader"))))
@@ -116,6 +125,18 @@ def parse_snapshot(workbook_path: Path, department_paths: dict[str, str] | None 
             "path": path,
             "sortOrder": sort_order,
         })
+    if topology is not None:
+        departments = [{**row, "path": _normalize_organization_path(row["path"]),
+                        "name": _normalize_organization_path([row["name"]])[0]} for row in topology.values()]
+        by_user = {entry["wechatUserId"]: entry for entry in grouped.values()}
+        # Department/list is authoritative for leader-to-department association.
+        for entry in by_user.values():
+            entry["departmentLeaderExternalIds"] = []
+        for row in departments:
+            for userid in row.pop("leaderExternalIds"):
+                if userid in by_user:
+                    by_user[userid]["departmentLeaderExternalIds"].append(row["externalId"])
+    workbook.close()
     digest = hashlib.sha256(workbook_path.read_bytes()).hexdigest()
     return {
         "capturedAt": datetime.now().astimezone().isoformat(),

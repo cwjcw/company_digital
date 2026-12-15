@@ -19,12 +19,15 @@ export type WecomContactSnapshot = {
   directLeaders: string[];
   departmentLeaderExternalIds?: string[];
   departmentPaths: string[][];
+  departmentExternalIds?: string[];
+  employed?: boolean;
   enabled: boolean;
 };
 
 export type WecomSyncPayload = {
   capturedAt: string;
   sourceHash: string;
+  verifiedCoverage?: boolean;
   departments: WecomDepartmentSnapshot[];
   contacts: WecomContactSnapshot[];
 };
