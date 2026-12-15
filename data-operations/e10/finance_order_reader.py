@@ -28,6 +28,15 @@ def normalize(v):
     if isinstance(v,(datetime,date)):return v.isoformat()
     return str(v) if v is not None and not isinstance(v,(str,int,float,bool)) else v
 
+def failure_summary(error):
+    name=type(error).__name__;errno=getattr(error,'errno',None)
+    numbers={value for value in getattr(error,'args',()) if isinstance(value,int)}
+    if name in {'TimeoutError','socket.timeout'} or 1222 in numbers or 1205 in numbers:
+        return {'kind':'failure','code':'E10_READ_TIMEOUT','retryable':True}
+    if name=='ConnectionError' or name=='OSError' and errno in {32,54,60,61,104,110,111,113,10054,10060,10061,10065}:
+        return {'kind':'failure','code':'E10_CONNECTION_INTERRUPTED','retryable':True}
+    return {'kind':'failure','code':'E10_READ_FAILED','retryable':False}
+
 def extract(emit, checkpoint=None, since=None, recover_line_ids=None):
     basic_root=Path(os.getenv('RD_BASIC_CODE_ROOT','/data/automation/code/work/basci/basic_code'))
     sys.path.insert(0,str(basic_root))
@@ -61,31 +70,40 @@ def extract(emit, checkpoint=None, since=None, recover_line_ids=None):
                 changed+=f" OR d.SALES_ORDER_DOC_D_ID IN ({','.join(['CONVERT(uniqueidentifier,%s)']*len(recover_line_ids))})"
                 scope_params.extend(recover_line_ids)
             scope=' AND ('+changed+')'
-        # Capture independent source aggregates (no dimension joins and no approval exclusion).
-        coverage=query('''SELECT YEAR(h.ORDER_DATE) year,COUNT_BIG(DISTINCT h.SALES_ORDER_DOC_ID) orders,
+        # RCSI provides a statement snapshot only. Capture independent bounds and a
+        # full identity/modified-time scan on both sides of the paginated read.
+        # Any observed source drift rejects the batch; the caller can safely start a
+        # fresh attempt from the last published watermark.
+        coverage_sql='''SELECT YEAR(h.ORDER_DATE) year,COUNT_BIG(DISTINCT h.SALES_ORDER_DOC_ID) orders,
  COUNT_BIG(d.SALES_ORDER_DOC_D_ID) lines,SUM(d.AMT_UNINCLUDE_TAX_BC+d.TAX_BC) localGross,
  MIN(h.ORDER_DATE) firstDate,MAX(h.ORDER_DATE) lastDate
  FROM dbo.SALES_ORDER_DOC h LEFT JOIN dbo.SALES_ORDER_DOC_D d ON d.SALES_ORDER_DOC_ID=h.SALES_ORDER_DOC_ID
- WHERE h.ORDER_DATE >= %s '''+scope+' GROUP BY YEAR(h.ORDER_DATE)',tuple([SCHEMA['minimumOrderDate']]+scope_params))
-        presence=[]
-        if since:
-            presence=query('''SELECT YEAR(h.ORDER_DATE) year,COUNT_BIG(DISTINCT h.SALES_ORDER_DOC_ID) orders,
+ WHERE h.ORDER_DATE >= %s '''+scope+' GROUP BY YEAR(h.ORDER_DATE)'
+        coverage_params=tuple([SCHEMA['minimumOrderDate']]+scope_params)
+        coverage=query(coverage_sql,coverage_params)
+        presence=query('''SELECT YEAR(h.ORDER_DATE) year,COUNT_BIG(DISTINCT h.SALES_ORDER_DOC_ID) orders,
              COUNT_BIG(d.SALES_ORDER_DOC_D_ID) lines
              FROM dbo.SALES_ORDER_DOC h JOIN dbo.SALES_ORDER_DOC_D d ON d.SALES_ORDER_DOC_ID=h.SALES_ORDER_DOC_ID
              WHERE h.ORDER_DATE >= %s GROUP BY YEAR(h.ORDER_DATE)''',(SCHEMA['minimumOrderDate'],))
         emit({'kind':'source','observedAt':now,'database':db.database,'localCurrency':'RMB','mode':'INCREMENTAL' if since else 'FULL','since':since,
           'coverage':[{k:normalize(v) for k,v in row.items()} for row in coverage],
-          'presenceCoverage':[{k:normalize(v) for k,v in row.items()} for row in presence] if since else None})
-        if since:
-            cur.execute('''SELECT CONVERT(varchar(36),h.SALES_ORDER_DOC_ID) sourceOrderId,
-             CONVERT(varchar(36),d.SALES_ORDER_DOC_D_ID) sourceLineId,YEAR(h.ORDER_DATE) orderYear
+          'presenceCoverage':[{k:normalize(v) for k,v in row.items()} for row in presence]})
+        presence_sql='''SELECT CONVERT(varchar(36),h.SALES_ORDER_DOC_ID) sourceOrderId,
+             CONVERT(varchar(36),d.SALES_ORDER_DOC_D_ID) sourceLineId,YEAR(h.ORDER_DATE) orderYear,
+             CONVERT(varchar(33),h.LastModifiedDate,126) headerModifiedAt,
+             CONVERT(varchar(33),d.LastModifiedDate,126) lineModifiedAt,
+             CONVERT(varchar(33),sd.modifiedAt,126) scheduleModifiedAt
              FROM dbo.SALES_ORDER_DOC h JOIN dbo.SALES_ORDER_DOC_D d ON d.SALES_ORDER_DOC_ID=h.SALES_ORDER_DOC_ID
-             WHERE h.ORDER_DATE >= %s ORDER BY h.SALES_ORDER_DOC_ID,d.SALES_ORDER_DOC_D_ID''',(SCHEMA['minimumOrderDate'],))
-            columns=[c[0] for c in cur.description]
+             OUTER APPLY (SELECT MAX(s.LastModifiedDate) modifiedAt FROM dbo.SALES_ORDER_DOC_SD s
+               WHERE s.SALES_ORDER_DOC_D_ID=d.SALES_ORDER_DOC_D_ID) sd
+             WHERE h.ORDER_DATE >= %s ORDER BY h.SALES_ORDER_DOC_ID,d.SALES_ORDER_DOC_D_ID'''
+        def emit_presence(scan):
+            cur.execute(presence_sql,(SCHEMA['minimumOrderDate'],));columns=[c[0] for c in cur.description]
             while True:
                 batch=cur.fetchmany(1000)
                 if not batch:break
-                emit({'kind':'presence','rows':[{k:normalize(v) for k,v in zip(columns,row)} for row in batch]})
+                emit({'kind':'presence','scan':scan,'rows':[{**{k:normalize(v) for k,v in zip(columns,row)},'scan':scan} for row in batch]})
+        emit_presence('START')
         last=checkpoint or {'date':SCHEMA['minimumOrderDate'],'lineId':'00000000-0000-0000-0000-000000000000'}
         selections=','.join(f"{f['source']} [{f['key']}]" for f in SCHEMA['fields'])
         while True:
@@ -104,6 +122,14 @@ def extract(emit, checkpoint=None, since=None, recover_line_ids=None):
             nxt={'date':rows[-1]['orderDate'],'lineId':rows[-1]['sourceLineId']}
             if nxt==last:raise ValueError('Cursor did not advance')
             emit({'kind':'page','rows':rows,'cursor':nxt});last=nxt
+        emit_presence('END')
+        coverage_after=query(coverage_sql,coverage_params)
+        presence_after=query('''SELECT YEAR(h.ORDER_DATE) year,COUNT_BIG(DISTINCT h.SALES_ORDER_DOC_ID) orders,
+             COUNT_BIG(d.SALES_ORDER_DOC_D_ID) lines
+             FROM dbo.SALES_ORDER_DOC h JOIN dbo.SALES_ORDER_DOC_D d ON d.SALES_ORDER_DOC_ID=h.SALES_ORDER_DOC_ID
+             WHERE h.ORDER_DATE >= %s GROUP BY YEAR(h.ORDER_DATE)''',(SCHEMA['minimumOrderDate'],))
+        emit({'kind':'verification','coverage':[{k:normalize(v) for k,v in row.items()} for row in coverage_after],
+          'presenceCoverage':[{k:normalize(v) for k,v in row.items()} for row in presence_after]})
         emit({'kind':'complete','cursor':last})
     finally:cur.close();con.close()
 def main():
@@ -112,5 +138,5 @@ def main():
         extract(lambda page:print(json.dumps(page,ensure_ascii=False),flush=True),options.get('cursor'),options.get('since'),options.get('recoverLineIds'));return 0
     except Exception as error:
         # No upstream exception text: drivers can include credentials or source rows.
-        print(json.dumps({'kind':'failure','errorType':type(error).__name__}),file=sys.stderr);return 1
+        print(json.dumps(failure_summary(error)),file=sys.stderr);return 1
 if __name__=='__main__':sys.exit(main())

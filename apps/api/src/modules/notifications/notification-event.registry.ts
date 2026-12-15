@@ -44,6 +44,18 @@ const definitions = [
       { key: "lastReadAt", label: "最近数据读取时间" }
     ]
   },
+  {
+    eventType: "finance.daily_sync.failed", moduleCode: "finance", resourceCode: "finance-e10-monthly",
+    label: "财务每日同步失败告警", conditionDescription: "财务每日同步完成有限重试后仍失败时，按上海业务日生成一次告警；不含订单及金额明细",
+    defaultChannel: "WECHAT_WORK", messageType: "text",
+    defaultTemplate: "【KDOS财务每日同步异常】\n业务日期：{businessDate}\n失败阶段：{failedPhase}\n执行次数：{attempts}/{maxAttempts}\n错误代码：{errorCode}\n来源汇总：{expectedCount}\n分页读取：{actualCount}\n最后完整成功：{lastSuccessfulAt}\n数据处理：{publishedState}\n日报处理：{summaryStatus}\n请信息化管理人员检查任务运行记录。",
+    allowedRecipientRules: [FIXED_USERS_RECIPIENT_RULE],
+    templateVariables: [
+      {key:"businessDate",label:"业务日期"},{key:"failedPhase",label:"失败阶段"},{key:"attempts",label:"已执行次数"},
+      {key:"maxAttempts",label:"最大尝试次数"},{key:"errorCode",label:"错误代码"},{key:"expectedCount",label:"来源汇总数量"},
+      {key:"actualCount",label:"分页读取数量"},{key:"lastSuccessfulAt",label:"最后完整成功时间"},{key:"publishedState",label:"数据发布状态"},{key:"summaryStatus",label:"日报处理状态"}
+    ]
+  },
   { eventType: "mps.order_allocation.batch_changed", moduleCode: "planning", resourceCode: "mps-order-allocations", label: "订单分配新增/变更", conditionDescription: "订单分配实际新增或非金额业务字段变更时按操作批次触发", defaultChannel: "WECHAT_WORK", messageType: "text_file", defaultTemplate: "【PMC订单分配通知】", allowedRecipientRules: [ORDER_ALLOCATION_DYNAMIC_RECIPIENT_RULE], templateVariables: [{key:"actorName",label:"操作人"},{key:"occurredAt",label:"操作时间"},{key:"batchId",label:"操作批次"}] },
   {
     eventType: "equipment.status.fault_changed",

@@ -64,6 +64,42 @@ describe('Finance monthly daily summary', () => {
     expect(f.query.mock.calls.some(([sql])=>sql.includes("'FIXED_USERS',false"))).toBe(true);
     expect(f.query.mock.calls.some(([sql])=>sql.includes('INSERT INTO audit_logs'))).toBe(true);
   });
+  it('creates an independent disabled failure rule with empty recipients and leaves the normal rule intact',async()=>{
+    const calls:{sql:string;params:unknown[]}[]=[];
+    const manager={query:jest.fn(async(sql:string,params:unknown[]=[]):Promise<any[]>=>{
+      calls.push({sql,params});
+      if(sql.includes('SELECT id FROM notification_rules'))return params[1]==='finance-monthly-daily-summary'?[{id:'existing-summary'}]:[];
+      if(sql.includes('INSERT INTO notification_rules'))return [{id:'new-failure-rule'}];
+      return [];
+    })};
+    const repository={transaction:jest.fn(async(_:string,work:(m:typeof manager)=>unknown)=>work(manager))};
+    const notifications={enqueueEvent:jest.fn()};
+    const service=new FinanceMonthlyNotificationService(repository as never,notifications as never);
+    expect(await service.initialize(actor)).toEqual({status:'SUCCESS',created:false,failureRuleCreated:true});
+    const insert=calls.find(c=>c.sql.includes('INSERT INTO notification_rules'))!;
+    expect(insert.sql).toContain("'财务每日同步失败告警'");expect(insert.sql).toContain("'FIXED_USERS',false");
+    expect(insert.params).toContain('finance-daily-sync-failure');expect(insert.params).toContain('finance.daily_sync.failed');
+    expect(JSON.parse(String(insert.params[4]))).toMatchObject({recipientTargets:[]});
+    expect(calls.some(c=>c.sql.includes('UPDATE notification_rules'))).toBe(false);
+    expect(notifications.enqueueEvent).not.toHaveBeenCalled();
+  });
+  it('enqueues only a safe, Shanghai-day-idempotent final failure event for configured enabled recipients',async()=>{
+    const calls:string[]=[];
+    const manager={query:jest.fn(async(sql:string,_params?:unknown[])=>{
+      calls.push(sql);
+      return sql.includes('SELECT id,config FROM notification_rules')
+        ? [{id:'failure-rule',config:{recipientTargets:[{type:'USER',id:'selected-user'}]}}]
+        : [];
+    })};
+    const repository={transaction:jest.fn(async(_:string,work:(m:typeof manager)=>unknown)=>work(manager))};
+    const notifications={enqueueEvent:jest.fn().mockResolvedValue({created:true})};
+    const service=new FinanceMonthlyNotificationService(repository as never,notifications as never);
+    const result=await service.recordDailySyncFailure(actor,{businessDate:'2026-12-15',stage:'MOVEMENT_REFRESH',code:'E10_READ_TIMEOUT',attempts:4,maxAttempts:4,coverage:[{year:2026,expectedLines:1920}],lineCount:1924,publishedBalance:true,publishedLedger:false,watermarkAdvanced:false,lastSuccessfulSyncAt:'2026-12-14T00:30:00.000Z',orderNo:'MUST_NOT_LEAK',amount:'999999.99'});
+    expect(result).toMatchObject({status:'SUCCESS',enqueued:1});
+    expect(notifications.enqueueEvent).toHaveBeenCalledWith('SYNTHETIC',expect.objectContaining({eventType:'finance.daily_sync.failed',ruleId:'failure-rule',dedupKey:'finance-daily-sync-failed:failure-rule:2026-12-15',payload:expect.objectContaining({businessDate:'2026-12-15',failedPhase:'MOVEMENT_REFRESH',expectedCount:'1920',actualCount:'1924',publishedState:'基础订单已发布，金额台账未完成'})}),manager);
+    expect(JSON.stringify(notifications.enqueueEvent.mock.calls)).not.toMatch(/MUST_NOT_LEAK|999999\.99/);
+    expect(calls.some(sql=>sql.includes('pg_advisory_xact_lock'))).toBe(true);
+  });
   it('rejects ordinary and unrelated module administrators',async()=>{
     const f=fixture(),unauthorized={...actor,moduleAdminCodes:['planning']};
     await expect(f.service.dispatch(unauthorized,instant)).rejects.toThrow(ForbiddenException);

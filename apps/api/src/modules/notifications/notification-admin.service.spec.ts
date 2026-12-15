@@ -95,7 +95,10 @@ describe("NotificationAdminService", () => {
   it("exposes finance events only to the owning module or system administrators", () => {
     const service=new NotificationAdminService({} as never,{} as never);
     const financeActor={...ordinaryActor,moduleAdminCodes:["finance"]};
-    expect(service.availableEvents(financeActor)).toEqual([expect.objectContaining({eventType:"finance.monthly.daily_summary",moduleCode:"finance",module:"财务中心",resourceLabel:"月度数据"})]);
+    expect(service.availableEvents(financeActor)).toEqual(expect.arrayContaining([
+      expect.objectContaining({eventType:"finance.monthly.daily_summary",moduleCode:"finance",module:"财务中心",resourceLabel:"月度数据"}),
+      expect.objectContaining({eventType:"finance.daily_sync.failed",moduleCode:"finance",module:"财务中心",resourceLabel:"月度数据"})
+    ]));
     expect(service.availableEvents(planningActor).some(e=>e.moduleCode==="finance")).toBe(false);
     expect(()=>service.templateVariables(planningActor,"finance.monthly.daily_summary")).toThrow(ForbiddenException);
     expect(service.availableEvents(systemActor).some(e=>e.module==="财务中心")).toBe(true);

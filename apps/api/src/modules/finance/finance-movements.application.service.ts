@@ -1,6 +1,7 @@
 import { BadRequestException,ConflictException,ForbiddenException,Injectable,OnModuleInit } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { FinanceMovementReader } from '../../integrations/e10/finance-movement.reader';
+import { E10ReadError } from '../../integrations/e10/e10-read-error';
 import { FinanceRepository } from './finance.repository';
 import { FinanceOrdersApplicationService } from './finance-orders.application.service';
 import { financeAdmin,FinanceActor } from './finance.types';
@@ -16,29 +17,45 @@ export class FinanceMovementsApplicationService implements OnModuleInit {
  async refresh(a:FinanceActor,input:Record<string,unknown>={}){
   if(!financeAdmin(a)||!a.userId)throw new ForbiddenException('台账读取需要财务模块管理员权限');
   if(Object.keys(input).some(k=>k!=='mode')||input.mode&&!['FULL','INCREMENTAL'].includes(String(input.mode)))throw new BadRequestException('台账读取模式无效');
+  return this.start(a,String(input.mode??'INCREMENTAL'));
+ }
+ /** Daily orchestration calls this only after a separately recorded balance refresh succeeded. */
+ async refreshAfterSuccessfulBalance(a:FinanceActor,balanceRunId:string,mode='INCREMENTAL'){
+  if(!financeAdmin(a)||!a.userId)throw new ForbiddenException('台账读取需要财务模块管理员权限');
+  if(!['FULL','INCREMENTAL'].includes(mode))throw new BadRequestException('台账读取模式无效');
+  const [balance]=await this.repository.query("SELECT status FROM finance_e10_runs WHERE tenant_id=$1 AND id=$2",[a.tenantId,balanceRunId]);
+  if(balance?.status!=='SUCCESS')throw new ConflictException('金额台账要求已成功的基础订单批次');
+  return this.start(a,mode,balanceRunId);
+ }
+ private async start(a:FinanceActor,requestedMode:string,balanceRunId?:string){
   const run=await this.repository.transaction(a.tenantId,async m=>{
    await m.query('SELECT pg_advisory_xact_lock(hashtextextended($1::varchar,0))',[`finance-movements:${a.tenantId}`]);
    await m.query("UPDATE finance_e10_movement_runs SET status='FAILED',completed_at=now(),error_summary='读取超时，可安全重试' WHERE tenant_id=$1::varchar AND status='RUNNING' AND started_at<now()-interval '25 minutes'",[a.tenantId]);
    if((await m.query("SELECT id FROM finance_e10_movement_runs WHERE tenant_id=$1::varchar AND status='RUNNING'",[a.tenantId])).length)throw new ConflictException('变更台账正在读取');
    const [last]=await m.query("SELECT source_summary FROM finance_e10_movement_runs WHERE tenant_id=$1::varchar AND status='SUCCESS' ORDER BY completed_at DESC LIMIT 1",[a.tenantId]);
-   const mode=last&&input.mode!=='FULL'?'INCREMENTAL':'FULL';
-   const [r]=await m.query("INSERT INTO finance_e10_movement_runs(tenant_id,actor_id,status,mode) VALUES($1::varchar,$2,'RUNNING',$3) RETURNING id",[a.tenantId,a.userId,mode]);
+   const mode=last&&requestedMode!=='FULL'?'INCREMENTAL':'FULL';
+   const requestMatch=String(a.requestId??'').match(/^(finance-daily-\d{4}-\d{2}-\d{2})-(\d+)$/);
+   const runSummary=balanceRunId?JSON.stringify({balanceRunId,...(requestMatch?{dailyRunId:requestMatch[1],dailyAttempt:Number(requestMatch[2])}:{})}):null;
+   const [r]=await m.query("INSERT INTO finance_e10_movement_runs(tenant_id,actor_id,status,mode,source_summary) VALUES($1::varchar,$2,'RUNNING',$3,$4::jsonb) RETURNING id",[a.tenantId,a.userId,mode,runSummary]);
    await m.save(AuditLog,{tenantId:a.tenantId,actorId:a.userId,actorName:a.username,resource:'finance-e10-changes',recordId:r.id,action:'finance.movements.started',source:a.source??'web',requestId:a.requestId,afterJson:{mode}});
-   return {id:r.id,mode,since:mode==='INCREMENTAL'?last.source_summary.observedAt:undefined};
+   return {id:r.id,mode,since:mode==='INCREMENTAL'?last.source_summary.observedAt:undefined,balanceRunId};
   });
   void this.execute(a,run).catch(()=>undefined);return {id:run.id,status:'RUNNING'};
  }
- private async execute(a:FinanceActor,run:{id:string;mode:string;since?:string}){
-  let source:MovementFact|undefined,complete=false,page=0;
+ private async execute(a:FinanceActor,run:{id:string;mode:string;since?:string;balanceRunId?:string}){
+  let source:MovementFact|undefined,complete=false,page=0,stage='BALANCE_REFRESH',balanceRunId=run.balanceRunId;
   try{
    // Reuse the unchanged production command for the current balance; no second 34-column algorithm.
-   const [last]=await this.repository.query("SELECT id FROM finance_e10_runs WHERE tenant_id=$1::varchar AND status='SUCCESS' LIMIT 1",[a.tenantId]);
-   const balance=await this.orders.refresh(a,{mode:last?'INCREMENTAL':'FULL'});
-   for(let i=0;;i++){
-    const [r]=await this.repository.query('SELECT status FROM finance_e10_runs WHERE tenant_id=$1::varchar AND id=$2',[a.tenantId,balance.id]);
-    if(r?.status==='SUCCESS')break;if(r?.status==='FAILED'||i>4500)throw new Error('Balance refresh failed');
-    await new Promise(resolve=>setTimeout(resolve,200));
+   if(!balanceRunId){
+    const [last]=await this.repository.query("SELECT id FROM finance_e10_runs WHERE tenant_id=$1::varchar AND status='SUCCESS' LIMIT 1",[a.tenantId]);
+    const balance=await this.orders.refresh(a,{mode:last?'INCREMENTAL':'FULL'});balanceRunId=balance.id;
+    for(let i=0;;i++){
+     const [r]=await this.repository.query('SELECT status FROM finance_e10_runs WHERE tenant_id=$1::varchar AND id=$2',[a.tenantId,balanceRunId]);
+     if(r?.status==='SUCCESS')break;if(r?.status==='FAILED'||i>4500)throw new Error('Balance refresh failed');
+     await new Promise(resolve=>setTimeout(resolve,200));
+    }
    }
+   stage='MOVEMENT_READ';
    await this.reader.read(async p=>{
     if(p.kind==='source'){
      if(source||p.localCurrency!=='RMB'||typeof p.database!=='string'||!sourceTime(p.observedAt))throw new Error('Source invalid');source=p;
@@ -52,15 +69,22 @@ export class FinanceMovementsApplicationService implements OnModuleInit {
     }else if(p.kind==='complete'){if(source&&sourceTime(p.observedAt))source.observationEndAt=p.observedAt;if(complete)throw new Error('Duplicate completion');complete=true;}else throw new Error('Protocol invalid');
    },{since:run.since});
    if(!source||!complete)throw new Error('Incomplete source stream');
-   await this.publish(a,run.id,source);
-  }catch{
+   stage='MOVEMENT_PUBLISH';await this.publish(a,run.id,source,balanceRunId!);
+  }catch(error){
    await this.repository.transaction(a.tenantId,async m=>{
-    await m.query("UPDATE finance_e10_movement_runs SET status='FAILED',completed_at=now(),error_summary='E10台账读取失败，原台账保留，请检查数据源后重试' WHERE tenant_id=$1::varchar AND id=$2",[a.tenantId,run.id]);
-    await m.save(AuditLog,{tenantId:a.tenantId,actorId:a.userId,actorName:a.username,resource:'finance-e10-changes',recordId:run.id,action:'finance.movements.failed',source:a.source??'web',requestId:a.requestId,afterJson:{status:'FAILED'}});
+    const [balance]=balanceRunId?await m.query('SELECT status,error_summary,source_summary FROM finance_e10_runs WHERE tenant_id=$1 AND id=$2',[a.tenantId,balanceRunId]):[undefined];
+    let balanceFailure:any;try{balanceFailure=balance?.error_summary?JSON.parse(balance.error_summary):undefined;}catch{balanceFailure=undefined;}
+    const code=stage==='BALANCE_REFRESH'?(balanceFailure?.code??'FINANCE_BALANCE_REFRESH_FAILED'):stage==='MOVEMENT_READ'&&error instanceof E10ReadError?error.code:stage==='MOVEMENT_READ'?'E10_MOVEMENT_READ_FAILED':'E10_MOVEMENT_PUBLISH_FAILED';
+    const retryable=stage==='BALANCE_REFRESH'&&balanceFailure?.retryable===true&&balance?.status==='FAILED'||stage==='MOVEMENT_READ'&&error instanceof E10ReadError&&error.retryable;
+    const summary=JSON.stringify({code,stage,retryable,
+     publishedBalance:balance?.status==='SUCCESS',publishedLedger:false,watermarkAdvanced:false,attemptRecorded:true,balanceRunId:balanceRunId??null,
+     sourceObservedAt:balance?.source_summary?.observedAt??null,message:stage==='BALANCE_REFRESH'?'基础订单刷新失败，金额台账未开始':stage==='MOVEMENT_READ'?'财务金额台账只读采集失败':'财务金额台账未完成发布'}).slice(0,1000);
+    await m.query("UPDATE finance_e10_movement_runs SET status='FAILED',completed_at=now(),source_summary=COALESCE(source_summary,'{}'::jsonb)||$3::jsonb,error_summary=$4 WHERE tenant_id=$1::varchar AND id=$2",[a.tenantId,run.id,JSON.stringify({balanceRunId:balanceRunId??null}),summary]);
+    await m.save(AuditLog,{tenantId:a.tenantId,actorId:a.userId,actorName:a.username,resource:'finance-e10-changes',recordId:run.id,action:'finance.movements.failed',source:a.source??'web',requestId:a.requestId,afterJson:{status:'FAILED',stage,code}});
    });
   }
  }
- private publish(a:FinanceActor,id:string,source:MovementFact){return this.repository.transaction(a.tenantId,async m=>{
+ private publish(a:FinanceActor,id:string,source:MovementFact,balanceRunId:string){return this.repository.transaction(a.tenantId,async m=>{
   await m.query('SELECT pg_advisory_xact_lock(hashtextextended($1::varchar,0))',[`finance-movements:${a.tenantId}`]);
   const [running]=await m.query("SELECT id FROM finance_e10_movement_runs WHERE tenant_id=$1::varchar AND id=$2 AND status='RUNNING' FOR UPDATE",[a.tenantId,id]);if(!running)throw new Error('Run no longer active');
   const oldFacts=await m.query("SELECT f.kind,f.payload,f.observed_at,coalesce(r.source_summary->>'observationEndAt',f.observed_at) observed_until FROM finance_e10_movement_facts f JOIN finance_e10_movement_runs r ON r.tenant_id=f.tenant_id AND r.id=f.last_run_id WHERE f.tenant_id=$1::varchar AND f.source_database=$2",[a.tenantId,source.database]);
@@ -101,7 +125,7 @@ export class FinanceMovementsApplicationService implements OnModuleInit {
     jsonb_build_object('evidence',c.evidence,'amount',c.change_amount,'time',c.source_time),$6,$7 FROM changed c LEFT JOIN previous p ON p.event_key=c.event_key RETURNING id)
     SELECT count(*)::integer count FROM audited`,[a.tenantId,source.database,a.userId,JSON.stringify(payload),a.username,a.requestId,a.source??'web']);changed+=count.count;
   }
-  await m.query("UPDATE finance_e10_movement_runs SET status='SUCCESS',completed_at=now(),source_summary=$3::jsonb,changed_count=$4 WHERE tenant_id=$1::varchar AND id=$2",[a.tenantId,id,JSON.stringify({database:source.database,observedAt:source.observedAt,observationEndAt:end,mode:source.mode,facts:Object.fromEntries(Object.entries(fresh).map(([k,v])=>[k,v.length]))}),changed]);
+  await m.query("UPDATE finance_e10_movement_runs SET status='SUCCESS',completed_at=now(),source_summary=COALESCE(source_summary,'{}'::jsonb)||$3::jsonb,changed_count=$4 WHERE tenant_id=$1::varchar AND id=$2",[a.tenantId,id,JSON.stringify({database:source.database,observedAt:source.observedAt,observationEndAt:end,mode:source.mode,balanceRunId,facts:Object.fromEntries(Object.entries(fresh).map(([k,v])=>[k,v.length]))}),changed]);
   await m.save(AuditLog,{tenantId:a.tenantId,actorId:a.userId,actorName:a.username,resource:'finance-e10-changes',recordId:id,action:'finance.movements.completed',source:a.source??'web',requestId:a.requestId,afterJson:{changedCount:changed}});
   await m.query('DELETE FROM finance_e10_movement_pages WHERE tenant_id=$1::varchar AND run_id=$2',[a.tenantId,id]);
  });}

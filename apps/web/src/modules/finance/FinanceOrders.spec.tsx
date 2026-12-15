@@ -49,6 +49,12 @@ describe('Finance E10 UI',()=>{
  });
  it('does not request data for unauthorized users',()=>{mount(<FinanceOrderTable/>,undefined,{permissions:[],moduleAdminCodes:['planning']});expect(screen.getByText('当前权限组不能查看销售订单数据')).toBeVisible();expect(api).not.toHaveBeenCalled();});
  it('renders original dashboard headers and all twelve months without the excluded-money banner',async()=>{mount(<FinanceOrderDashboard/>);await screen.findByText('期间累计接单发生额');expect(screen.queryByText(/待复核订单.*暂未纳入统计/)).toBeNull();for(const label of ['分类','接单发生额/本币含税','期间占比','期间合计','客户编号','期间累计接单发生额','发生年月','接单发生额/元','接单发生额/万元','合计'])expect(screen.getAllByText(label,{exact:true}).length).toBeGreaterThan(0);expect((await screen.findAllByText('2025-12'))[0]).toBeVisible();});
+ it('shows complete synchronization time and a concise failure state on both finance reports',async()=>{
+  const date='2026-12-15T00:30:00.000Z';
+  vi.mocked(api).mockImplementation(async p=>p.endsWith('/monthly-revision')?{revision:'monthly-v1',accessRevision:'monthly-a',sync:{lastSuccessfulAt:date,state:'FAILED'}} as never:p.endsWith('/revision')?{revision:'revision-v1',accessRevision:'dashboard-a',sync:{lastSuccessfulAt:date,state:'FAILED'}} as never:p.includes('dashboard')?{totals:{orders:0,amount:'0',average:'0',pendingAmount:'0',pendingOrders:0,pendingCustomers:0},channels:[],departments:[],months:[],matrix:[]} as never:{rows:[],total:0} as never);
+  mount(<FinanceOrderDashboard/>,'/finance/orders/dashboard');expect(await screen.findByText('最近成功同步：2026-12-15 08:30 · 最新同步失败')).toBeVisible();
+  cleanup();mount(<FinanceOrderTable monthly/>,'/finance/orders/monthly');expect(await screen.findByText('最近成功同步：2026-12-15 08:30 · 最新同步失败')).toBeVisible();
+ });
  it('manual refresh submits the protected command with explicit mode',async()=>{mount(<FinanceOrderTable/>);await screen.findByText('本币合计金额');fireEvent.click(screen.getByText('刷新E10数据'));await waitFor(()=>expect(api).toHaveBeenCalledWith('/finance/e10-orders/refresh',expect.objectContaining({method:'POST',body:JSON.stringify({mode:'FULL'})})));});
  it('starts one fixed TOP20 ranking request after the standard table supplies its initial query',async()=>{
   mount(<FinanceOrderDashboard/>);await waitFor(()=>expect(vi.mocked(api).mock.calls.filter(([p])=>p.endsWith('/ranking'))).toHaveLength(1));

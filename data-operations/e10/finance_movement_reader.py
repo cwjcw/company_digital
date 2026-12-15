@@ -7,6 +7,12 @@ from decimal import Decimal
 import xml.etree.ElementTree as ET
 logging.disable(logging.CRITICAL)
 MIN_DATE='2025-01-01'
+def failure_summary(error):
+    name=type(error).__name__;errno=getattr(error,'errno',None)
+    numbers={value for value in getattr(error,'args',()) if isinstance(value,int)}
+    if name in {'TimeoutError','socket.timeout'} or 1222 in numbers or 1205 in numbers:return {'kind':'failure','code':'E10_READ_TIMEOUT','retryable':True}
+    if name=='ConnectionError' or name=='OSError' and errno in {32,54,60,61,104,110,111,113,10054,10060,10061,10065}:return {'kind':'failure','code':'E10_CONNECTION_INTERRUPTED','retryable':True}
+    return {'kind':'failure','code':'E10_READ_FAILED','retryable':False}
 def normalized(v):
     if isinstance(v,(datetime,date)):return v.isoformat()
     if isinstance(v,Decimal):return str(v)
@@ -100,5 +106,5 @@ def main():
     try:
         options=json.loads(sys.stdin.read() or '{}') or {};extract(lambda p:print(json.dumps(p,ensure_ascii=False),flush=True),options.get('since'));return 0
     except Exception as e:
-        print(json.dumps({'kind':'failure','errorType':type(e).__name__}),file=sys.stderr);return 1
+        print(json.dumps(failure_summary(e)),file=sys.stderr);return 1
 if __name__=='__main__':sys.exit(main())

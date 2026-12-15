@@ -62,7 +62,7 @@
         220
       ],
       "parameters": {
-        "jsCode": "const result=$input.first().json; let payload; try { payload=JSON.parse(String(result.stdout||'').trim().split(/\\r?\\n/).filter(Boolean).at(-1)||''); } catch { throw new Error('财务每日更新及汇总返回无效，请检查任务运行记录'); } if(Number(result.code)!==0||payload.status!=='SUCCESS') throw new Error('财务每日更新及汇总失败，请检查任务与消息中心'); return [{json:{status:'SUCCESS',updateRunId:payload.updateRunId,changedCount:payload.changedCount||0,enqueued:payload.enqueued||0,skipped:payload.skipped||null,completedAt:new Date().toISOString()}}];"
+        "jsCode": "const result=$input.first().json; let payload; try { payload=JSON.parse(String(result.stdout||'').trim().split(/\\r?\\n/).filter(Boolean).at(-1)||''); } catch { throw new Error('财务每日更新及汇总返回无效，请检查任务运行记录'); } const detail={n8nExecutionId:$execution.id,taskName:payload.taskName||'KDOSFinanceMonthlySummaryV1',businessDate:payload.businessDate,runId:payload.runId,rawOrderRunId:payload.rawOrderRunId,movementRunId:payload.movementRunId,stage:payload.stage,code:payload.code,retryable:payload.retryable,attempts:payload.attempts,maxAttempts:payload.maxAttempts,retryDelaySeconds:payload.retryDelaySeconds,startedAt:payload.startedAt,completedAt:payload.completedAt,elapsedSeconds:payload.elapsedSeconds,lastSuccessfulSyncAt:payload.lastSuccessfulSyncAt,changedCount:payload.changedCount,enqueued:payload.enqueued,skipped:payload.skipped,publishedBalance:payload.publishedBalance,publishedLedger:payload.publishedLedger,watermarkAdvanced:payload.watermarkAdvanced,alert:payload.alert}; if(Number(result.code)!==0||payload.status!=='SUCCESS') throw new Error('财务每日任务失败: '+JSON.stringify(detail)); return [{json:{...detail,status:'SUCCESS'}}];"
       }
     }
   ],
@@ -104,7 +104,7 @@
   "settings": {
     "executionOrder": "v1",
     "timezone": "Asia/Shanghai",
-    "executionTimeout": 2100,
+    "executionTimeout": 7800,
     "saveDataErrorExecution": "all",
     "saveDataSuccessExecution": "all",
     "saveExecutionProgress": true

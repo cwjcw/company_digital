@@ -3,11 +3,13 @@ import DecimalBase from 'decimal.js';
 const Decimal=DecimalBase.clone({precision:40});
 import { financeOrderSourceFields, financeOrderMinimumDate } from '@kdos/contracts';
 import { FinanceOrderReader } from '../../integrations/e10/finance-order.reader';
+import { E10ReadError } from '../../integrations/e10/e10-read-error';
 import { FinanceRepository } from './finance.repository';
 import { AuditLog } from '../../entities';
 import type { FinanceActor } from './finance.types';
 import { orderAuthorize, orderField, orderScope } from './finance-orders.types';
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const orderFailureCode=(message:string)=>message.startsWith('E10_SOURCE_DRIFT:')?'E10_SOURCE_DRIFT':message.startsWith('E10_COVERAGE_MISMATCH:')?'E10_COVERAGE_MISMATCH':undefined;
 export function validateOrderPage(rows:unknown):Record<string,any>[] {
  if(!Array.isArray(rows)||rows.length>500)throw new BadRequestException('E10分页内容无效');
  const seen=new Set<string>();
@@ -37,9 +39,11 @@ export function validatePresencePage(rows:unknown):Record<string,any>[] {
  const seen=new Set<string>();
  return rows.map(value=>{
   const r=value as Record<string,unknown>;
-  if(!r||typeof r!=='object'||!uuid.test(String(r.sourceOrderId))||!uuid.test(String(r.sourceLineId))||seen.has(String(r.sourceLineId)))throw new BadRequestException('E10来源存在性身份无效或重复');
+  if(!r||typeof r!=='object'||!uuid.test(String(r.sourceOrderId))||!uuid.test(String(r.sourceLineId))||seen.has(String(r.sourceLineId))||!['START','END'].includes(String(r.scan)))throw new BadRequestException('E10来源存在性身份无效或重复');
   const year=Number(r.orderYear);if(!Number.isInteger(year)||year<Number(financeOrderMinimumDate.slice(0,4))||year>9999)throw new BadRequestException('E10来源存在性年度无效');
-  seen.add(String(r.sourceLineId));return {sourceOrderId:String(r.sourceOrderId),sourceLineId:String(r.sourceLineId),orderYear:year};
+  for(const key of ['headerModifiedAt','lineModifiedAt'])if(typeof r[key]!=='string'||!r[key])throw new BadRequestException('E10来源观察时间缺失');
+  if(r.scheduleModifiedAt!==null&&typeof r.scheduleModifiedAt!=='string')throw new BadRequestException('E10来源排程观察时间无效');
+  seen.add(String(r.sourceLineId));return {sourceOrderId:String(r.sourceOrderId),sourceLineId:String(r.sourceLineId),orderYear:year,headerModifiedAt:r.headerModifiedAt,lineModifiedAt:r.lineModifiedAt,scheduleModifiedAt:r.scheduleModifiedAt,scan:r.scan};
  });
 }
 @Injectable()
@@ -85,15 +89,17 @@ export class FinanceOrdersApplicationService implements OnModuleInit {
   return {id:run.id,status:'RUNNING'};
  }
  private async execute(id:string,actor:FinanceActor,options?:Record<string,unknown>,startPage=0){
-  let source:Record<string,any>|undefined;let complete=false;let pageNo=startPage;let presencePageNo=0;let stage='EXTRACT';
+  let source:Record<string,any>|undefined;let complete=false;let verified=false;let presencePageNo=0;let presenceStartPages=0;let presenceEndStarted=false;let pageNo=startPage;let stage='EXTRACT';
   try{
    if(options?.since)await this.repository.transaction(actor.tenantId,m=>m.query('DELETE FROM finance_e10_presence_pages WHERE tenant_id=$1 AND run_id=$2',[actor.tenantId,id]));
    await this.reader.read(async page=>{
     if(page.kind==='source'){
-     if(source||page.localCurrency!=='RMB'||typeof page.database!=='string'||!Array.isArray(page.coverage)||(page.mode==='INCREMENTAL'&&!Array.isArray(page.presenceCoverage)))throw new Error('E10来源摘要无效');source=page;if(options?.watermark)page.observedAt=options.watermark;
+     if(source||page.localCurrency!=='RMB'||typeof page.database!=='string'||!Array.isArray(page.coverage)||!Array.isArray(page.presenceCoverage))throw new Error('E10来源摘要无效');source=page;if(options?.watermark)page.observedAt=options.watermark;
      await this.repository.transaction(actor.tenantId,m=>m.query('UPDATE finance_e10_runs SET source_summary=$3::jsonb WHERE tenant_id=$1 AND id=$2',[actor.tenantId,id,JSON.stringify(page)]));
     }else if(page.kind==='presence'){
-     if(!source||source.mode!=='INCREMENTAL'||complete)throw new Error('E10来源存在性读取顺序无效');const rows=validatePresencePage(page.rows);presencePageNo++;
+     if(!source||complete||verified||!['START','END'].includes(page.scan)||(presenceEndStarted&&page.scan==='START'))throw new Error('E10来源存在性读取顺序无效');
+     if(page.scan==='END'&&!presenceEndStarted){presenceStartPages=presencePageNo;presenceEndStarted=true;}
+     const rows=validatePresencePage(page.rows);if(rows.some(row=>row.scan!==page.scan))throw new Error('E10来源观察阶段错误');presencePageNo++;
      await this.repository.transaction(actor.tenantId,m=>m.query('INSERT INTO finance_e10_presence_pages(tenant_id,run_id,page,payload) VALUES($1,$2,$3,$4::jsonb) ON CONFLICT(tenant_id,run_id,page) DO UPDATE SET payload=EXCLUDED.payload',[actor.tenantId,id,presencePageNo,JSON.stringify(rows)]));
     }else if(page.kind==='page'){
      if(!source||complete)throw new Error('E10读取顺序无效');const rows=validateOrderPage(page.rows);pageNo++;
@@ -101,12 +107,25 @@ export class FinanceOrdersApplicationService implements OnModuleInit {
       await m.query('INSERT INTO finance_e10_pages(tenant_id,run_id,page,payload) VALUES($1,$2,$3,$4::jsonb)',[actor.tenantId,id,pageNo,JSON.stringify(rows)]);
       await m.query('UPDATE finance_e10_runs SET page_count=$3,line_count=line_count+$4,cursor=$5::jsonb WHERE tenant_id=$1 AND id=$2',[actor.tenantId,id,pageNo,rows.length,JSON.stringify(page.cursor)]);
      });
-    }else if(page.kind==='complete'){complete=true;}else throw new Error('E10读取契约无效');
+    }else if(page.kind==='verification'){
+     if(!source||verified||source.presenceCoverage.some((row:any)=>Number(row.lines)>0)&&(!presenceEndStarted||presenceStartPages===0||presencePageNo<=presenceStartPages)||!Array.isArray(page.coverage)||!Array.isArray(page.presenceCoverage))throw new Error('E10来源复核摘要无效');source.coverageAfter=page.coverage;source.presenceCoverageAfter=page.presenceCoverage;source.presenceStartPages=presenceStartPages;verified=true;
+     await this.repository.transaction(actor.tenantId,m=>m.query('UPDATE finance_e10_runs SET source_summary=$3::jsonb WHERE tenant_id=$1 AND id=$2',[actor.tenantId,id,JSON.stringify(source)]));
+    }else if(page.kind==='complete'){if(!verified)throw new Error('E10来源完整性复核缺失');complete=true;}else throw new Error('E10读取契约无效');
    },options);
-   if(!source||!complete)throw new Error('E10读取未完成');
+   if(!source||!complete||!verified)throw new Error('E10读取未完成');
    stage='PUBLISH';await this.publish(id,source,actor);
   }catch(_error){await this.repository.transaction(actor.tenantId,async m=>{
-   const summary=_error instanceof BadRequestException?_error.message:stage==='PUBLISH'?'E10发布对账失败；原数据保留，请全量重试或检查异常':'E10只读采集失败；原数据保留，请检查连接后继续读取';
+   const message=_error instanceof Error?_error.message:'未知错误';
+   const code=orderFailureCode(message)??(_error instanceof E10ReadError?_error.code:stage==='PUBLISH'?'E10_PUBLISH_RECONCILIATION_FAILED':'E10_SOURCE_READ_FAILED');
+   const retryable=code==='E10_SOURCE_DRIFT'||code==='E10_COVERAGE_MISMATCH'||_error instanceof E10ReadError&&_error.retryable;
+   const [meta]=await m.query('SELECT page_count,line_count,cursor,started_at FROM finance_e10_runs WHERE tenant_id=$1 AND id=$2',[actor.tenantId,id]);
+   // error_summary is varchar(500); keep this machine-readable and bounded instead of
+   // truncating JSON (which would make retry classification impossible).
+   const coverage=(source?.coverage??[]).map((row:any)=>`${Number(row.year)}:${Number(row.lines)}`).join(',').slice(0,100);
+   const summary=_error instanceof BadRequestException?message:JSON.stringify({code,stage,retryable,published:false,watermarkAdvanced:false,
+    runId:id,startedAt:meta?.started_at??null,observedAt:source?.observedAt??null,watermark:source?.since??null,
+    expected:coverage||undefined,actual:Number(meta?.line_count??0),pages:Number(meta?.page_count??0),
+    message:code==='E10_SOURCE_DRIFT'?'source_drift':code==='E10_COVERAGE_MISMATCH'?'coverage_mismatch':'source_read_failed'});
    await m.query("UPDATE finance_e10_runs SET status='FAILED',completed_at=now(),error_summary=$3 WHERE tenant_id=$1 AND id=$2",[actor.tenantId,id,summary]);
    await m.save(AuditLog,{tenantId:actor.tenantId,actorId:actor.userId,actorName:actor.username,resource:'finance-e10-lines',recordId:id,action:'finance.e10.refresh.failed',requestId:actor.requestId,source:actor.source??'web',afterJson:{status:'FAILED'}});
   });}
@@ -122,19 +141,46 @@ export class FinanceOrdersApplicationService implements OnModuleInit {
     OR NOT (x ? 'hasSpecifiedCloseSchedule') OR jsonb_typeof(x->'hasSpecifiedCloseSchedule')<>'boolean')
   ) AS "invalidHeader"`,[actor.tenantId,id]);
   if(invalidHeader)throw new BadRequestException('E10订单或品项结束状态缺失或无效，请全量重新读取');
+  const canonicalCoverage=(rows:any[])=>rows.map(row=>({year:Number(row.year),orders:Number(row.orders),lines:Number(row.lines),localGross:row.localGross==null?null:new Decimal(row.localGross).toFixed(2),firstDate:row.firstDate??null,lastDate:row.lastDate??null})).sort((a,b)=>a.year-b.year);
+  const canonicalPresence=(rows:any[])=>rows.map(row=>({year:Number(row.year),orders:Number(row.orders),lines:Number(row.lines)})).sort((a,b)=>a.year-b.year);
+  if(!source.coverageAfter||JSON.stringify(canonicalCoverage(source.coverage))!==JSON.stringify(canonicalCoverage(source.coverageAfter))||JSON.stringify(canonicalPresence(source.presenceCoverage))!==JSON.stringify(canonicalPresence(source.presenceCoverageAfter)))
+   throw new Error('E10_SOURCE_DRIFT:来源在读取期间发生变化，未发布');
+  const [{presenceDrift}]=await m.query(`WITH start_rows AS (
+    SELECT x->>'sourceOrderId' order_id,x->>'sourceLineId' line_id,x->>'orderYear' order_year,x->>'headerModifiedAt' header_modified,x->>'lineModifiedAt' line_modified,x->>'scheduleModifiedAt' schedule_modified
+    FROM finance_e10_presence_pages p CROSS JOIN LATERAL jsonb_array_elements(p.payload) x WHERE p.tenant_id=$1 AND p.run_id=$2 AND x->>'scan'='START'),
+   end_rows AS (
+    SELECT x->>'sourceOrderId' order_id,x->>'sourceLineId' line_id,x->>'orderYear' order_year,x->>'headerModifiedAt' header_modified,x->>'lineModifiedAt' line_modified,x->>'scheduleModifiedAt' schedule_modified
+    FROM finance_e10_presence_pages p CROSS JOIN LATERAL jsonb_array_elements(p.payload) x WHERE p.tenant_id=$1 AND p.run_id=$2 AND x->>'scan'='END'),
+   drift AS ((SELECT * FROM start_rows EXCEPT SELECT * FROM end_rows) UNION ALL (SELECT * FROM end_rows EXCEPT SELECT * FROM start_rows))
+   SELECT EXISTS(SELECT 1 FROM drift) AS "presenceDrift"`,[actor.tenantId,id]);
+  if(presenceDrift)throw new Error('E10_SOURCE_DRIFT:来源身份或修改时间在读取期间发生变化，未发布');
+  const [{duplicatePresence}]=await m.query(`SELECT EXISTS(SELECT scan,source_line_id FROM (
+    SELECT x->>'scan' scan,x->>'sourceLineId' source_line_id,count(*) n FROM finance_e10_presence_pages p CROSS JOIN LATERAL jsonb_array_elements(p.payload) x
+    WHERE p.tenant_id=$1 AND p.run_id=$2 GROUP BY 1,2 HAVING count(*)>1) duplicates) AS "duplicatePresence"`,[actor.tenantId,id]);
+  if(duplicatePresence)throw new Error('E10来源存在性身份跨页重复');
   // Reconcile independent source totals before exposing any new page to readers.
-  const rows=await m.query(`SELECT left(x->>'yearMonth',4)::integer AS "year",count(*)::integer lines,sum((x->>'localGross')::numeric)::text amount,count(DISTINCT x->>'sourceLineId')::integer unique_lines
+  const rows=await m.query(`SELECT left(x->>'yearMonth',4)::integer AS "year",count(*)::integer lines,count(DISTINCT x->>'sourceOrderId')::integer orders,sum((x->>'localGross')::numeric)::text amount,count(DISTINCT x->>'sourceLineId')::integer unique_lines
    FROM finance_e10_pages p CROSS JOIN LATERAL jsonb_array_elements(p.payload) x WHERE tenant_id=$1 AND run_id=$2 GROUP BY 1`,[actor.tenantId,id]);
-  if(rows.some((r:any)=>!source.coverage.some((cov:any)=>Number(cov.year)===r.year)))throw new Error("E10来源年度对账失败");
-  for(const cov of source.coverage){const got=rows.find((r:any)=>r.year===cov.year);
-   if(Number(cov.lines)>0&&(!got||got.lines!==Number(cov.lines)||got.lines!==got.unique_lines||!new Decimal(got.amount).equals(cov.localGross)))throw new Error('E10独立源对账失败');}
+  for(const cov of source.coverage){const got=rows.find((r:any)=>r.year===Number(cov.year));
+   if((got?.lines??0)!==Number(cov.lines)||(got?.orders??0)!==Number(cov.orders)||(got&&got.lines!==got.unique_lines)||Number(cov.lines)>0&&(!got||!new Decimal(got.amount).equals(cov.localGross)))throw new Error(`E10_COVERAGE_MISMATCH:年度${cov.year}预期${cov.lines}条/实际${got?.lines??0}条`);}
+  const presence=await m.query(`SELECT x->>'scan' scan,(x->>'orderYear')::integer AS "year",count(*)::integer lines,count(DISTINCT x->>'sourceLineId')::integer unique_lines,count(DISTINCT x->>'sourceOrderId')::integer orders
+    FROM finance_e10_presence_pages p CROSS JOIN LATERAL jsonb_array_elements(p.payload) x WHERE p.tenant_id=$1 AND p.run_id=$2 GROUP BY 1,2`,[actor.tenantId,id]);
+  for(const scan of ['START','END'])for(const cov of source.presenceCoverage){const got=presence.find((row:any)=>row.scan===scan&&row.year===Number(cov.year));
+   if((got?.lines??0)!==Number(cov.lines)||(got&& (got.unique_lines!==got.lines||got.orders!==Number(cov.orders))))throw new Error('E10来源存在性独立对账失败');}
+  const [{pageIdentityDrift}]=await m.query(`WITH pages AS (
+    SELECT x->>'sourceOrderId' order_id,x->>'sourceLineId' line_id,left(x->>'orderDate',4) order_year
+    FROM finance_e10_pages p CROSS JOIN LATERAL jsonb_array_elements(p.payload) x WHERE p.tenant_id=$1 AND p.run_id=$2),
+   presence AS (SELECT x->>'sourceOrderId' order_id,x->>'sourceLineId' line_id,x->>'orderYear' order_year
+    FROM finance_e10_presence_pages p CROSS JOIN LATERAL jsonb_array_elements(p.payload) x WHERE p.tenant_id=$1 AND p.run_id=$2 AND x->>'scan'='START'),
+   differences AS ((SELECT * FROM pages EXCEPT SELECT * FROM presence) UNION ALL (SELECT * FROM presence EXCEPT SELECT * FROM pages))
+   SELECT EXISTS(SELECT 1 FROM differences) AS "pageIdentityDrift"`,[actor.tenantId,id]);
+  if(source.mode==='FULL'&&pageIdentityDrift)throw new Error('E10来源行键对账失败；存在遗漏或分页差异');
   if(source.mode==='INCREMENTAL'){
-   const presence=await m.query(`SELECT (x->>'orderYear')::integer AS "year",count(*)::integer lines,count(DISTINCT x->>'sourceLineId')::integer unique_lines,count(DISTINCT x->>'sourceOrderId')::integer orders
-    FROM finance_e10_presence_pages p CROSS JOIN LATERAL jsonb_array_elements(p.payload) x WHERE p.tenant_id=$1 AND p.run_id=$2 GROUP BY 1`,[actor.tenantId,id]);
-   if(!Array.isArray(source.presenceCoverage)||presence.some((row:any)=>!source.presenceCoverage.some((cov:any)=>Number(cov.year)===row.year)))throw new Error('E10来源存在性年度对账失败');
-   for(const cov of source.presenceCoverage){const got=presence.find((row:any)=>row.year===Number(cov.year));
-    if(Number(cov.lines)>0&&(!got||got.lines!==Number(cov.lines)||got.unique_lines!==got.lines||got.orders!==Number(cov.orders)))throw new Error('E10来源存在性独立对账失败');}
-   const [{lines,uniqueLines}]=await m.query(`SELECT count(*)::integer lines,count(DISTINCT x->>'sourceLineId')::integer AS "uniqueLines" FROM finance_e10_presence_pages p CROSS JOIN LATERAL jsonb_array_elements(p.payload) x WHERE p.tenant_id=$1 AND p.run_id=$2`,[actor.tenantId,id]);
+   const [{missingPageIdentities}]=await m.query(`SELECT EXISTS(SELECT 1 FROM finance_e10_pages p CROSS JOIN LATERAL jsonb_array_elements(p.payload) x
+    WHERE p.tenant_id=$1 AND p.run_id=$2 AND NOT EXISTS(SELECT 1 FROM finance_e10_presence_pages q CROSS JOIN LATERAL jsonb_array_elements(q.payload) y
+      WHERE q.tenant_id=$1 AND q.run_id=$2 AND y->>'scan'='START' AND y->>'sourceLineId'=x->>'sourceLineId' AND y->>'sourceOrderId'=x->>'sourceOrderId')) AS "missingPageIdentities"`,[actor.tenantId,id]);
+   if(missingPageIdentities)throw new Error('E10增量读取来源行键不存在；未发布');
+   const [{lines,uniqueLines}]=await m.query(`SELECT count(*)::integer lines,count(DISTINCT x->>'sourceLineId')::integer AS "uniqueLines" FROM finance_e10_presence_pages p CROSS JOIN LATERAL jsonb_array_elements(p.payload) x WHERE p.tenant_id=$1 AND p.run_id=$2 AND x->>'scan'='START'`,[actor.tenantId,id]);
    if(lines!==uniqueLines)throw new Error('E10来源存在性身份跨页重复');
    const [{count:existingLines}]=await m.query('SELECT count(*)::integer count FROM finance_e10_lines WHERE tenant_id=$1 AND source_database=$2',[actor.tenantId,source.database]);
    const removed=existingLines-lines;if(existingLines>0&&(lines===0||removed>Math.max(5000,Math.ceil(existingLines*0.05))))throw new Error('E10来源存在性降幅超过增量安全阈值，请执行全量核验');

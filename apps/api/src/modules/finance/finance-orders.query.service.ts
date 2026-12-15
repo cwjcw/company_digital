@@ -126,11 +126,25 @@ export class FinanceOrdersQueryService implements OnModuleInit {
  private async scopedRevision(a:TableFilterActor,resource:string){
   orderAuthorize(a,resource);
   // Small tenant-local freshness token; no amounts, identities or source rows leave this endpoint.
-  const [result]=await this.repository.query(`SELECT md5(coalesce((SELECT id::text FROM finance_e10_runs
-   WHERE tenant_id=$1 AND status='SUCCESS' ORDER BY completed_at DESC,id DESC LIMIT 1),'')||':'||
-   coalesce((SELECT id::text FROM finance_e10_movement_runs WHERE tenant_id=$1 AND status='SUCCESS' ORDER BY completed_at DESC,id DESC LIMIT 1),'')||':'||
-   coalesce((SELECT string_agg(id::text||':'||version::text||':'||updated_at::text,',' ORDER BY id)
-    FROM finance_customer_mappings WHERE tenant_id=$1),'')) revision`,[a.tenantId]);
+  const [result]=await this.repository.query(`WITH latest_complete AS (
+    SELECT completed_at FROM finance_e10_movement_runs WHERE tenant_id=$1 AND status='SUCCESS' ORDER BY completed_at DESC,id DESC LIMIT 1),
+   latest_movement AS (SELECT id,status,started_at,error_summary FROM finance_e10_movement_runs WHERE tenant_id=$1 ORDER BY started_at DESC,id DESC LIMIT 1),
+   latest_orders AS (SELECT id,status,started_at,error_summary,completed_at FROM finance_e10_runs WHERE tenant_id=$1 ORDER BY started_at DESC,id DESC LIMIT 1),
+   latest_failure AS (SELECT error_summary FROM (
+      SELECT error_summary,started_at,id FROM finance_e10_movement_runs WHERE tenant_id=$1 AND status='FAILED'
+      UNION ALL SELECT error_summary,started_at,id FROM finance_e10_runs WHERE tenant_id=$1 AND status='FAILED') failures
+      WHERE failures.started_at>coalesce((SELECT completed_at FROM latest_complete),'epoch'::timestamptz) ORDER BY started_at DESC,id DESC LIMIT 1)
+   SELECT md5(coalesce((SELECT id::text||':'||status FROM latest_orders),'')||':'||coalesce((SELECT id::text||':'||status FROM latest_movement),'')||':'||
+    coalesce((SELECT string_agg(id::text||':'||version::text||':'||updated_at::text,',' ORDER BY id) FROM finance_customer_mappings WHERE tenant_id=$1),'')) revision,
+    (SELECT completed_at FROM latest_complete) AS "lastSuccessfulAt",
+    CASE WHEN coalesce((SELECT status='RUNNING' FROM latest_movement),false) OR coalesce((SELECT status='RUNNING' FROM latest_orders),false) THEN 'RUNNING'
+      WHEN coalesce((SELECT error_summary LIKE '%"finalAttempt":false%' FROM latest_failure),false) THEN 'RUNNING'
+      WHEN coalesce((SELECT status='FAILED' AND started_at>coalesce((SELECT completed_at FROM latest_complete),'epoch'::timestamptz) FROM latest_movement),false)
+        OR coalesce((SELECT status='FAILED' AND started_at>coalesce((SELECT completed_at FROM latest_complete),'epoch'::timestamptz) FROM latest_orders),false) THEN 'FAILED'
+      WHEN coalesce((SELECT status='SUCCESS' AND completed_at>coalesce((SELECT completed_at FROM latest_complete),'epoch'::timestamptz) FROM latest_orders),false) THEN 'INCOMPLETE'
+      WHEN EXISTS(SELECT 1 FROM latest_complete) THEN 'SUCCESS' ELSE 'UNKNOWN' END AS "syncState",
+    (SELECT max(started_at) FROM (SELECT started_at FROM latest_movement UNION ALL SELECT started_at FROM latest_orders) latest_attempts) AS "latestAttemptAt",
+    (SELECT CASE WHEN error_summary LIKE '%"finalAttempt":false%' THEN 'false' WHEN error_summary LIKE '%"finalAttempt":true%' THEN 'true' END FROM latest_failure) AS "finalAttempt"`,[a.tenantId]);
   // Include live authorization resolved by AuthGuard, so same-account scope/field
   // changes invalidate cached amounts as well as source/classification changes.
   const resources=resource==='finance-e10-dashboard'?['finance-e10-dashboard','finance-e10-ranking']:[resource];
@@ -138,7 +152,8 @@ export class FinanceOrdersQueryService implements OnModuleInit {
   const accessRevision=createHash('sha256').update(JSON.stringify({tenant:a.tenantId,user:a.userId??null,admin:financeAdmin(a),
    permissions:a.permissions.filter(p=>p==='*'||resources.some(r=>p.startsWith(r+':'))).sort(),
    scopes:(a.tableDataScopes??[]).filter(s=>resources.includes(s.resource)).map(s=>JSON.stringify(canonical(s))).sort()})).digest('hex');
-  return {revision:createHash('sha256').update(result.revision+':finance-order-month-occurrence-v3:'+accessRevision).digest('hex'),accessRevision};
+  return {revision:createHash('sha256').update(result.revision+':finance-order-month-occurrence-v3:'+accessRevision).digest('hex'),accessRevision,
+   sync:{lastSuccessfulAt:result.lastSuccessfulAt??null,state:result.syncState??'UNKNOWN',latestAttemptAt:result.latestAttemptAt??null}};
  }
  async runs(a:TableFilterActor){orderAuthorize(a,'finance-e10-lines');
   const inspect=financeAdmin(a);

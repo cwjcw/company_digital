@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import path from 'node:path';
+import { E10ReadError, e10ReadFailure } from './e10-read-error';
 /** Integration boundary: Python owns verified SQL; all writes stay in Finance Commands. */
 @Injectable()
 export class FinanceOrderReader {
@@ -10,11 +11,12 @@ export class FinanceOrderReader {
       [path.resolve(process.cwd(),'../../data-operations/e10/finance_order_reader.py')], {env:{...process.env},stdio:['pipe','pipe','pipe']});
     child.stdin.on('error',()=>undefined);
     child.stdin.end(JSON.stringify(checkpoint??null));
-    const timer=setTimeout(()=>child.kill('SIGKILL'),15*60*1000);
-    const done=new Promise<void>((resolve,reject)=>{child.on('error',()=>reject(new Error('E10只读适配器不可用')));child.on('close',code=>code===0?resolve():reject(new Error('E10读取失败，请检查受控数据源连接')));});
+    let timedOut=false,stderr='';
+    const timer=setTimeout(()=>{timedOut=true;child.kill('SIGKILL');},15*60*1000);
+    const done=new Promise<void>((resolve,reject)=>{child.on('error',()=>reject(new Error('E10只读适配器不可用')));child.on('close',code=>code===0?resolve():reject(timedOut?new E10ReadError('E10_READ_TIMEOUT',true):e10ReadFailure(stderr)));});
     // Attach immediately so early process failure cannot create an unhandled rejection.
     void done.catch(()=>undefined);
-    child.stderr.resume();
+    child.stderr.setEncoding('utf8');child.stderr.on('data',chunk=>{stderr=(stderr+String(chunk)).slice(-2048);});
     try { for await (const line of createInterface({input:child.stdout,crlfDelay:Infinity})) {
       if(Buffer.byteLength(line)>4*1024*1024) throw new Error('E10页超过限制');
       await consume(JSON.parse(line));
