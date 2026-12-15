@@ -19,7 +19,7 @@ python_runner() {
 usage() {
   cat <<'USAGE'
 用法：
-  scripts/verify.sh quick <web|api|contracts|tplus|erp-python> <相对测试文件路径>
+  scripts/verify.sh quick <web|api|contracts|tplus|erp-python|wecom-python> <相对测试文件路径>
   scripts/verify.sh full
   scripts/verify.sh release
 
@@ -69,6 +69,10 @@ quick() {
       node --test "data-operations/tplus/$target"
       ;;
     erp-python)
+      [[ -f "$target" ]] || { echo "Python目标文件不存在：$target" >&2; return 2; }
+      "$(python_runner)" -m unittest discover -s "$(dirname "$target")" -p "$(basename "$target")"
+      ;;
+    wecom-python)
       [[ -f "$target" ]] || { echo "Python目标文件不存在：$target" >&2; return 2; }
       "$(python_runner)" -m unittest discover -s "$(dirname "$target")" -p "$(basename "$target")"
       ;;

@@ -26,6 +26,7 @@
 - Use UUIDv7 business IDs; identity-provider subjects belong in `iam.identities`.
 - Keep `four_department_tracker` read-only/retained until the user authorizes retirement.
 - Never commit `.env`, credentials, tokens, T+ snapshots, database files, or uploaded business images.
+- **KDOS 管理员认证与 Chrome 验收：** 需要调用管理员 API 或进行已授权的 Chrome 登录态/页面验收时，优先通过项目现有环境加载机制读取 `.env` 中已配置的 `ADMIN_USERNAME` 与 `ADMIN_INITIAL_PASSWORD`，并调用正式登录接口获取会话；不要重复要求用户提供已配置的凭据。环境变量存在不代表登录或权限有效，必须实际验证登录结果、当前身份及所需管理员权限。不得在终端、日志、报告、聊天、临时明文文件、命令行参数或 Git 中输出、复制、提交或泄露用户名、密码、Token、Cookie、Secret；不得修改密码、绕过正式认证、通过直接数据库修改取得管理员权限。任务结束时通过正式注销接口撤销 Refresh Token，并清除进程内临时认证状态。管理员身份不扩大当前用户明确授权的业务操作范围。
 - 完成用户已授权的开发任务后，Codex 必须自行完成安全的 GitHub 同步闭环：检查工作区改动与敏感文件、运行相关验证、仅提交本任务文件、执行 git commit 与 git push 到项目已配置且允许的 GitHub 分支，记录 commit SHA/远程分支与推送结果；无需用户手动同步。禁止强制推送、绕过分支保护、覆盖他人修改或提交真实ERP/财务数据。若远程推送受权限或网络限制，准确说明未同步，不能将本地 commit 等同于已推送。
 - SQL Server、企业微信和通讯录导出统一使用 `/data/automation/code/work/basci/basic_code` 的 `MSSQLDatabase`、`WeChatPusher` 和 `export_contacts`；密钥只保存在该工具包自己的 `.env`，不得复制到本项目。
 - `WeChatPusher()` 使用计划中心默认自建应用；指定业务应用时使用 `WeChatPusher(app="...")`。群机器人只能显式调用 `send_robot_*()`，不得作为自建应用消息的自动回退。

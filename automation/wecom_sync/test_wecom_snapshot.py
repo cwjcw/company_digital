@@ -16,6 +16,31 @@ class OrganizationDisplayNormalizationTests(unittest.TestCase):
 
 
 class VerifiedDepartmentTopologyTests(unittest.TestCase):
+    def test_reader_uses_injected_environment_when_container_path_is_configured(self):
+        import os
+        from automation.wecom_sync.live_snapshot import DirectoryReader
+        from wechat import WeChatPusher
+
+        with patch.dict(os.environ, {"KDOS_WECOM_ENV_PATH": "/dev/null"}):
+            with patch.object(WeChatPusher, "__init__", autospec=True) as initialize:
+                DirectoryReader()
+
+        initialize.assert_called_once()
+        self.assertEqual(initialize.call_args.kwargs["env_path"], "/dev/null")
+
+    def test_host_reader_keeps_the_shared_package_default_loader(self):
+        import os
+        from automation.wecom_sync.live_snapshot import DirectoryReader
+        from wechat import WeChatPusher
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("KDOS_WECOM_ENV_PATH", None)
+            with patch.object(WeChatPusher, "__init__", autospec=True) as initialize:
+                DirectoryReader()
+
+        initialize.assert_called_once()
+        self.assertIsNone(initialize.call_args.kwargs["env_path"])
+
     def test_root_is_identity_based_and_parent_edges_are_unchanged(self):
         from automation.wecom_sync.live_snapshot import validated_topology
 

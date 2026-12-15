@@ -34,7 +34,10 @@ class SnapshotError(RuntimeError):
 
 class DirectoryReader(WeChatPusher):
     def __init__(self):
-        super().__init__()
+        # The API container receives basic_code's .env values through Compose
+        # env_file. Do not reopen that mode-600 file as the unprivileged node user.
+        # Host scheduled jobs leave this unset and retain basic_code's normal loader.
+        super().__init__(env_path=os.getenv("KDOS_WECOM_ENV_PATH") or None)
         self.debug = False
         self.topology = None
         self.members = {}

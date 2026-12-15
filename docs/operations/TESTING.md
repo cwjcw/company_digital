@@ -14,6 +14,7 @@ pnpm verify:quick api src/modules/example/example.service.spec.ts
 pnpm verify:quick contracts src/example.spec.ts
 pnpm verify:quick tplus tplus-reader.test.mjs
 pnpm verify:quick erp-python data-operations/tplus/test_kejia_bom_reader.py
+pnpm verify:quick wecom-python automation/wecom_sync/test_wecom_snapshot.py
 ```
 
 Web/API/Contracts quick 会运行目标文件 lint、目标测试及该模块 typecheck；T+与 Python quick 运行指定离线测试。快速入口不会启动全量套件、数据库、ERP、企业微信或定时任务。

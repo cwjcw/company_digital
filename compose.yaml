@@ -59,6 +59,9 @@ services:
       DATABASE_HOST: postgres
       DATABASE_PORT: 5432
       KDOS_WECOM_EXCLUDED_DEPARTMENT_ROOT_IDS: "65"
+      # WeCom credentials are injected by env_file; the API user cannot reopen
+      # the source mode-600 tool-package .env mounted read-only below.
+      KDOS_WECOM_ENV_PATH: /dev/null
       KDOS_NOTIFICATION_INTERNAL_TOKEN: ${KDOS_NOTIFICATION_INTERNAL_TOKEN:?KDOS_NOTIFICATION_INTERNAL_TOKEN is required}
       KDOS_RD_INTERNAL_TOKEN: ${KDOS_RD_INTERNAL_TOKEN:?KDOS_RD_INTERNAL_TOKEN is required}
       RD_BASIC_CODE_ROOT: /opt/kdos/basic_code
