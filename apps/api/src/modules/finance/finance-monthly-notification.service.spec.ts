@@ -85,7 +85,7 @@ describe('Finance monthly daily summary', () => {
   });
   it('enqueues only a safe, Shanghai-day-idempotent final failure event for configured enabled recipients',async()=>{
     const calls:string[]=[];
-    const manager={query:jest.fn(async(sql:string,_params?:unknown[])=>{
+    const manager={query:jest.fn(async(sql:string)=>{
       calls.push(sql);
       return sql.includes('SELECT id,config FROM notification_rules')
         ? [{id:'failure-rule',config:{recipientTargets:[{type:'USER',id:'selected-user'}]}}]
