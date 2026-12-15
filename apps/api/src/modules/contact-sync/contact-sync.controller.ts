@@ -62,6 +62,25 @@ export class ContactSyncController {
     });
   }
 
+  @Get("identity-resolution/plan")
+  identityResolutionPlan(@Req() request: SyncRequest) {
+    requireOrganizationAdmin(request);
+    return this.service.confirmedIdentityResolutionPlan(tenantOf(request));
+  }
+
+  @Post("identity-resolution/apply-confirmed-cases")
+  @HttpCode(200)
+  applyIdentityResolution(@Body() body: {confirmation?:string}, @Req() request: SyncRequest) {
+    requireOrganizationAdmin(request);
+    if (body?.confirmation !== "确认处理已核实的工号10005与10022身份变更") {
+      throw new ForbiddenException("缺少明确的身份维护确认语句");
+    }
+    return this.service.applyConfirmedIdentityResolutions(tenantOf(request), {
+      tenantId:tenantOf(request),userId:request.user.sub,name:request.user.displayName ?? request.user.username,
+      requestId:request.requestId,source:"web"
+    });
+  }
+
   @Get("snapshot")
   snapshot(@Req() request: SyncRequest) {
     assertOrganizationSyncTenant(tenantOf(request));

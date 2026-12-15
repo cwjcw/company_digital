@@ -11,12 +11,13 @@ import { ImportService } from "../../import.service";
 import { AdminQueryService } from "../admin/admin-query.service";
 import { AdministratorGrantApplicationService } from "../admin/administrator-grant.application.service";
 import { TablePermissionGroupApplicationService } from "../admin/table-permission-group.application.service";
-import { AdministratorGrant, AuditLog, Contact, OrganizationUnit, Permission, RefreshToken, Role, RoleOrganizationScope, User, UserRole } from "../../entities";
+import { AdministratorGrant, ApiKey, AuditLog, Contact, OrganizationUnit, Permission, RefreshToken, Role, RoleOrganizationScope, User, UserRole } from "../../entities";
 import { NotificationInfrastructure1722920067000 } from "../../migrations/1722920067000-NotificationInfrastructure";
 import { NotificationRoutingAndRecipientDeliveries1722920068000 } from "../../migrations/1722920068000-NotificationRoutingAndRecipientDeliveries";
 import { NotificationCenterAdministration1722920069000 } from "../../migrations/1722920069000-NotificationCenterAdministration";
 import { NotificationService } from "../notifications/notification.service";
 import { OrganizationGovernance1797292800000 } from "../../migrations/1797292800000-OrganizationGovernance";
+import { ConfirmedWecomIdentityChanges1797292900000 } from "../../migrations/1797292900000-ConfirmedWecomIdentityChanges";
 import { AdminApplicationService } from "../admin/admin-application.service";
 import { resolveDepartmentApprover } from "../organization-directory/department-approval-resolver";
 import { ContactSyncApplicationService, type SyncActor } from "./contact-sync.application.service";
@@ -82,7 +83,7 @@ function source(departments = groups): WecomSyncPayload {
     try { await setup.query(`CREATE SCHEMA ${schema}`); }
     finally { await setup.destroy(); }
     db = await new DataSource({...base,schema,extra:{options:`-c search_path=${schema},public`},synchronize:true,
-      entities:[AdministratorGrant,AuditLog,Contact,OrganizationUnit,RefreshToken,Role,User,UserRole]}).initialize();
+      entities:[AdministratorGrant,ApiKey,AuditLog,Contact,OrganizationUnit,RefreshToken,Role,User,UserRole]}).initialize();
     await db.transaction(async manager => {
       const runner = manager.queryRunner!;
       for (const migration of [new NotificationInfrastructure1722920067000(),
@@ -93,6 +94,7 @@ function source(departments = groups): WecomSyncPayload {
         VALUES($1,'abnormal.expense.runtime_failed.operations','合成运维规则','abnormal.expense.runtime_failed','WECHAT_WORK',
         'FIXED_USERS',$2::jsonb)`,[tenant,JSON.stringify({recipientTargets:[{type:"USER",value:administrator}]})]);
       await new OrganizationGovernance1797292800000().up(runner);
+      await new ConfirmedWecomIdentityChanges1797292900000().up(runner);
     });
     await db.getRepository(User).insert([
       {id:administrator,tenantId:tenant,username:"fixture-administrator",displayName:"测试管理员",passwordHash:"fixture"},
@@ -105,6 +107,17 @@ function source(departments = groups): WecomSyncPayload {
     editor = new AdminApplicationService(db,null!,null!,null!,null!);
     service = new ContactSyncApplicationService(db,db.getRepository(User),db.getRepository(Contact),db.getRepository(OrganizationUnit),
       null!,db.getRepository(Role),db.getRepository(UserRole));
+    await db.getRepository(User).insert([
+      {id:"f79ac1f8-d926-4767-be19-3a4c14a8745b",tenantId:tenant,username:"historic-10005",displayName:"周江柳",employeeNo:"10005",wechatUserId:"zhoujiangliu",enabled:false,passwordHash:"fixture"},
+      {id:"61bbbcaf-aa78-47a9-beb3-45e7ea13086b",tenantId:tenant,username:"current-10005",displayName:"周江柳",employeeNo:null,wechatUserId:"zhoujiangliu1",enabled:true,passwordHash:"fixture"},
+      {id:"f026a269-e47b-4c04-89ff-cfe7f9ac4558",tenantId:tenant,username:"chen-10022",displayName:"陈思思",employeeNo:"10022",wechatUserId:"chensisi",enabled:true,passwordHash:"fixture"}
+    ]);
+    await db.getRepository(Contact).insert([
+      {wechatUserId:"zhoujiangliu",employeeNo:"10005",name:"周江柳",enabled:false},
+      {wechatUserId:"zhoujiangliu1",employeeNo:"10005",name:"周江柳",enabled:true},
+      {wechatUserId:"chensisi",employeeNo:"10022",name:"陈思思",enabled:false},
+      {wechatUserId:"chensisi1",employeeNo:"10022",name:"陈思思",enabled:true}
+    ]);
   });
   afterAll(async () => {
     if (!db?.isInitialized) return;
@@ -125,6 +138,30 @@ function source(departments = groups): WecomSyncPayload {
     expect(await db.getRepository(Contact).findOneBy({wechatUserId:"current"})).toMatchObject({employeeNo:"REUSED-100"});
     expect(await service.sync(source(),actor)).toMatchObject({organizationAdds:0,organizationUpdates:0,contactAdds:0,userAdds:0});
     expect(await rawQuery("SELECT count(*)::int AS value FROM wecom_department_memberships")).toEqual([{value:5}]);
+  });
+
+  it("aborts identity maintenance before writes when the tenant precondition changed", async () => {
+    await expect(service.applyConfirmedIdentityResolutions("OTHER_TENANT",actor)).rejects.toThrow("身份维护前置条件已变化");
+    expect(await db.getRepository(User).findOneByOrFail({id:"f79ac1f8-d926-4767-be19-3a4c14a8745b"})).toMatchObject({enabled:false,employeeNo:"10005",wechatUserId:"zhoujiangliu"});
+    expect(await rawQuery("SELECT count(*)::int AS value FROM wecom_identity_change_history")).toEqual([{value:0}]);
+  });
+
+  it("applies confirmed identity changes without merging permissions or rewriting history and is idempotent", async () => {
+    const plan = await service.confirmedIdentityResolutionPlan(tenant);
+    expect(plan.cases).toHaveLength(2);
+    expect(plan.cases[0]).toMatchObject({employeeNo:"10005",oldUser:{wechat_user_id:"zhoujiangliu"},retainedUser:{wechat_user_id:"zhoujiangliu1"}});
+    const result = await service.applyConfirmedIdentityResolutions(tenant,actor);
+    expect(result).toMatchObject({applied:["identity-10005","identity-10022"],historyRetained:true,permissionsUnion:false});
+    const retired = await db.getRepository(User).findOneByOrFail({id:"f79ac1f8-d926-4767-be19-3a4c14a8745b"});
+    const current = await db.getRepository(User).findOneByOrFail({id:"61bbbcaf-aa78-47a9-beb3-45e7ea13086b"});
+    const chen = await db.getRepository(User).findOneByOrFail({id:"f026a269-e47b-4c04-89ff-cfe7f9ac4558"});
+    expect(retired).toMatchObject({enabled:false,employeeNo:null,wechatUserId:null});
+    expect(current).toMatchObject({enabled:true,employeeNo:"10005",wechatUserId:"zhoujiangliu1"});
+    expect(chen).toMatchObject({enabled:true,employeeNo:"10022",wechatUserId:"chensisi1"});
+    expect(await rawQuery("SELECT count(*)::int AS value FROM wecom_identity_change_history")).toEqual([{value:2}]);
+    expect(await rawQuery("SELECT count(*)::int AS value FROM audit_logs WHERE action='wecom.identity.change.confirmed'")).toEqual([{value:2}]);
+    await expect(service.applyConfirmedIdentityResolutions(tenant,actor)).resolves.toMatchObject({applied:["identity-10005","identity-10022"]});
+    expect(await rawQuery("SELECT count(*)::int AS value FROM wecom_identity_change_history")).toEqual([{value:2}]);
   });
 
   it("moves and renames stable departments, keeps explicit multi-approver configuration, and preserves the existing single-task rule", async () => {
@@ -236,7 +273,7 @@ function source(departments = groups): WecomSyncPayload {
     const first = await runs.start(tenant,"AUTOMATIC",actor);
     await expect(runs.start(tenant,"MANUAL",actor)).rejects.toMatchObject({status:409});
     release(source());
-    await waitRun(runs,first.id,"SUCCEEDED");
+    await waitRun(runs,first.id,"SUCCEEDED_WITH_WARNINGS");
     const previous = await runs.status(tenant);
     adapter.mockRejectedValueOnce(new Error("SYNTHETIC_NETWORK_FAILURE"));
     const second = await runs.start(tenant,"MANUAL",actor);
@@ -245,6 +282,9 @@ function source(departments = groups): WecomSyncPayload {
     expect((await runs.result(tenant,second.id)).errorMessage).not.toContain("SYNTHETIC_NETWORK_FAILURE");
     const alerts = await rawQuery("SELECT dedup_key,event_type FROM notification_outbox ORDER BY created_at");
     expect(alerts).toEqual(expect.arrayContaining([{dedup_key:`wecom-organization:${first.id}`,event_type:"wecom.organization.sync_issue"}]));
+    const warningPayload = await rawQuery("SELECT payload->>'errorReason' AS reason FROM notification_outbox WHERE dedup_key=$1",[`wecom-organization:${first.id}`]);
+    expect(warningPayload[0].reason).toContain("REUSED-100");
+    expect(warningPayload[0].reason).toContain("合成人员 current");
     expect(await rawQuery("SELECT count(*)::int AS value FROM notification_rules WHERE rule_key='wecom.organization.sync_issue.operations'")).toEqual([{value:1}]);
     adapter.mockRestore();
   });

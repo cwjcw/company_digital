@@ -20,7 +20,7 @@ type Editor = {
 type SyncStatus = {
   lastSuccessAt: string | null;
   canSync: boolean;
-  latest: {id: string; status: "RUNNING" | "SUCCEEDED" | "FAILED"; errorMessage?: string} | null;
+  latest: {id: string; status: "RUNNING" | "SUCCEEDED" | "SUCCEEDED_WITH_WARNINGS" | "FAILED" | "SKIPPED"; errorMessage?: string} | null;
 };
 
 const runPath = "/integrations/wecom/contacts/runs";
@@ -62,9 +62,10 @@ export function OrganizationPage() {
     if (observedRun.current === latest.id || waitingFor === latest.id) {
       observedRun.current = undefined;
       setWaitingFor(undefined);
-      if (latest.status === "SUCCEEDED") {
+      if (latest.status === "SUCCEEDED" || latest.status === "SUCCEEDED_WITH_WARNINGS") {
         void Promise.all(["organization","organization-units"].map(key => queryClient.invalidateQueries({queryKey:[key]})));
-        if (waitingFor === latest.id) message.success("组织架构同步完成");
+        if (waitingFor === latest.id) latest.status === "SUCCEEDED_WITH_WARNINGS"
+          ? message.warning("组织架构同步已完成，但存在待核实数据异常") : message.success("组织架构同步完成");
       } else if (waitingFor === latest.id) {
         message.error(latest.errorMessage ?? "组织架构同步失败");
       }
@@ -124,7 +125,7 @@ export function OrganizationPage() {
     return invalid ? `${invalid.label}（已失效）` : editor?.options.find(option => option.value === value)?.label;
   };
   const running = Boolean(waitingFor) || latest?.status === "RUNNING";
-  const syncLabel = running ? "同步中" : latest?.status === "SUCCEEDED" ? "同步成功" : latest?.status === "FAILED" ? "同步失败" : "待同步";
+  const syncLabel = running ? "同步中" : latest?.status === "SUCCEEDED_WITH_WARNINGS" ? "同步完成，有异常待核实" : latest?.status === "SUCCEEDED" ? "同步成功" : latest?.status === "FAILED" ? "同步失败" : latest?.status === "SKIPPED" ? "本次跳过" : "待同步";
 
   return <>
     <KdosDataTable resource="organization" rowKey="id" loading={rows.isLoading} dataSource={rows.data?.rows}
@@ -136,7 +137,7 @@ export function OrganizationPage() {
           onClick={() => startSync.mutate()}>立即同步</Button>}
         <span>最近成功 {dateTime(status.data.lastSuccessAt)}</span>
         <Tooltip title={latest?.errorMessage}>
-          <Tag color={running ? "processing" : latest?.status === "FAILED" ? "error" : latest?.status === "SUCCEEDED" ? "success" : "default"}>{syncLabel}</Tag>
+          <Tag color={running ? "processing" : latest?.status === "FAILED" ? "error" : latest?.status === "SUCCEEDED_WITH_WARNINGS" ? "warning" : latest?.status === "SUCCEEDED" ? "success" : "default"}>{syncLabel}</Tag>
         </Tooltip>
       </Space>}
     />

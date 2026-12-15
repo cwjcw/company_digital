@@ -44,6 +44,47 @@ describe("enterprise WeChat organization display normalization", () => {
     })).rejects.toThrow("缺少上级部门");
   });
 
+  it("excludes a configured department subtree by external ID while retaining members with an in-scope department", async () => {
+    const service = new ContactSyncApplicationService({} as any, null as any, null as any, null as any, null as any, null as any, null as any);
+    const previous = process.env.KDOS_WECOM_EXCLUDED_DEPARTMENT_ROOT_IDS;
+    process.env.KDOS_WECOM_EXCLUDED_DEPARTMENT_ROOT_IDS = "65";
+    try {
+      const result = await (service as any).normalize({
+        verifiedCoverage: true,
+        departments: [
+          {externalId:"1",name:"凯南",parentExternalId:null,path:["凯南"],sortOrder:0},
+          {externalId:"2",name:"事业一部",parentExternalId:"1",path:["凯南","事业一部"],sortOrder:1},
+          {externalId:"65",name:"部门改名后仍排除",parentExternalId:"1",path:["凯南","部门改名后仍排除"],sortOrder:2},
+          {externalId:"94",name:"新增的后代",parentExternalId:"65",path:["凯南","部门改名后仍排除","新增的后代"],sortOrder:3}
+        ],
+        contacts: [
+          {wechatUserId:"in-scope",name:"甲",employeeNo:"00008",enabled:true,employed:true,departmentExternalIds:["2"],departmentPaths:[["凯南","事业一部"]]},
+          {wechatUserId:"excluded-only",name:"乙",employeeNo:"00008",enabled:true,employed:true,departmentExternalIds:["94"],departmentPaths:[["凯南","部门改名后仍排除","新增的后代"]]},
+          {wechatUserId:"shared",name:"丙",employeeNo:"00028",enabled:true,employed:true,departmentExternalIds:["2","94"],departmentPaths:[["凯南","事业一部"],["凯南","部门改名后仍排除","新增的后代"]]}
+        ]
+      });
+      expect(result.departments.map((item: any) => item.externalId)).toEqual(["1","2"]);
+      expect(result.contacts.map((item: any) => item.wechatUserId)).toEqual(["in-scope","shared"]);
+      expect(result.contacts.find((item: any) => item.wechatUserId === "shared").departmentExternalIds).toEqual(["2"]);
+      expect(result.excludedDepartmentExternalIds).toEqual(["65","94"]);
+      expect(result.rawDepartmentCount).toBe(4);
+      expect(result.rawContactCount).toBe(3);
+      expect(result.excludedContactCount).toBe(1);
+    } finally {
+      if (previous === undefined) delete process.env.KDOS_WECOM_EXCLUDED_DEPARTMENT_ROOT_IDS;
+      else process.env.KDOS_WECOM_EXCLUDED_DEPARTMENT_ROOT_IDS = previous;
+    }
+  });
+
+  it("flags source employee numbers with whitespace instead of silently accepting the normalized value", async () => {
+    const service = new ContactSyncApplicationService({} as any, null as any, null as any, null as any, null as any, null as any, null as any);
+    const result = await (service as any).normalize({
+      departments:[{externalId:"1",name:"凯南",parentExternalId:null,path:["凯南"],sortOrder:0}],
+      contacts:[{wechatUserId:"format-case",name:"合成测试",employeeNo:" 00008 ",enabled:true,departmentExternalIds:["1"],departmentPaths:[["凯南"]]}]
+    });
+    expect(result.contacts[0]).toMatchObject({employeeNo:"00008",employeeNoSource:" 00008 ",employeeNoFormatIssue:true});
+  });
+
   it("does not silently rebind a managed organization when its external ID changes at the same path", async () => {
     const organization = { id: "organization-1", name: "事业一部", wechatDepartmentId: "old-id", parentId: null, level: 1, sortOrder: 0 };
     const organizations = { count: jest.fn().mockResolvedValue(1), find: jest.fn().mockResolvedValue([organization]) };

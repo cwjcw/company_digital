@@ -29,7 +29,7 @@ export class ContactSyncRunService {
           SELECT id,status,started_at AS "startedAt",finished_at AS "finishedAt",error_message AS "errorMessage"
           FROM wecom_organization_sync_runs WHERE tenant_id=$1 ORDER BY started_at DESC,id DESC LIMIT 1
         ) latest) AS latest,
-        COALESCE((SELECT max(finished_at) FROM wecom_organization_sync_runs WHERE tenant_id=$1 AND status='SUCCEEDED'),
+        COALESCE((SELECT max(finished_at) FROM wecom_organization_sync_runs WHERE tenant_id=$1 AND status IN ('SUCCEEDED','SUCCEEDED_WITH_WARNINGS')),
           (SELECT max(created_at) FROM audit_logs WHERE (tenant_id=$1 OR tenant_id IS NULL) AND action='wecom.full_sync')) AS "lastSuccessAt"`, [tenant]);
     return status;
   }
@@ -90,13 +90,16 @@ export class ContactSyncRunService {
     try {
       payload = await this.readSource();
       const metrics = await this.contacts.sync(payload, {...actor, tenantId: tenant}, false, id);
-      if (metrics.organizationRetained || ("employeeNumberConflicts" in metrics && metrics.employeeNumberConflicts)) {
-        await this.alert(tenant, id, "部门范围或人员工号存在待核查差异", actor.userId);
+      if (metrics.organizationRetained || metrics.employeeNumberConflicts || metrics.organizationIdentityConflicts?.length) {
+        const conflicts = (metrics.employeeNumberConflictDetails ?? []).map((group: any) =>
+          `${group.employeeNo}｜${group.conflictType}｜${group.participants.map((person: any) => `${person.name}（${(person.departmentPaths ?? []).map((path: string[]) => path.join("/")).join("；")}；WeCom ${person.wecomUserId ?? "未核实"}；KDOS ${person.kdosUserId ?? "未匹配"}）`).join("；")}｜处理：${group.resolution}｜待核实：${group.hrFollowUp}`
+        ).join("\n");
+        await this.alert(tenant, id, conflicts || "组织架构存在待核实差异", actor.userId);
       }
     } catch (err) {
       const detail = err instanceof HttpException && err.getStatus() !== 500
         ? err.message : "同步写入失败，原组织数据已保护，请联系系统管理员";
-      const fetched = payload ? {incomingDepartments:payload.departments.length,incomingContacts:payload.contacts.length,
+      const fetched = payload ? {rawIncomingDepartments:payload.departments.length,rawIncomingContacts:payload.contacts.length,
         memberships:payload.contacts.reduce((count,person)=>count+(person.departmentExternalIds?.length ?? 0),0)} : {};
       await runner.query(`UPDATE wecom_organization_sync_runs SET status='FAILED',finished_at=clock_timestamp(),error_message=$2,
         metrics=$3::jsonb WHERE id=$1 AND status='RUNNING'`,

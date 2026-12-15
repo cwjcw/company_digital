@@ -9,6 +9,8 @@ export type WecomDepartmentSnapshot = {
 export type WecomContactSnapshot = {
   wechatUserId: string;
   employeeNo: string | null;
+  employeeNoSource?: string | null;
+  employeeNoFormatIssue?: boolean;
   name: string;
   position: string | null;
   telephone: string | null;

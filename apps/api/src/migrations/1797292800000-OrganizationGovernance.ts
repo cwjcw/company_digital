@@ -23,12 +23,12 @@ export class OrganizationGovernance1797292800000 implements MigrationInterface {
         actor_id uuid REFERENCES users(id),
         started_at timestamptz NOT NULL DEFAULT clock_timestamp(),
         finished_at timestamptz,
-        status varchar NOT NULL CHECK (status IN ('RUNNING', 'SUCCEEDED', 'FAILED')),
+        status varchar NOT NULL CHECK (status IN ('RUNNING', 'SUCCEEDED', 'SUCCEEDED_WITH_WARNINGS', 'FAILED', 'SKIPPED')),
         metrics jsonb,
         error_message text
       );
       CREATE INDEX ON wecom_organization_sync_runs (tenant_id, started_at DESC, id);
-      CREATE INDEX ON wecom_organization_sync_runs (tenant_id, finished_at DESC) WHERE status = 'SUCCEEDED';
+      CREATE INDEX ON wecom_organization_sync_runs (tenant_id, finished_at DESC) WHERE status IN ('SUCCEEDED', 'SUCCEEDED_WITH_WARNINGS');
 
       CREATE VIEW organization_governance AS
       WITH RECURSIVE tree AS (
