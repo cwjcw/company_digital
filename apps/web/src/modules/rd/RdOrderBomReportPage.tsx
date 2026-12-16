@@ -64,6 +64,8 @@ function ReportTable({ view, detailView }: { view: View; detailView: DetailView 
   const [batchSelection,setBatchSelection]=useState<KdosTableSelection<ReportRow>|null>(null);
   const [batchForm]=Form.useForm<{date:Dayjs|null;field:string}>();const [batchClear,setBatchClear]=useState(false);const [batchSaving,setBatchSaving]=useState(false);const [batchDateSelected,setBatchDateSelected]=useState(false);
   const [importing,setImporting]=useState(false);const [importPreview,setImportPreview]=useState<any>(null);const confirmImportLock=useRef(false);const templateLock=useRef(false);const [templateLoading,setTemplateLoading]=useState<'rdExpectedDate'|'pmcRequiredDate'|null>(null);
+  const [maintenanceError, setMaintenanceError] = useState<{ title: string; reason: string } | null>(null);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
   const queryClient = useQueryClient();
   const context = view === 'detail' ? {view, detailView} : {view};
   const url = viewUrl(query, view, detailView);
@@ -97,21 +99,76 @@ function ReportTable({ view, detailView }: { view: View; detailView: DetailView 
     } catch (cause) { message.error(cause instanceof Error ? cause.message : '保存研发预计日期失败'); }
     finally { setSaving(false); }
   };
-  const downloadTemplate=async(selection:KdosTableSelection<ReportRow>,fieldKey:'rdExpectedDate'|'pmcRequiredDate')=>{
-    if(templateLock.current||importing)return;templateLock.current=true;setTemplateLoading(fieldKey);
-    try{const selectedIds=selection.selectedRowKeys.map(String);const blob=await api<Blob>('/rd/reports/order-bom/maintenance/template',{method:'POST',body:JSON.stringify({...selection.query,fieldKey,selectedIds:selectedIds.length?selectedIds:undefined})});
-      if(!blob)throw new Error('模板下载失败');const url=URL.createObjectURL(blob);const link=document.createElement('a');link.href=url;link.download=fieldKey==='pmcRequiredDate'?'pmc-order-bom-date-update-template.xlsx':'rd-order-bom-date-update-template.xlsx';document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),0);message.success(`${fieldKey==='pmcRequiredDate'?'生管':'研发'}日期模板已下载`);
-    }catch(error){message.error(error instanceof Error?error.message:'更新模板下载失败');}finally{templateLock.current=false;setTemplateLoading(null);}
+  const downloadTemplate = async (selection: KdosTableSelection<ReportRow>, fieldKey: 'rdExpectedDate' | 'pmcRequiredDate') => {
+    if (templateLock.current || confirmImportLock.current) return;
+    templateLock.current = true;
+    setTemplateLoading(fieldKey);
+    setMaintenanceError(null);
+    try {
+      const selectedIds = selection.selectedRowKeys.map(String);
+      const blob = await api<Blob>('/rd/reports/order-bom/maintenance/template', {
+        method: 'POST', body: JSON.stringify({ ...selection.query, fieldKey, selectedIds: selectedIds.length ? selectedIds : undefined }),
+      });
+      if (!blob) throw new Error('服务未返回模板文件');
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = fieldKey === 'pmcRequiredDate' ? 'pmc-order-bom-date-update-template.xlsx' : 'rd-order-bom-date-update-template.xlsx';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+      message.success(`${fieldKey === 'pmcRequiredDate' ? '生管' : '研发'}日期模板已下载`);
+    } catch (error) {
+      setMaintenanceError({ title: '日期模板下载失败', reason: error instanceof Error ? error.message : '请稍后重试' });
+    } finally {
+      templateLock.current = false;
+      setTemplateLoading(null);
+    }
   };
-  const previewImport=async(file:File,selection:KdosTableSelection<ReportRow>)=>{
-    if(importing||templateLock.current)return false;setImporting(true);try{const body=new FormData();body.append('file',file);body.append('context',JSON.stringify(selection.query.context??context));body.append('search',selection.query.search);body.append('filterGroup',JSON.stringify(selection.query.filterGroup));
-      setImportPreview(await api('/rd/reports/order-bom/maintenance/import-preview',{method:'POST',body}));
-    }catch(error){message.error(error instanceof Error?error.message:'Excel预览失败');}finally{setImporting(false);}return false;
+
+  const previewImport = async (file: File, selection: KdosTableSelection<ReportRow>) => {
+    if (confirmImportLock.current || templateLock.current) return Upload.LIST_IGNORE;
+    confirmImportLock.current = true;
+    setImporting(true);
+    setMaintenanceError(null);
+    setConfirmError(null);
+    setImportPreview(null);
+    try {
+      const body = new FormData();
+      body.append('file', file);
+      body.append('context', JSON.stringify(selection.query.context ?? context));
+      body.append('search', selection.query.search);
+      if (selection.query.filterGroup) body.append('filterGroup', JSON.stringify(selection.query.filterGroup));
+      setImportPreview(await api('/rd/reports/order-bom/maintenance/import-preview', { method: 'POST', body }));
+    } catch (error) {
+      setMaintenanceError({ title: 'Excel导入预览失败', reason: error instanceof Error ? error.message : '请稍后重试' });
+    } finally {
+      confirmImportLock.current = false;
+      setImporting(false);
+    }
+    return Upload.LIST_IGNORE;
   };
-  const confirmImport=async()=>{if(importing||confirmImportLock.current||!importPreview?.previewId)return;confirmImportLock.current=true;setImporting(true);try{
-    const result=await api<{created:number;updated:number;unchanged:number;total:number}>('/rd/reports/order-bom/maintenance/import-confirm',{method:'POST',body:JSON.stringify({previewId:importPreview.previewId})});
-    message.success(`更新完成：修改${result.updated}条，无变化${result.unchanged}条`);setImportPreview(null);await queryClient.invalidateQueries({queryKey:[rdOrderBomReportResource]});
-  }catch(error){message.error(error instanceof Error?error.message:'确认写入失败');}finally{confirmImportLock.current=false;setImporting(false);}};
+
+  const confirmImport = async () => {
+    if (confirmImportLock.current || !importPreview?.previewId || importPreview.errors?.length) return;
+    confirmImportLock.current = true;
+    setImporting(true);
+    setConfirmError(null);
+    try {
+      const result = await api<{ updated: number; unchanged: number }>('/rd/reports/order-bom/maintenance/import-confirm', {
+        method: 'POST', body: JSON.stringify({ previewId: importPreview.previewId }),
+      });
+      message.success(`更新完成：修改${result.updated}条，无变化${result.unchanged}条`);
+      setImportPreview(null);
+      await queryClient.invalidateQueries({ queryKey: [rdOrderBomReportResource] });
+    } catch (error) {
+      setConfirmError(error instanceof Error ? error.message : '确认写入失败，请稍后重试');
+    } finally {
+      confirmImportLock.current = false;
+      setImporting(false);
+    }
+  };
   const saveBatch=async()=>{if(!batchSelection)return;const selected=batchSelection.selectedRows;if(!selected.length||selected.length>50000)return;
     let value:string|null|undefined,field='rdExpectedDate';try{if(!batchClear){const values=await batchForm.validateFields();field=values.field;if(!['rdExpectedDate','pmcRequiredDate'].includes(field))return;value=values.date?.format('YYYY-MM-DD');}else{field=String(batchForm.getFieldValue('field')??'rdExpectedDate');value=null;}if(!batchClear&&!value){message.error('请选择日期，清空日期请使用“显式清空”');return;}}catch{return;}
     if(selected.some(row=>field==='rdExpectedDate'?!(row.rdExpectedDateVersion??row.version):!row.pmcRequiredDateVersion)){message.error('所选记录缺少当前字段版本，请刷新后重试');return;}
@@ -123,6 +180,7 @@ function ReportTable({ view, detailView }: { view: View; detailView: DetailView 
     }catch(error){message.error(error instanceof Error?error.message:'批量修改失败');}finally{setBatchSaving(false);}
   };
   return <>
+    {maintenanceError && <Alert type="error" showIcon closable role="alert" message={maintenanceError.title} description={maintenanceError.reason} onClose={() => setMaintenanceError(null)} />}
     {result.error && <Alert type="error" showIcon message="订单BOM报表加载失败" description={error} closable />}
     {result.data?.syncWarning && <Alert type="warning" showIcon message="BOM来源同步状态异常或过期" description={result.data.syncWarning} closable />}
     <KdosDataTable<ReportRow> resource={rdOrderBomReportResource} viewKey={tabs.find(tab=>tab.key===view)!.preference} systemFields={false} editable={canEditExpectedDate||canEditPmcRequiredDate}
@@ -152,9 +210,10 @@ function ReportTable({ view, detailView }: { view: View; detailView: DetailView 
       <Button type="link" onClick={()=>{setBatchClear(value=>!value);batchForm.setFieldValue('date',null);setBatchDateSelected(false);}}>{batchClear?'改为统一设置日期':'显式清空日期'}</Button>
     </Modal>
     <Modal title="导入预览" open={Boolean(importPreview)} onCancel={()=>{if(!importing)setImportPreview(null);}} onOk={()=>void confirmImport()} okText="确认写入" cancelText="取消" confirmLoading={importing} okButtonProps={{disabled:importing||!importPreview?.previewId||Boolean(importPreview?.errors?.length)}} width={760} destroyOnHidden>
-      {importPreview&&<><p>上传记录数 {importPreview.total}，成功匹配 {importPreview.matchedCount}，有变化 {importPreview.counts.updated}，无变化 {importPreview.counts.unchanged}，失败 {importPreview.counts.errors}，版本冲突 {importPreview.counts.conflicts}。</p>
+      {confirmError && <Alert type="error" showIcon role="alert" message="确认写入失败" description={confirmError} />}
+      {importPreview&&<><p>上传记录数 {importPreview.total}，成功匹配 {importPreview.matchedCount}，可更新 {importPreview.counts.updated}，无变化 {importPreview.counts.unchanged}，校验失败 {importPreview.counts.errors - importPreview.counts.conflicts}，版本冲突 {importPreview.counts.conflicts}。</p>
         {importPreview.errors?.length>0&&<Alert type="error" showIcon message="存在失败记录，修正文件后重新上传" description={<div style={{maxHeight:140,overflow:'auto'}}>{importPreview.errors.slice(0,50).map((error:any)=><div key={`${error.row}-${error.reason}`}>第{error.row}行：{error.reason}</div>)}</div>}/>}
-        <div style={{maxHeight:300,overflow:'auto'}}>{importPreview.rows?.map((row:any)=><div key={`${row.row}-${row.id}`}>第{row.row}行：{labels[row.fieldKey]??(importPreview.dateField==='pmcRequiredDate'?'生管要求日期':'研发预计日期')} {row.before??'空'} → {row.after??'空'}（{row.classification==='ERROR'?row.error:row.classification==='UNCHANGED'?'无变化':'待更新'}）</div>)}</div>
+        <div style={{maxHeight:300,overflow:'auto'}}>{importPreview.rows?.map((row:any)=><div key={row.row}>第{row.row}行：{row.classification === 'ERROR' ? row.error : <>{labels[row.fieldKey]} {row.before ?? '空'} → {row.after ?? '空'}（{row.classification === 'UNCHANGED' ? '无变化' : '待更新'}）</>}</div>)}</div>
         <p>预览阶段不写入数据；确认后重新校验权限、范围及记录版本。</p></>}
     </Modal>
   </>;
