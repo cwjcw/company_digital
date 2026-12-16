@@ -83,13 +83,15 @@ test('production selected-row update template previews then cancels without any 
  const [pmcDownload]=await Promise.all([page.waitForEvent('download'),page.getByRole('button',{name:'下载生管日期模板',exact:true}).click()]);
  expect(pmcDownload.suggestedFilename()).toBe('pmc-order-bom-date-update-template.xlsx');
  const pmcPath=await pmcDownload.path();expect(pmcPath).not.toBeNull();const pmcBook=new ExcelJS.Workbook();await pmcBook.xlsx.readFile(pmcPath!);
- expect(pmcBook.worksheets[0]!.getRow(1).values).toEqual([undefined,'记录ID','版本','品号','品名','BOM状态','生管要求日期']);
+ expect((pmcBook.worksheets[0]!.getRow(1).values as unknown[]).slice(-2)).toEqual(['记录ID','版本']);expect((pmcBook.worksheets[0]!.getRow(1).values as unknown[]).slice(1)).toContain('生管要求日期');expect((pmcBook.worksheets[0]!.getRow(1).values as unknown[]).slice(1)).not.toContain('研发预计日期');
+ const pmcUpload=page.locator('input[type="file"]').last();await pmcUpload.setInputFiles({name:'pmc-template-preview.xlsx',mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',buffer:readFileSync(pmcPath!)});
+ const pmcPreview=page.getByRole('dialog',{name:'导入预览'});await expect(pmcPreview).toBeVisible();await expect(pmcPreview.getByText(/生管要求日期/).last()).toBeVisible();await pmcPreview.getByRole('button',{name:/取消/}).click();await expect(pmcPreview).not.toBeVisible();
  const [download]=await Promise.all([page.waitForEvent('download'),page.getByRole('button',{name:'下载研发日期模板',exact:true}).click()]);
  expect(download.suggestedFilename()).toBe('rd-order-bom-date-update-template.xlsx');
  const downloadPath=await download.path();expect(downloadPath).not.toBeNull();
  const book=new ExcelJS.Workbook();await book.xlsx.readFile(downloadPath!);const sheet=book.worksheets[0]!;
- expect(sheet.getRow(1).values).toEqual([undefined,'记录ID','版本','品号','品名','BOM状态','研发预计日期']);expect(sheet.rowCount).toBe(2);
- const allocationId=String(sheet.getCell('A2').text),version=Number(sheet.getCell('B2').text);
+ const headers=sheet.getRow(1).values as unknown[];expect(headers.slice(-2)).toEqual(['记录ID','版本']);expect(headers).toContain('研发预计日期');expect(headers).not.toContain('生管要求日期');expect(sheet.rowCount).toBe(2);
+ const allocationId=String(sheet.getCell(2,headers.length-1).text),version=Number(sheet.getCell(2,headers.length).text);
  expect(allocationId).toMatch(/^[0-9a-f-]{36}$/i);expect(version).toBeGreaterThan(0);
  const before=await readAuthenticated(page,`/api/v1/rd/reports/order-bom/${encodeURIComponent(allocationId)}/rd-expected-date`);
  const fileInput=page.locator('input[type="file"]').last();await fileInput.setInputFiles({name:'selected-row-update.xlsx',mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',buffer:readFileSync(downloadPath!)});
@@ -97,7 +99,7 @@ test('production selected-row update template previews then cancels without any 
  await preview.getByRole('button',{name:/取消/}).click();await expect(preview).not.toBeVisible();
  const after=await readAuthenticated(page,`/api/v1/rd/reports/order-bom/${encodeURIComponent(allocationId)}/rd-expected-date`);
  expect(after).toMatchObject({allocationId,rdExpectedDate:before.rdExpectedDate,version:before.version});expect(dateWrites).toBe(0);expect(confirmWrites).toBe(0);
- const evidence={selectedTemplateRows:1,pmcTemplateDownloaded:true,rdTemplateDownloaded:true,validIdentityMetadata:true,previewOpened:true,previewFieldLabel:'研发预计日期',cancelPreservedDate:true,dateWrites,confirmWrites};
+ const evidence={selectedTemplateRows:1,pmcTemplateDownloaded:true,pmcUploadPreviewOpened:true,pmcPreviewFieldLabel:'生管要求日期',rdTemplateDownloaded:true,rdUploadPreviewOpened:true,validIdentityMetadata:true,previewFieldLabel:'研发预计日期',cancelPreservedDate:true,dateWrites,confirmWrites};
  mkdirSync(evidenceDir,{recursive:true,mode:0o700});writeFileSync(resolve(evidenceDir,'bulk-template-preview.json'),JSON.stringify(evidence,null,2),{mode:0o600});console.log(JSON.stringify(evidence));
 });
 

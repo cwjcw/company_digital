@@ -1,4 +1,5 @@
 import { ConflictException, ForbiddenException } from '@nestjs/common';
+import { createHash } from 'node:crypto';
 import { RdOrderBomReportQueryService } from './rd-order-bom-report.query.service';
 
 const allocationId='11111111-1111-4111-8111-111111111111';
@@ -77,5 +78,18 @@ describe('研发预计日期分配级维护',()=>{
     const {instance,manager}=service('2026-12-02');
     await expect(instance.updateExpectedDate(allocationId,{expectedVersion:1,rdExpectedDate:null},actor)).rejects.toBeInstanceOf(ConflictException);
     expect((manager.query.mock.calls as unknown as [string,unknown[]][]).some(([sql])=>sql.includes('UPDATE rd_allocation_bom_state'))).toBe(false);
+  });
+  it('keeps web date batch at 50000, accepts exactly 50000 idempotently, and rejects 50001 with its actual count',async()=>{
+    const records=Array.from({length:50000},(_,index)=>({id:`00000000-0000-4000-8000-${(index+1).toString(16).padStart(12,'0')}`,expectedVersion:1}));
+    const body={records,rdExpectedDate:null,idempotencyKey:'33333333-3333-4333-8333-333333333333'};
+    const requestHash=createHash('sha256').update(JSON.stringify({records,rdExpectedDate:null})).digest('hex');
+    const manager={query:jest.fn(async(sql:string)=>sql.includes('SELECT request_hash,response_json')?[{request_hash:requestHash,response_json:{succeeded:0,unchanged:50000,failed:0}}]:[])};
+    const db:any={transaction:jest.fn(async(callback:any)=>callback(manager))};
+    const instance=new RdOrderBomReportQueryService(db,{register:jest.fn()} as any,{} as any);
+    const batchActor={...actor,permissions:[...actor.permissions,'rd-order-bom-report:*:batch_update'],tableDataScopes:[{resource:'rd-order-bom-report',scope:'ALL',actions:['read','update','batch_update']}]};
+    await expect(instance.batchUpdateExpectedDates(body,batchActor)).resolves.toMatchObject({succeeded:0,unchanged:50000,repeated:true});
+    const overflow={...body,records:[...records,{id:'00000000-0000-4000-8000-000000000001',expectedVersion:1}]};
+    await expect(instance.batchUpdateExpectedDates(overflow,batchActor)).rejects.toThrow('当前请求包含50001条记录，超过单次日期批量修改上限50000条');
+    expect(db.transaction).toHaveBeenCalledTimes(1);
   });
 });
