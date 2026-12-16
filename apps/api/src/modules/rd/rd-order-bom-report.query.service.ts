@@ -177,7 +177,7 @@ export class RdOrderBomReportQueryService {
   }
   async batchUpdatePmcRequiredDates(body:{records?:unknown;pmcRequiredDate?:unknown;idempotencyKey?:unknown},actor:TableFilterActor){
     this.assertPmcDateWrite(actor,['read','update','batch_update']);
-    if(!Array.isArray(body?.records)||!body.records.length||body.records.length>50000||typeof body.idempotencyKey!=='string'||!/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(body.idempotencyKey))throw new BadRequestException('批量记录或幂等键无效；单次最多修改50000条');
+    if(!Array.isArray(body?.records)||!body.records.length||body.records.length>5000||typeof body.idempotencyKey!=='string'||!/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(body.idempotencyKey))throw new BadRequestException(Array.isArray(body?.records)&&body.records.length>5000?`当前请求包含${body.records.length}条记录，超过单次日期批量修改上限5000条。请缩小选择范围后重试。`:'批量记录或幂等键无效；单次最多修改5000条');
     if(body.pmcRequiredDate!==null&&!this.validCalendarDate(body.pmcRequiredDate))throw new BadRequestException('日期必须为有效的 YYYY-MM-DD 日历日期');
     const records=body.records as Array<{id?:unknown;expectedVersion?:unknown}>;const seen=new Set<string>();
     for(const row of records){if(typeof row?.id!=='string'||!Number.isSafeInteger(row.expectedVersion)||Number(row.expectedVersion)<1||seen.has(row.id))throw new BadRequestException('记录ID/版本无效或记录重复');seen.add(row.id);}
@@ -197,7 +197,7 @@ export class RdOrderBomReportQueryService {
 
   async batchUpdateExpectedDates(body:{records?:unknown;rdExpectedDate?:unknown;idempotencyKey?:unknown},actor:TableFilterActor){
     this.assertDateWrite(actor,['read','update','batch_update']);
-    if(!Array.isArray(body?.records)||!body.records.length||body.records.length>50000||typeof body.idempotencyKey!=='string'||!/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(body.idempotencyKey))throw new BadRequestException('批量记录或幂等键无效；单次最多修改50000条');
+    if(!Array.isArray(body?.records)||!body.records.length||body.records.length>5000||typeof body.idempotencyKey!=='string'||!/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(body.idempotencyKey))throw new BadRequestException(Array.isArray(body?.records)&&body.records.length>5000?`当前请求包含${body.records.length}条记录，超过单次日期批量修改上限5000条。请缩小选择范围后重试。`:'批量记录或幂等键无效；单次最多修改5000条');
     if(body.rdExpectedDate!==null&&!this.validCalendarDate(body.rdExpectedDate))throw new BadRequestException('日期必须为有效的 YYYY-MM-DD 日历日期');
     const records=body.records as Array<{id?:unknown;expectedVersion?:unknown}>,seen=new Set<string>();
     for(const row of records){if(typeof row?.id!=='string'||!/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(row.id)||!Number.isSafeInteger(row.expectedVersion)||Number(row.expectedVersion)<1||seen.has(row.id))throw new BadRequestException('记录ID/版本无效或记录重复');seen.add(row.id);}
@@ -232,6 +232,7 @@ export class RdOrderBomReportQueryService {
   }
 
   async updateTemplate(query:{context?:Record<string,unknown>;search?:unknown;filterGroup?:unknown;selectedIds?:unknown;fieldKey?:unknown},actor:TableFilterActor){
+    if(query.fieldKey!=null&&!['pmcRequiredDate','rdExpectedDate'].includes(String(query.fieldKey)))throw new BadRequestException('日期模板类型无效，请下载生管日期模板或研发日期模板');
     const dateField=query.fieldKey==='pmcRequiredDate'?'pmcRequiredDate':'rdExpectedDate';
     if(dateField==='pmcRequiredDate')this.assertPmcDateWrite(actor,['read','update','batch_update','import']);else this.assertDateWrite(actor,['read','update','batch_update','import']);
     if(!readable(actor,dateField))throw new ForbiddenException(`当前用户没有${dateField==='pmcRequiredDate'?'生管要求日期':'研发预计日期'}查看权限`);
@@ -239,11 +240,11 @@ export class RdOrderBomReportQueryService {
     if(this.view(context.view)!=='detail')throw new BadRequestException('更新模板仅适用于订单BOM明细');
     this.detailView(context,'detail');
     const selectedIds=query.selectedIds==null?undefined:Array.isArray(query.selectedIds)?query.selectedIds.map(String):null;
-    if(selectedIds===null||selectedIds?.length===0||selectedIds&&selectedIds.length>50000||selectedIds?.some(id=>!/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(id)))throw new BadRequestException('所选记录无效');
+    if(selectedIds===null||selectedIds?.length===0||selectedIds&&selectedIds.length>5000||selectedIds?.some(id=>!/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(id)))throw new BadRequestException(selectedIds&&selectedIds.length>5000?`当前勾选${selectedIds.length}条记录，超过单次模板下载上限5000条。请缩小下载范围。`:'所选记录无效');
     const rows:any[]=[];let total=0;
     for(let page=1;page<=6;page++){
       const result=await this.listRows({actor,page,pageSize:1000,search:String(query.search??''),filterGroup:query.filterGroup,context,fieldKeys:[dateField,'itemCode','itemName','bomStatus'],action:'read',...(selectedIds?{ids:selectedIds}:{})} as any);
-      total=result.total;if(total>5000)throw new BadRequestException('更新模板最多支持5000条，请缩小筛选范围');
+      total=result.total;if(total>5000)throw new BadRequestException(`当前符合条件的数据共${total}条，超过单次模板下载上限5000条。请通过筛选条件或勾选记录，将下载范围缩小至5000条以内。`);
       rows.push(...result.rows);if(rows.length>=total)break;
     }
     const ids=rows.map(row=>String(row.id));
@@ -252,7 +253,7 @@ export class RdOrderBomReportQueryService {
     const versionField=dateField==='pmcRequiredDate'?'pmcRequiredDateVersion':'version';
     const eligible=rows.filter(row=>allowed.has(String(row.id))&&row[editableCapability]===true&&Number.isSafeInteger(Number(row[versionField])));
     if(selectedIds&&(eligible.length!==selectedIds.length||new Set(eligible.map(row=>row.id)).size!==selectedIds.length))throw new ForbiddenException('所选记录已不在当前视图、筛选或可维护数据范围内，请重新选择');
-    if(eligible.length>5000)throw new BadRequestException('更新模板最多支持5000条，请缩小筛选范围');
+    if(eligible.length>5000)throw new BadRequestException(`当前符合条件的数据共${eligible.length}条，超过单次模板下载上限5000条。请通过筛选条件或勾选记录，将下载范围缩小至5000条以内。`);
     const book=new ExcelJS.Workbook(),sheet=book.addWorksheet('订单BOM明细更新');
     const dateLabel=dateField==='pmcRequiredDate'?'生管要求日期':'研发预计日期';
     sheet.columns=[{header:'记录ID',key:'id',width:38},{header:'版本',key:'version',width:12},{header:'品号',key:'itemCode',width:20},{header:'品名',key:'itemName',width:28},{header:'BOM状态',key:'bomStatus',width:14},{header:dateLabel,key:'dateValue',width:20}];
@@ -263,7 +264,7 @@ export class RdOrderBomReportQueryService {
       await manager.query("SELECT set_config('app.tenant_id',$1,true)",[actor.tenantId]);
       await manager.query("DELETE FROM rd_bom_expected_date_import_previews WHERE tenant_id=$1 AND expires_at<now()",[actor.tenantId]);
       return manager.query(`INSERT INTO rd_bom_expected_date_import_previews(tenant_id,user_id,record_kind,payload_json,expires_at)
-        VALUES($1,$2::uuid,'TEMPLATE',$3::jsonb,now()+interval '7 days') RETURNING id`,[actor.tenantId,actor.userId,JSON.stringify({dateField,rows:eligible.map((row,index)=>({row:index+2,id:row.id,version:Number(row[versionField]),itemCode:row.itemCode,itemName:row.itemName,bomStatus:row.bomStatus}))})]);
+        VALUES($1,$2::uuid,'TEMPLATE',$3::jsonb,now()+interval '7 days') RETURNING id`,[actor.tenantId,actor.userId,JSON.stringify({dateField,rows:eligible.map(row=>({id:row.id,version:Number(row[versionField]),itemCode:row.itemCode,itemName:row.itemName,bomStatus:row.bomStatus}))})]);
     });
     const identity=book.addWorksheet('KDOS_TEMPLATE_MANIFEST');identity.state='veryHidden';identity.addRow(['KDOS订单BOM更新模板',manifest.id]);identity.addRow(['dateField',dateField]);
     eligible.forEach(row=>identity.addRow([row.id,Number(row[versionField]),row.itemCode,row.itemName,row.bomStatus]));
@@ -273,7 +274,7 @@ export class RdOrderBomReportQueryService {
   async previewUpdateImport(file:Buffer,query:{context?:unknown;search?:unknown;filterGroup?:unknown},actor:TableFilterActor){
     assertSpreadsheetNotEncrypted(file);
     let book:ExcelJS.Workbook;try{book=new ExcelJS.Workbook();await book.xlsx.load(file as never);}catch{throw new BadRequestException('无效Excel文件');}
-    const sheet=book.worksheets[0];if(!sheet||sheet.rowCount>5001)throw new BadRequestException('文件必须包含不超过5000行的数据');
+    const sheet=book.worksheets[0];if(!sheet)throw new BadRequestException('文件必须包含不超过5000行的数据');
     const headers:string[]=[];sheet.getRow(1).eachCell({includeEmpty:true},cell=>headers.push(cell.text.trim()));
     const dateField=headers[5]==='生管要求日期'?'pmcRequiredDate':headers[5]==='研发预计日期'?'rdExpectedDate':null;
     if(!dateField||JSON.stringify(headers.slice(0,5))!==JSON.stringify(['记录ID','版本','品号','品名','BOM状态'])||headers.length!==6)throw new BadRequestException('请使用订单BOM明细正式更新模板，表头不得修改或增加');
@@ -296,7 +297,9 @@ export class RdOrderBomReportQueryService {
       }catch(error){errors.push({row:index,reason:error instanceof Error?error.message:'行数据无效'});}
     });
     if(!inputRows.length&&!errors.length)throw new BadRequestException('没有可导入数据');
-    if(inputRows.length>5000)throw new BadRequestException('文件最多支持5000条数据');
+    let submittedRows=0;sheet.eachRow((row,index)=>{if(index>1&&row.hasValues)submittedRows++;});
+    if(submittedRows>5000)throw new BadRequestException(`当前文件包含${submittedRows}条数据，超过单次Excel导入上限5000条。请删除不需要更新的整行后重新上传。`);
+    if(inputRows.length>5000)throw new BadRequestException(`当前文件包含${inputRows.length}条有效数据，超过单次Excel导入上限5000条。`);
     const [manifest]=await this.dataSource.transaction(async manager=>{
       await manager.query("SELECT set_config('app.tenant_id',$1,true)",[actor.tenantId]);
       return manager.query(`SELECT payload_json FROM rd_bom_expected_date_import_previews WHERE tenant_id=$1 AND user_id=$2::uuid AND id=$3::uuid
@@ -304,9 +307,9 @@ export class RdOrderBomReportQueryService {
     });
     if(!manifest)throw new ConflictException('更新模板身份已失效或不属于当前用户，请重新下载模板');
     if(manifest.payload_json?.dateField!==dateField)throw new ConflictException('导入日期字段与模板身份不一致，请重新下载模板');
-    const manifestRows=Array.isArray(manifest.payload_json?.rows)?manifest.payload_json.rows as Array<{row:number;id:string;version:number;itemCode:string;itemName:string;bomStatus:string}>:[];
-    const manifestEntries=new Map(manifestRows.map(row=>[Number(row.row),row]));
-    for(const input of inputRows){const original=manifestEntries.get(input.row);if(original?.id!==input.id||Number(original?.version)!==input.expectedVersion||input.references[0]!==String(original?.itemCode??'')||input.references[1]!==String(original?.itemName??'')||input.references[2]!==String(original?.bomStatus??''))errors.push({row:input.row,reason:'记录身份列、只读参照列或版本已被修改，请恢复模板内容或重新下载'});}
+    const manifestRows=Array.isArray(manifest.payload_json?.rows)?manifest.payload_json.rows as Array<{id:string;version:number;itemCode:string;itemName:string;bomStatus:string}>:[];
+    const manifestEntries=new Map(manifestRows.map(row=>[String(row.id),row]));
+    for(const input of inputRows){const original=manifestEntries.get(input.id);if(!original||Number(original.version)!==input.expectedVersion||input.references[0]!==String(original.itemCode??'')||input.references[1]!==String(original.itemName??'')||input.references[2]!==String(original.bomStatus??''))errors.push({row:input.row,reason:'记录身份列、只读参照列或版本已被修改，请恢复模板内容或重新下载'});}
     const context=typeof query.context==='string'?(()=>{try{return JSON.parse(query.context as string);}catch{throw new BadRequestException('表格上下文格式无效');}})():query.context&&typeof query.context==='object'?query.context:{view:'detail'};
     const filterGroup=typeof query.filterGroup==='string'?(()=>{try{return JSON.parse(query.filterGroup as string);}catch{throw new BadRequestException('筛选条件格式无效');}})():query.filterGroup;
     if(this.view((context as any).view)!=='detail')throw new BadRequestException('更新导入仅适用于订单BOM明细');this.detailView(context as Record<string,unknown>,'detail');
@@ -334,7 +337,7 @@ export class RdOrderBomReportQueryService {
         if(after===(current.value??null))unchanged++;else changed++;
       }
     });
-    const response={mode:'UPDATE',total:inputRows.length+errors.filter(error=>!inputRows.some(row=>row.row===error.row)).length,matchedCount:matched,counts:{updated:changed,unchanged,errors:errors.length,conflicts:versionConflicts},rows:previewRows,errors,previewId:null as string|null};
+    const response={mode:'UPDATE',dateField,total:submittedRows,matchedCount:matched,counts:{updated:changed,unchanged,errors:errors.length,conflicts:versionConflicts},rows:previewRows,errors,previewId:null as string|null};
     if(!errors.length){const requestHash=createHash('sha256').update(file).digest('hex');const [created]=await this.dataSource.transaction(async manager=>{await manager.query("SELECT set_config('app.tenant_id',$1,true)",[actor.tenantId]);return manager.query(`INSERT INTO rd_bom_expected_date_import_previews(tenant_id,user_id,record_kind,payload_json,request_hash)
       VALUES($1,$2::uuid,'IMPORT',$3::jsonb,$4) RETURNING id`,[actor.tenantId,actor.userId,JSON.stringify({rows:previewRows,context,search:String(query.search??''),filterGroup:filterGroup??null,templateId:manifestId}),requestHash]);});response.previewId=created.id;}
     return response;

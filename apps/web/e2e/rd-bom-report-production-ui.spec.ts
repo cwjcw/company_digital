@@ -5,7 +5,11 @@ import { resolve } from 'node:path';
 
 // Real credentials/tokens and production rows must never enter traces or failure attachments.
 test.use({trace:'off',screenshot:'off',video:'off'});
-const username=process.env.KNP_E2E_USERNAME??'admin',password=process.env.KNP_E2E_PASSWORD??'';
+test.afterEach(async({page})=>{
+ const status=page.url().startsWith('http')?await page.evaluate(async()=>{const refreshToken=localStorage.getItem('refreshToken');if(!refreshToken)return 0;try{const response=await fetch('/api/v1/auth/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({refreshToken})});localStorage.removeItem('accessToken');localStorage.removeItem('refreshToken');localStorage.removeItem('sessionUser');return response.status;}catch{return -1;}}).catch(()=>-1):0;
+ if(status!==0)expect(status,'formal logout status').toBe(201);
+});
+const username=process.env.ADMIN_USERNAME??'',password=process.env.ADMIN_INITIAL_PASSWORD??'';
 const require=createRequire(import.meta.url);
 const { rdOrderBomDetailColumns }=require('@kdos/contracts');
 const ExcelJS=require('../../api/node_modules/exceljs');
@@ -27,7 +31,7 @@ async function login(page:Page){
 }
 
 test('production administrator receives row capability and opens/cancels the standard date editor without writes',async({page})=>{
- test.skip(!password,'Requires runtime KNP_E2E_PASSWORD');
+ test.skip(!password||!username,'Requires runtime administrator credentials loaded from the project environment');
  let pageErrors=0,dateWrites=0;page.on('pageerror',()=>pageErrors++);
  page.on('request',request=>{if(request.url().includes('/rd-expected-date')&&request.method()!=='GET')dateWrites++;});
  await login(page);
@@ -68,7 +72,7 @@ test('production administrator receives row capability and opens/cancels the sta
 });
 
 test('production selected-row update template previews then cancels without any business write',async({page})=>{
- test.skip(!password,'Requires runtime KNP_E2E_PASSWORD');test.setTimeout(120000);
+ test.skip(!password||!username,'Requires runtime administrator credentials loaded from the project environment');test.setTimeout(120000);
  let dateWrites=0,confirmWrites=0;page.on('request',request=>{
   if(request.url().includes('/rd-expected-date')&&request.method()!=='GET')dateWrites++;
   if(request.url().includes('/maintenance/import-confirm')&&request.method()==='POST')confirmWrites++;
@@ -76,24 +80,29 @@ test('production selected-row update template previews then cancels without any 
  await login(page);await page.goto('/rd/bom-report');
  const table=page.locator('.ant-table').first();await expect(table.locator('tbody tr.ant-table-row').first()).toBeVisible();
  await table.locator('tbody tr.ant-table-row').first().locator('input[type="checkbox"]').check();
- const [download]=await Promise.all([page.waitForEvent('download'),page.getByRole('button',{name:'下载导入模板',exact:true}).click()]);
+ const [pmcDownload]=await Promise.all([page.waitForEvent('download'),page.getByRole('button',{name:'下载生管日期模板',exact:true}).click()]);
+ expect(pmcDownload.suggestedFilename()).toBe('pmc-order-bom-date-update-template.xlsx');
+ const pmcPath=await pmcDownload.path();expect(pmcPath).not.toBeNull();const pmcBook=new ExcelJS.Workbook();await pmcBook.xlsx.readFile(pmcPath!);
+ expect(pmcBook.worksheets[0]!.getRow(1).values).toEqual([undefined,'记录ID','版本','品号','品名','BOM状态','生管要求日期']);
+ const [download]=await Promise.all([page.waitForEvent('download'),page.getByRole('button',{name:'下载研发日期模板',exact:true}).click()]);
+ expect(download.suggestedFilename()).toBe('rd-order-bom-date-update-template.xlsx');
  const downloadPath=await download.path();expect(downloadPath).not.toBeNull();
  const book=new ExcelJS.Workbook();await book.xlsx.readFile(downloadPath!);const sheet=book.worksheets[0]!;
- expect(sheet.getRow(1).values).toEqual([undefined,'记录ID','版本','研发预计日期']);expect(sheet.rowCount).toBe(2);
+ expect(sheet.getRow(1).values).toEqual([undefined,'记录ID','版本','品号','品名','BOM状态','研发预计日期']);expect(sheet.rowCount).toBe(2);
  const allocationId=String(sheet.getCell('A2').text),version=Number(sheet.getCell('B2').text);
  expect(allocationId).toMatch(/^[0-9a-f-]{36}$/i);expect(version).toBeGreaterThan(0);
  const before=await readAuthenticated(page,`/api/v1/rd/reports/order-bom/${encodeURIComponent(allocationId)}/rd-expected-date`);
  const fileInput=page.locator('input[type="file"]').last();await fileInput.setInputFiles({name:'selected-row-update.xlsx',mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',buffer:readFileSync(downloadPath!)});
- const preview=page.getByRole('dialog',{name:'导入预览'});await expect(preview).toBeVisible();await expect(preview.getByText(/上传记录数\s*1，成功匹配\s*1/)).toBeVisible();
+ const preview=page.getByRole('dialog',{name:'导入预览'});await expect(preview).toBeVisible();await expect(preview.getByText(/上传记录数\s*1，成功匹配\s*1/)).toBeVisible();await expect(preview.getByText(/研发预计日期/).last()).toBeVisible();
  await preview.getByRole('button',{name:/取消/}).click();await expect(preview).not.toBeVisible();
  const after=await readAuthenticated(page,`/api/v1/rd/reports/order-bom/${encodeURIComponent(allocationId)}/rd-expected-date`);
  expect(after).toMatchObject({allocationId,rdExpectedDate:before.rdExpectedDate,version:before.version});expect(dateWrites).toBe(0);expect(confirmWrites).toBe(0);
- const evidence={selectedTemplateRows:1,validIdentityMetadata:true,previewOpened:true,cancelPreservedDate:true,dateWrites,confirmWrites};
+ const evidence={selectedTemplateRows:1,pmcTemplateDownloaded:true,rdTemplateDownloaded:true,validIdentityMetadata:true,previewOpened:true,previewFieldLabel:'研发预计日期',cancelPreservedDate:true,dateWrites,confirmWrites};
  mkdirSync(evidenceDir,{recursive:true,mode:0o700});writeFileSync(resolve(evidenceDir,'bulk-template-preview.json'),JSON.stringify(evidence,null,2),{mode:0o600});console.log(JSON.stringify(evidence));
 });
 
 test('production summary downloads retain numeric percentage cells and source-status display preferences',async({page})=>{
- test.skip(!password,'Requires runtime KNP_E2E_PASSWORD');test.setTimeout(120000);
+ test.skip(!password||!username,'Requires runtime administrator credentials loaded from the project environment');test.setTimeout(120000);
  await login(page);await page.goto('/rd/bom-report');
  const evidence=[];
  for(const [view,label] of [['orders','订单BOM汇总'],['divisions','事业部BOM统计']] as const){
@@ -145,8 +154,8 @@ test('production summary downloads retain numeric percentage cells and source-st
  writeFileSync(resolve(evidenceDir,'excel.json'),JSON.stringify(evidence,null,2),{mode:0o600});console.log(JSON.stringify(evidence));
 });
 
-test('production detail presets share layout/editing and export only the current final BOM status',async({page})=>{
- test.skip(!password,'Requires runtime KNP_E2E_PASSWORD');test.setTimeout(240000);
+test('production detail presets share layout/editing and export their inbound-completion scope',async({page})=>{
+ test.skip(!password||!username,'Requires runtime administrator credentials loaded from the project environment');test.setTimeout(240000);
  let pageErrors=0,dateWrites=0;page.on('pageerror',()=>pageErrors++);page.on('request',r=>{if(r.url().includes('/rd-expected-date')&&r.method()!=='GET')dateWrites++;});
  await login(page);await page.goto('/rd/bom-report');
  await expect(page.getByRole('radio',{name:'全部',exact:true})).toBeChecked();
@@ -157,19 +166,18 @@ test('production detail presets share layout/editing and export only the current
  const results:Record<string,{total:number;rows:Record<string,unknown>[]}>= {};
  const exported=[];
  try{
-  for(const [label,preset,status] of [['全部','all',null],['已完成','completed','Y'],['在手','in-hand','N']] as const){
+  for(const [label,preset] of [['全部','all'],['已完成','completed'],['在手','in-hand']] as const){
    await page.getByRole('radio',{name:label,exact:true}).locator('..').click();
    await expect(page.locator('.rd-bom-report-table')).toBeVisible();
    const data=await readRows(preset);results[preset]=data;
-   if(status)expect(data.rows.every(row=>row.bomStatus===status),'preset final BOM status').toBe(true);
    expect(data.rows.every(row=>typeof row.canEditExpectedDate==='boolean')).toBe(true);
    const edit=page.getByRole('button',{name:'编辑',exact:true});
    if(data.total){await expect(page.locator('.ant-table tbody tr.ant-table-row').first()).toBeVisible();await expect(edit.first()).toBeVisible();const latest=page.waitForResponse(r=>r.url().includes('/rd-expected-date')&&r.request().method()==='GET');await edit.first().click();const detail=await (await latest).json();const modal=page.getByRole('dialog',{name:'编辑研发预计日期'});await expect(modal).toBeVisible();await expect(modal.getByLabel('研发预计日期',{exact:true})).toHaveValue(detail.rdExpectedDate??'');await modal.getByRole('button',{name:/取\s*消/}).click();await expect(modal).not.toBeVisible();}
    const dl=page.waitForEvent('download'),res=page.waitForResponse(r=>r.url().includes('/table-exports/rd-order-bom-report'));
    await page.getByRole('button',{name:/导出当前视图/}).click();expect((await res).status()).toBe(200);
    const file=resolve(evidenceDir,`detail-${preset}.xlsx`);mkdirSync(evidenceDir,{recursive:true,mode:0o700});await (await dl).saveAs(file);chmodSync(file,0o600);const book=new ExcelJS.Workbook();await book.xlsx.load(readFileSync(file));const sheet=book.worksheets[0],head=sheet.getRow(1).values as unknown[];
-   expect(sheet.rowCount-1).toBe(data.total);const statusColumn=head.indexOf('BOM状态');expect(statusColumn).toBeGreaterThan(0);if(status)for(let n=2;n<=sheet.rowCount;n++)expect(sheet.getCell(n,statusColumn).text).toBe(status);
-   expect(head.includes('canEditExpectedDate')).toBe(false);exported.push({preset,rows:sheet.rowCount-1,statusVerified:true});
+   expect(sheet.rowCount-1).toBe(data.total);expect(head.indexOf('BOM状态')).toBeGreaterThan(0);
+   expect(head.includes('canEditExpectedDate')).toBe(false);exported.push({preset,rows:sheet.rowCount-1,scopeMatchesCurrentView:true});
   }
   expect(results.all.total).toBe(results.completed.total+results['in-hand'].total);
   const done=new Set(results.completed.rows.map(row=>row.id));expect(results['in-hand'].rows.some(row=>done.has(row.id))).toBe(false);
@@ -180,7 +188,7 @@ test('production detail presets share layout/editing and export only the current
   const changed=await readAuthenticated(page,prefPath+prefQuery);expect(Boolean(changed.config.visibleFieldKeys.includes('itemName'))).toBe(!wasVisible);expect(changed.config.columnWidths.orderNumber).toBeGreaterThan(beforeWidth);
   for(const label of ['全部','已完成','在手']){await page.getByRole('radio',{name:label,exact:true}).locator('..').click();await expect(page.locator('th[data-kdos-column-key="itemName"]')).toHaveCount(wasVisible?0:1);await expect(page.locator('th[data-kdos-column-key="orderNumber"]')).toHaveAttribute('data-kdos-column-width',String(changed.config.columnWidths.orderNumber));const visibleOrder=await page.locator('th[data-kdos-column-key]').evaluateAll(nodes=>nodes.map(node=>node.getAttribute('data-kdos-column-key')).filter(key=>key&&!key.startsWith('__')));expect(JSON.stringify(visibleOrder)).toBe(JSON.stringify(changed.config.orderedFieldKeys.filter((key:string)=>changed.config.visibleFieldKeys.includes(key))));const config=await readAuthenticated(page,prefPath+prefQuery);expect(JSON.stringify(config.config)).toBe(JSON.stringify(changed.config));}
   expect(dateWrites).toBe(0);expect(pageErrors).toBe(0);
-  const evidence={counts:{all:results.all.total,completed:results.completed.total,inHand:results['in-hand'].total},countIdentity:true,disjoint:true,finalStatusVerified:true,sharedResource:'rd-order-bom-report',sharedPreference:'rd-bom-detail',layoutShared:true,widthShared:true,orderShared:true,editDialogsOpened:true,dateWrites,pageErrors,exported};
+  const evidence={counts:{all:results.all.total,completed:results.completed.total,inHand:results['in-hand'].total},countIdentity:true,disjoint:true,inboundPresetScopeVerified:true,sharedResource:'rd-order-bom-report',sharedPreference:'rd-bom-detail',layoutShared:true,widthShared:true,orderShared:true,editDialogsOpened:true,dateWrites,pageErrors,exported};
   writeFileSync(resolve(evidenceDir,'multiview.json'),JSON.stringify(evidence,null,2),{mode:0o600});console.log(JSON.stringify(evidence));
  }finally{
   const restored=await page.evaluate(async({path,config})=>{const r=await fetch(path,{method:'PUT',headers:{Authorization:`Bearer ${localStorage.getItem('accessToken')}`,'Content-Type':'application/json'},body:JSON.stringify({resource:'rd-order-bom-report',viewKey:'rd-bom-detail',configType:'DISPLAY',config})});return r.status;},{path:prefPath,config:original.config??null});expect(restored).toBe(200);

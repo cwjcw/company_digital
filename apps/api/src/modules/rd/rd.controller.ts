@@ -37,7 +37,8 @@ export class RdController {
   }
   @Post("reports/order-bom/maintenance/template") async bomExpectedDateTemplate(@Body() body: Record<string,unknown>, @Req() request: RdRequest, @Res() response: Response) {
     const file=await this.bomReport.updateTemplate(body,this.actor(request));response.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    response.setHeader('X-Content-Type-Options','nosniff');response.setHeader('Content-Disposition','attachment; filename="rd-order-bom-update-template.xlsx"');response.send(file);
+    const fileName=body.fieldKey==='pmcRequiredDate'?'pmc-order-bom-date-update-template.xlsx':'rd-order-bom-date-update-template.xlsx';
+    response.setHeader('X-Content-Type-Options','nosniff');response.setHeader('Content-Disposition',`attachment; filename="${fileName}"`);response.send(file);
   }
   @Post("reports/order-bom/maintenance/import-preview") @UseInterceptors(FileInterceptor("file",{limits:{fileSize:10*1024*1024}})) previewBomExpectedDateImport(@UploadedFile() file:Express.Multer.File|undefined,@Body() body:Record<string,unknown>,@Req() request:RdRequest) {
     return this.bomReport.previewUpdateImport(file?.buffer??Buffer.alloc(0),body,this.actor(request));

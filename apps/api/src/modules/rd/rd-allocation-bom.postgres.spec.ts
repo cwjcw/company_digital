@@ -136,6 +136,37 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
    await db.query('DELETE FROM mps_order_allocations WHERE tenant_id=$1 AND id=ANY($2::uuid[])',[tenant,[update,clear,blank]]);
   }
  });
+ it('accepts 4999/5000 template and import rows and rejects 5001 with the actual count in isolated PostgreSQL',async()=>{
+  const userId='22222222-2222-4222-8222-222222222222';await db.query('INSERT INTO users(id) VALUES($1) ON CONFLICT DO NOTHING',[userId]);
+  const inserted=await db.query(`INSERT INTO mps_order_allocations(id,tenant_id,division_id,order_number,item_code,order_date,order_status,allocated_quantity)
+    SELECT uuidv7(),$1,$2,'BOUNDARY-ORDER','BOUNDARY-'||lpad(n::text,5,'0'),'2026-11-20','已审核',1 FROM generate_series(1,5001) n RETURNING id::text id`,[tenant,division]);
+  const ids=inserted.map((row:any)=>String(row.id));
+  const reports=new RdOrderBomReportQueryService(db,{register:jest.fn()} as any,{} as any,{read:async()=>({enabled:true,match:()=>({status:'HAS_BOM',approvalDate:null,bomVerified:true}),syncText:'synthetic',warning:null})} as any);
+  const actor:any={tenantId:tenant,userId,username:'synthetic-admin',permissions:['*'],isSystemAdmin:true,moduleAdminCodes:[],tableDataScopes:[],requestId:'date-template-boundary-test',source:'api'};
+  const download=async(selectedIds?:string[])=>{const bytes=await reports.updateTemplate({context:{view:'detail',detailView:'all'},search:'BOUNDARY-',...(selectedIds?{selectedIds}:{})},actor);const book=new ExcelJS.Workbook();await book.xlsx.load(bytes as never);return book;};
+  const upload=async(book:ExcelJS.Workbook)=>reports.previewUpdateImport(Buffer.from(await book.xlsx.writeBuffer()),{context:{view:'detail',detailView:'all'},search:'BOUNDARY-'},actor);
+  try{
+   const fourNineNineNine=await download(ids.slice(0,4999));expect(fourNineNineNine.worksheets[0]!.actualRowCount).toBe(5000);
+   const fiveThousand=await download(ids.slice(0,5000));expect(fiveThousand.worksheets[0]!.actualRowCount).toBe(5001);
+   const sorted=await download(ids.slice(0,2));const sortedSheet=sorted.worksheets[0]!;const firstValues=sortedSheet.getRow(2).values,secondValues=sortedSheet.getRow(3).values;sortedSheet.getRow(2).values=secondValues;sortedSheet.getRow(3).values=firstValues;
+   expect((await upload(sorted)).counts.errors).toBe(0);
+   const shifted=await download(ids.slice(0,2));shifted.worksheets[0]!.spliceRows(2,1);
+   expect(await upload(shifted)).toMatchObject({total:1,counts:{errors:0,conflicts:0}});
+   await expect(download()).rejects.toThrow('当前符合条件的数据共5001条，超过单次模板下载上限5000条');
+   await expect(download(ids)).rejects.toThrow('当前勾选5001条记录，超过单次模板下载上限5000条');
+   const imported4999=new ExcelJS.Workbook();await imported4999.xlsx.load(Buffer.from(await fourNineNineNine.xlsx.writeBuffer()) as never);
+   const preview4999=await upload(imported4999);expect(preview4999).toMatchObject({total:4999,counts:{errors:0,conflicts:0}});expect(preview4999.previewId).toBeTruthy();
+   const preview5000=await upload(fiveThousand);expect(preview5000).toMatchObject({total:5000,counts:{errors:0,conflicts:0}});expect(preview5000.previewId).toBeTruthy();
+   const fiveThousandOne=new ExcelJS.Workbook();await fiveThousandOne.xlsx.load(Buffer.from(await fiveThousand.xlsx.writeBuffer()) as never);
+   const source=fiveThousandOne.worksheets[0]!.getRow(2);fiveThousandOne.worksheets[0]!.addRow(source.values);
+   await expect(upload(fiveThousandOne)).rejects.toThrow('当前文件包含5001条数据，超过单次Excel导入上限5000条');
+  }finally{
+   await db.query('DELETE FROM rd_bom_expected_date_import_previews WHERE tenant_id=$1 AND user_id=$2',[tenant,userId]);
+   await db.query('DELETE FROM rd_allocation_bom_history WHERE tenant_id=$1 AND allocation_id=ANY($2::uuid[])',[tenant,ids]);
+   await db.query('DELETE FROM rd_allocation_bom_state WHERE tenant_id=$1 AND allocation_id=ANY($2::uuid[])',[tenant,ids]);
+   await db.query('DELETE FROM mps_order_allocations WHERE tenant_id=$1 AND id=ANY($2::uuid[])',[tenant,ids]);
+  }
+ },120000);
  it('batch-updates selected stable IDs with per-record versions, partial failures, audit and retry idempotency',async()=>{
   const first=await add('BATCH-ONE'),second=await add('BATCH-TWO'),userId='22222222-2222-4222-8222-222222222222',key=randomUUID();
   await db.query('INSERT INTO users(id) VALUES($1) ON CONFLICT DO NOTHING',[userId]);
