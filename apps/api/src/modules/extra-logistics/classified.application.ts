@@ -147,7 +147,7 @@ export class ClassifiedApplication {
       }
       const [user]=await m.query('SELECT display_name,department_paths FROM users WHERE id=$1 AND tenant_id=$2',[actor.userId,tenant]);
       const unit=(id:string)=>{const row=units.find(u=>u.id===expenseUuid(id));if(!row)throw new BadRequestException('部门不存在或已停用');return row;};
-      if(!user.department_paths.some((path:string[])=>JSON.stringify(path)===JSON.stringify(unit(body.departmentId).path)))throw new ForbiddenException('请选择本人所属部门');
+      if(!testBatch&&!user.department_paths.some((path:string[])=>JSON.stringify(path)===JSON.stringify(unit(body.departmentId).path)))throw new ForbiddenException('请选择本人所属部门');
       const receiving=unit(body.receivingId),occurrence=unit(body.occurrenceId);
       if(!(await m.query(`SELECT id FROM abnormal_workflow_roles WHERE tenant_id=$1 AND department_id=$2 AND is_enabled AND deleted_at IS NULL AND role_code IN
         ('RECEIVING_DIVISION_1','RECEIVING_DIVISION_2','RECEIVING_DIVISION_3','RECEIVING_DIVISION_4','RECEIVING_PURCHASING')`,[tenant,receiving.id])).length)throw new BadRequestException('接单部门不在允许范围');

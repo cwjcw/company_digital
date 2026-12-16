@@ -74,7 +74,9 @@ export class ClassifiedQuery {
         JOIN users u ON u.tenant_id=$1 AND u.id=d.approval_user_id AND u.enabled WHERE d.enabled`,[tenant]):[];
       const bindings:Row[]=await m.query('SELECT role_code,department_id FROM abnormal_workflow_roles WHERE tenant_id=$1 AND is_enabled AND deleted_at IS NULL AND department_id IS NOT NULL',[tenant]);
       const [person]=await m.query('SELECT display_name,department_paths FROM users WHERE tenant_id=$1 AND id=$2',[tenant,actor.userId]);
-      const own=units.filter(unit=>person.department_paths.some((path:string[])=>JSON.stringify(path)===JSON.stringify(unit.path)));
+      // Test-mode operators may create clearly marked synthetic cases for any enabled unit.
+      // Formal submissions remain limited to the user's own organization paths.
+      const own=actor.abnormalExpenseTestMode?units:units.filter(unit=>person.department_paths.some((path:string[])=>JSON.stringify(path)===JSON.stringify(unit.path)));
       const categories=await m.query("SELECT id,sub_category FROM abnormal_expense_categories WHERE tenant_id=$1 AND major_category_code='EXTRA_LOGISTICS' AND is_enabled AND deleted_at IS NULL AND sub_category=ANY($2::text[]) ORDER BY id",[tenant,Object.keys(expenseCenters)]);
       const rules:Row[]=kind==='DEPARTMENT'?await m.query("SELECT id,conditions,accident_type,shares,split_mode FROM abnormal_department_responsibility_rules WHERE tenant_id=$1 AND is_enabled AND deleted_at IS NULL ORDER BY rule_code",[tenant]):[];
       const users=kind==='PERSONAL'?await m.query(`SELECT id,display_name,username,employee_no,department_paths FROM users WHERE tenant_id=$1 AND enabled ORDER BY display_name`,[tenant]):[];

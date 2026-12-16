@@ -1392,6 +1392,26 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
       expect((await view.detail(a.id,actor)).status).toBe('VOID');
     }
   },30000);
+
+  it('allows an authorized test batch to choose an enabled synthetic department without relaxing formal department ownership',async()=>{
+    const {primary,secondary}=logisticsSetup;
+    await db.query("UPDATE users SET department_paths='[]'::jsonb WHERE tenant_id=$1 AND id=$2::uuid",[tenant,user]);
+    const testActor={...actor,abnormalExpenseTestMode:true};
+    const service=new ClassifiedApplication(app,logistics,new ExtraLogisticsSalesQuery(),new NotificationService(db));
+    const view=new ClassifiedQuery(service),options=await view.options(testActor);
+    expect(options.own.map((unit:ExpenseRow)=>unit.id).sort()).toEqual(options.units.map((unit:ExpenseRow)=>unit.id).sort());
+    const [category]=await db.query("SELECT id FROM abnormal_expense_categories WHERE tenant_id=$1 AND major_category_code='EXTRA_LOGISTICS' AND sub_category='品质原因' AND is_enabled AND deleted_at IS NULL",[tenant]);
+    const input={departmentId:secondary,receivingId:primary,occurrenceId:secondary,discoveredOn:'2026-12-07',loss:'12000.00',quantity:1,
+      reason:'隔离测试批次中的合成异常事实',customer_code:'@NEW_CUSTOMER',order_number:'@VIRTUAL_ORDER',item_codes:['@VIRTUAL_ITEM'],categories:[{id:category.id,ratio:'100'}]};
+    await expect(service.submit(input,randomUUID(),testActor)).rejects.toMatchObject({status:409});
+    const {batch}=await service.openTestBatch(testActor);expect(batch.status).toBe('OPEN');
+    const created=await service.submit(input,randomUUID(),testActor);
+    const [stored]=await db.query('SELECT test_batch_id,application->>\'department\' AS department FROM classified_expenses WHERE tenant_id=$1 AND id=$2::uuid',[tenant,created.id]);
+    expect(stored.test_batch_id).toBe(batch.id);expect(stored.department).toContain('合成二级部门');
+    expect((await view.list(testActor)).some((row:ExpenseRow)=>row.id===created.id)).toBe(true);
+    expect((await view.list(actor)).some((row:ExpenseRow)=>row.id===created.id)).toBe(false);
+    await expect(service.submit(input,randomUUID(),actor)).rejects.toMatchObject({status:403});
+  },30000);
   it('separates leader and approver, preserving a manual clear and rejecting inactive, unauthorized and stale assignments',async()=>{
     await db.query(`ALTER TABLE organization_units ADD COLUMN IF NOT EXISTS updated_at timestamptz, ADD COLUMN IF NOT EXISTS updated_by text,
       ADD COLUMN IF NOT EXISTS sort_order integer, ADD COLUMN IF NOT EXISTS division text, ADD COLUMN IF NOT EXISTS created_by uuid,
