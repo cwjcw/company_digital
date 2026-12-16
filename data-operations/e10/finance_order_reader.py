@@ -74,10 +74,14 @@ def extract(emit, checkpoint=None, since=None, recover_line_ids=None):
         # full identity/modified-time scan on both sides of the paginated read.
         # Any observed source drift rejects the batch; the caller can safely start a
         # fresh attempt from the last published watermark.
+        # Coverage must count the same materializable order set as the paginated
+        # reader. Header-only E10 documents have no financial lines and are not
+        # present in the INNER JOIN page query below; counting them here creates
+        # a permanent one-order mismatch despite identical line and amount data.
         coverage_sql='''SELECT YEAR(h.ORDER_DATE) year,COUNT_BIG(DISTINCT h.SALES_ORDER_DOC_ID) orders,
  COUNT_BIG(d.SALES_ORDER_DOC_D_ID) lines,SUM(d.AMT_UNINCLUDE_TAX_BC+d.TAX_BC) localGross,
  MIN(h.ORDER_DATE) firstDate,MAX(h.ORDER_DATE) lastDate
- FROM dbo.SALES_ORDER_DOC h LEFT JOIN dbo.SALES_ORDER_DOC_D d ON d.SALES_ORDER_DOC_ID=h.SALES_ORDER_DOC_ID
+ FROM dbo.SALES_ORDER_DOC h JOIN dbo.SALES_ORDER_DOC_D d ON d.SALES_ORDER_DOC_ID=h.SALES_ORDER_DOC_ID
  WHERE h.ORDER_DATE >= %s '''+scope+' GROUP BY YEAR(h.ORDER_DATE)'
         coverage_params=tuple([SCHEMA['minimumOrderDate']]+scope_params)
         coverage=query(coverage_sql,coverage_params)
