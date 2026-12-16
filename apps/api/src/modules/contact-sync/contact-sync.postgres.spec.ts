@@ -306,7 +306,19 @@ function source(departments = groups): WecomSyncPayload {
       const latest = await runs.result(tenant,id);
       if (latest.status !== "RUNNING") {
         expect(latest.status).toBe(state);
-        return;
+        const lockRunner = db.createQueryRunner();
+        await lockRunner.connect();
+        try {
+          const [lock] = await lockRunner.query(
+            "SELECT pg_try_advisory_lock(1279992391,1) AS acquired",
+          );
+          if (lock.acquired) {
+            await lockRunner.query("SELECT pg_advisory_unlock(1279992391,1)");
+            return;
+          }
+        } finally {
+          await lockRunner.release();
+        }
       }
       await new Promise(resolve=>setTimeout(resolve,50));
     }
