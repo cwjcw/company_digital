@@ -1,7 +1,7 @@
 import { ForbiddenException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { historyInput, ResponsibilityHistoryQuery, responsibilityMatchSql } from './responsibility-history.query';
-import { HISTORY, HISTORY_DETAILS, historyScope } from './responsibility-history.policy';
+import { HISTORY, HISTORY_DETAILS, historyCan, historyField, historyScope } from './responsibility-history.policy';
 const actor={tenantId:'SYNTHETIC',userId:randomUUID(),permissions:['*'],isSystemAdmin:true};
 describe('responsibility history input and authorization',()=>{
   it('requires stable major-category codes and unique typed identities',()=>{
@@ -21,5 +21,12 @@ describe('responsibility history input and authorization',()=>{
     expect(historyScope(actor,HISTORY,[])).toContain("record.test_batch_id IS NULL");
     expect(historyScope({...actor,isSystemAdmin:false,permissions:[],tableDataScopes:[{resource:HISTORY_DETAILS,scope:'ALL'}]},HISTORY,[])).toContain('1=0');
     expect(responsibilityMatchSql()).not.toContain('bearing_amount');
+  });
+  it('grants only server-verified abnormal-expense test mode access to formal history and still excludes test-batch rows',()=>{
+    const testActor={...actor,isSystemAdmin:false,permissions:[],moduleAdminCodes:[],abnormalExpenseTestMode:true};
+    expect(historyCan(testActor,HISTORY)).toBe(true);
+    expect(historyField(testActor,HISTORY,'total_responsibility_count')).toBe(true);
+    expect(historyCan({...testActor,abnormalExpenseTestMode:false},HISTORY)).toBe(false);
+    expect(historyScope(testActor,HISTORY,[])).toContain("record.test_batch_id IS NULL");
   });
 });
