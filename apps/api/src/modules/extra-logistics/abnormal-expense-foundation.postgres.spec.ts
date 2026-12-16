@@ -1411,6 +1411,12 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     expect((await view.list(testActor)).some((row:ExpenseRow)=>row.id===created.id)).toBe(true);
     expect((await view.list(actor)).some((row:ExpenseRow)=>row.id===created.id)).toBe(false);
     await expect(service.submit(input,randomUUID(),actor)).rejects.toMatchObject({status:403});
+    const operatorId=randomUUID();await db.query("INSERT INTO users(id,tenant_id,username,display_name) VALUES($1,$2,'synthetic_test_operator','合成测试操作员')",[operatorId,tenant]);
+    const testOperator={...testActor,userId:operatorId},[departmentTask]=await db.query("UPDATE classified_tasks SET status='PENDING',assignee_id=$3::uuid WHERE tenant_id=$1 AND root_id=$2::uuid AND kind='DEPARTMENT' RETURNING id",[tenant,created.id,user]);
+    const objects=new Map<string,Buffer>(),storage={put:async({key,body}: {key:string;body:Buffer})=>{objects.set(key,body);return {key};},get:async(key:string)=>({body:objects.get(key)!}),delete:async(key:string)=>{objects.delete(key);}};
+    const files=new ExtraLogisticsFiles(logistics,app,storage as never),sop={originalname:'synthetic-sop-note.txt',buffer:Buffer.from('合成SOP验证材料','utf8')} as Express.Multer.File;
+    await expect(files.upload(sop,'SOP',testOperator,departmentTask.id)).resolves.toMatchObject({name:'synthetic-sop-note.txt',extractionStatus:'PENDING'});
+    await expect(files.upload(sop,'SOP',{...testOperator,userId:randomUUID(),abnormalExpenseTestMode:false},departmentTask.id)).rejects.toMatchObject({status:403});
   },30000);
   it('separates leader and approver, preserving a manual clear and rejecting inactive, unauthorized and stale assignments',async()=>{
     await db.query(`ALTER TABLE organization_units ADD COLUMN IF NOT EXISTS updated_at timestamptz, ADD COLUMN IF NOT EXISTS updated_by text,
