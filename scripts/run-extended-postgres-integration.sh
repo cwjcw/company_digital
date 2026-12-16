@@ -40,6 +40,9 @@ if python3 -c 'import socket; s=socket.socket(); s.settimeout(.2); r=s.connect_e
   exit 1
 fi
 echo "Starting a disposable PostgreSQL 18 container with network=none and a loopback-only Unix-socket bridge."
+# The migration whitelist is a compiled operator CLI; build it from the exact
+# source under test before preparing the disposable database (release builds run later).
+pnpm --filter @tracker/api build
 docker run -d --name "$container" --network none \
   --label kdos.test.integration=true \
   --tmpfs /var/lib/postgresql:rw,size=1g \
