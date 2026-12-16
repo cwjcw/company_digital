@@ -17,6 +17,7 @@ import { ExtraLogisticsAiConfiguration } from './extra-logistics-ai.configuratio
 import { ExtraLogisticsScheduledCommands } from './extra-logistics-scheduled.commands';
 import { KDOS_SYSTEM_TASK_USER_ID } from '../../common/system-job-identity';
 import { AbnormalRuntimeFailureNotification1796622240000 } from '../../migrations/1796622240000-AbnormalRuntimeFailureNotification';
+import { AbnormalRuntimeRecoveryNotification1797426000000 } from '../../migrations/1797426000000-AbnormalRuntimeRecoveryNotification';
 import { ExtraLogisticsArchiveQuery } from './extra-logistics-archive.query';
 import { ErpOrderSyncStaging1722920036000 } from '../../migrations/1722920036000-ErpOrderSyncStaging';
 import { ErpSyncScaleAndOutbox1722920037000 } from '../../migrations/1722920037000-ErpSyncScaleAndOutbox';
@@ -88,7 +89,7 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
       CREATE TABLE roles(id uuid PRIMARY KEY,permission_group_resource text,permission_group_type text);
       CREATE TABLE administrator_grants(id uuid PRIMARY KEY DEFAULT uuidv7(),tenant_id text,user_id uuid,system_admin boolean DEFAULT false,module_codes jsonb DEFAULT '[]');
       CREATE TABLE permissions(id uuid PRIMARY KEY DEFAULT uuidv7(),role_id uuid,resource text,field_key text,"read" boolean,"create" boolean,"copy" boolean,"update" boolean,"delete" boolean,batch_print boolean,batch_update boolean,"import" boolean,"export" boolean,updated_by text);
-      CREATE TABLE audit_logs(id uuid PRIMARY KEY DEFAULT uuidv7(),tenant_id text,actor_id uuid,actor_name text,resource text,record_id text,action text,before_json jsonb,after_json jsonb,request_id text,source text CHECK(source IN('web','api','import')),created_by uuid,updated_by text);
+      CREATE TABLE audit_logs(id uuid PRIMARY KEY DEFAULT uuidv7(),tenant_id text,actor_id uuid,actor_name text,resource text,record_id text,action text,before_json jsonb,after_json jsonb,request_id text,source text CHECK(source IN('web','api','import')),created_at timestamptz NOT NULL DEFAULT now(),created_by uuid,updated_by text);
 `);
     await db.query("CREATE TABLE mps_order_allocations(id uuid PRIMARY KEY DEFAULT uuidv7(),tenant_id text,customer_code text,order_number text,item_code text,order_date date DEFAULT '2026-01-01')");
     await db.query(`CREATE TABLE orders(order_date date,division text,customer text,source_active boolean);
@@ -975,16 +976,20 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
   });
   it('records one safe technical failure and outbox intent without exposing an underlying financial SQL exception',async()=>{
     await withScheduled(async({scheduled,approval})=>{
+      await scheduled.run(tenant,'DUE','90001');
       const spy=jest.spyOn(approval,'timeoutDueSystem').mockRejectedValueOnce(new Error('synthetic SQL secret amount=19876'));
       try{await expect(scheduled.run(tenant)).rejects.toThrow('EXTRA_LOGISTICS_TIMEOUT_FAILED');}finally{spy.mockRestore();}
       const [failure]=await db.query("SELECT record_id,after_json FROM audit_logs WHERE action='extra_logistics.timeout_failed' ORDER BY id DESC LIMIT 1");
       expect(failure.after_json.errorCode).toBe('EXTRA_LOGISTICS_TIMEOUT_FAILED');
-      const notice=await db.query("SELECT payload FROM notification_outbox WHERE dedup_key=$1",[`extra-timeout-failed:${tenant}:${failure.record_id}`]);expect(notice).toHaveLength(1);expect(JSON.stringify(notice)).not.toMatch(/19876|synthetic SQL/);
-      expect(await scheduled.run(tenant,'REPORT_INTERRUPTED')).toEqual({interrupted:0});expect(await db.query("SELECT id FROM notification_outbox WHERE dedup_key=$1",[`extra-timeout-failed:${tenant}:${failure.record_id}`])).toHaveLength(1);
+      const [incident]=await db.query("SELECT after_json FROM audit_logs WHERE action='extra_logistics.incident_failed' AND after_json->>'runId'=$1 ORDER BY id DESC LIMIT 1",[failure.record_id]);
+      const noticeQuery="SELECT payload FROM notification_outbox WHERE dedup_key LIKE $1",noticeKey=`extra-timeout-incident:${incident.after_json.incidentId}:%`;
+      const notice=await db.query(noticeQuery,[noticeKey]);expect(notice).toHaveLength(1);expect(JSON.stringify(notice)).not.toMatch(/19876|synthetic SQL/);
+      expect(await scheduled.run(tenant,'REPORT_INTERRUPTED')).toEqual({interrupted:0});expect(await db.query("SELECT id FROM notification_outbox WHERE dedup_key LIKE $1",[noticeKey])).toHaveLength(1);
     });
   });
   it('rolls back a failed failure-outbox transaction and repairs the orphan once after reacquiring its lock',async()=>{
     await withScheduled(async({scheduled,approval,notifications})=>{
+      await scheduled.run(tenant,'DUE','90002');
       const execution=jest.spyOn(approval,'timeoutDueSystem').mockRejectedValueOnce(new Error('synthetic command failure'));
       const enqueue=jest.spyOn(notifications,'enqueueEvent').mockRejectedValueOnce(new Error('synthetic outbox failure'));
       try{await expect(scheduled.run(tenant)).rejects.toThrow('synthetic outbox failure');}finally{execution.mockRestore();enqueue.mockRestore();}
@@ -992,7 +997,8 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
       expect(await db.query("SELECT id FROM audit_logs WHERE record_id=$1 AND action='extra_logistics.timeout_failed'",[start.record_id])).toHaveLength(0);
       expect(await scheduled.run(tenant,'REPORT_INTERRUPTED')).toEqual({interrupted:1});expect(await scheduled.run(tenant,'REPORT_INTERRUPTED')).toEqual({interrupted:0});
       const [failure]=await db.query("SELECT after_json FROM audit_logs WHERE record_id=$1 AND action='extra_logistics.timeout_failed'",[start.record_id]);expect(failure.after_json.errorCode).toBe('EXTRA_LOGISTICS_TIMEOUT_INTERRUPTED');
-      expect(await db.query('SELECT id FROM notification_outbox WHERE dedup_key=$1',[`extra-timeout-failed:${tenant}:${start.record_id}`])).toHaveLength(1);
+      const [incident]=await db.query("SELECT after_json FROM audit_logs WHERE action='extra_logistics.incident_failed' AND after_json->>'runId'=$1 ORDER BY id DESC LIMIT 1",[start.record_id]);
+      expect(await db.query("SELECT id FROM notification_outbox WHERE dedup_key LIKE $1",[`extra-timeout-incident:${incident.after_json.incidentId}:%`])).toHaveLength(1);
     });
   });
   it('rejects enabled/substituted/foreign system identities and does not bypass normal user authentication',async()=>{
@@ -1006,6 +1012,7 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
   });
   it('reports only the two scheduled jobs once per execution, rejects injected identifiers and rolls audit back with a failed outbox',async()=>{
     await withScheduled(async({scheduled,notifications})=>{
+      await scheduled.run(tenant,'DUE','90003');
       await expect(scheduled.reportSchedulerFailure(tenant,'unrelated','123')).rejects.toThrow('COMMAND_INVALID');
       await expect(scheduled.reportSchedulerFailure(tenant,'KdosAbnormalTimeoutV1','123;bad')).rejects.toThrow('COMMAND_INVALID');
       const failure=jest.spyOn(notifications,'enqueueEvent').mockRejectedValueOnce(Error('synthetic scheduler outbox failure'));
@@ -1013,8 +1020,64 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
       expect(await db.query("SELECT id FROM audit_logs WHERE request_id='n8n:KdosAbnormalTimeoutV1:987654'")).toHaveLength(0);
       const result=await Promise.all([scheduled.reportSchedulerFailure(tenant,'KdosAbnormalTimeoutV1','987654'),scheduled.reportSchedulerFailure(tenant,'KdosAbnormalTimeoutV1','987654')]);
       expect(result.map(row=>row.changed).sort()).toEqual([false,true]);
-      expect(await db.query("SELECT id FROM notification_outbox WHERE dedup_key='n8n:KdosAbnormalTimeoutV1:987654'")).toHaveLength(1);
+      const [incident]=await db.query("SELECT after_json FROM audit_logs WHERE action='extra_logistics.incident_failed' AND after_json->>'executionId'='987654' ORDER BY id DESC LIMIT 1");
+      expect(await db.query("SELECT id FROM notification_outbox WHERE dedup_key LIKE $1",[`extra-timeout-incident:${incident.after_json.incidentId}:%`])).toHaveLength(1);
       expect(await scheduled.reportSchedulerFailure(tenant,'KdosSalesDeliveriesDailyV1','987654')).toEqual({reported:true,changed:true});
+    });
+  });
+  it('deduplicates application and n8n failures, summarizes one root after 60 minutes, alerts a new root and recovers once',async()=>{
+    await withScheduled(async({scheduled,approval,notifications})=>{
+      await scheduled.run(tenant,'DUE','90004');
+      const enqueue=jest.spyOn(notifications,'enqueueEvent').mockResolvedValue(undefined as never);
+      const undefinedRelation=Object.assign(new Error('QueryFailedError'),{driverError:{message:'relation "abnormal_expense_test_batches" does not exist',code:'42P01',table:'abnormal_expense_test_batches'}});
+      const missingColumn=Object.assign(new Error('column "test_deadline" does not exist'),{code:'42703',column:'test_deadline'});
+      const due=jest.spyOn(approval,'timeoutDueSystem');
+      try{
+        due.mockRejectedValueOnce(undefinedRelation);
+        await expect(scheduled.run(tenant,'DUE','81001')).rejects.toThrow('EXTRA_LOGISTICS_TIMEOUT_FAILED');
+        due.mockRejectedValueOnce(undefinedRelation);
+        await expect(scheduled.run(tenant,'DUE','81002')).rejects.toThrow('EXTRA_LOGISTICS_TIMEOUT_FAILED');
+        expect(enqueue).toHaveBeenCalledTimes(1);
+        const [firstIncident]=await db.query("SELECT after_json FROM audit_logs WHERE action='extra_logistics.incident_failed' ORDER BY id DESC LIMIT 1");
+        expect(firstIncident.after_json).toMatchObject({failureCount:2,rootCause:'DATABASE_SCHEMA_MISSING:abnormal_expense_test_batches'});
+        await db.query("UPDATE audit_logs SET after_json=jsonb_set(after_json,'{lastSummaryAt}',to_jsonb($2::text)) WHERE record_id=$1 AND action='extra_logistics.incident_failed'",[firstIncident.after_json.incidentId,new Date(Date.now()-61*60*1000).toISOString()]);
+        due.mockRejectedValueOnce(undefinedRelation);
+        await expect(scheduled.run(tenant,'DUE','81003')).rejects.toThrow('EXTRA_LOGISTICS_TIMEOUT_FAILED');
+        expect(enqueue).toHaveBeenCalledTimes(2);
+        due.mockRejectedValueOnce(missingColumn);
+        await expect(scheduled.run(tenant,'DUE','81004')).rejects.toThrow('EXTRA_LOGISTICS_TIMEOUT_FAILED');
+        expect(enqueue).toHaveBeenCalledTimes(3);
+        await expect(scheduled.reportSchedulerFailure(tenant,'KdosAbnormalTimeoutV1','81004')).resolves.toMatchObject({reported:true,changed:true});
+        expect(enqueue).toHaveBeenCalledTimes(3);
+        due.mockResolvedValueOnce({expired:0} as never);
+        await expect(scheduled.run(tenant,'DUE','81005')).resolves.toMatchObject({expired:0});
+        expect(enqueue).toHaveBeenCalledTimes(4);
+        expect(enqueue.mock.calls.map(call=>call[1]?.eventType)).toEqual([
+          'abnormal.expense.runtime_failed','abnormal.expense.runtime_failed','abnormal.expense.runtime_failed','abnormal.expense.runtime_recovered',
+        ]);
+        const [recovery]=await db.query("SELECT after_json FROM audit_logs WHERE action='extra_logistics.recovery_notice_sent' ORDER BY id DESC LIMIT 1");
+        expect(recovery.after_json.failureCount).toBe(4);
+        expect(await db.query("SELECT id FROM audit_logs WHERE action='extra_logistics.incident_recovered' AND after_json->>'recoveryExecutionId'='81005'")).toHaveLength(2);
+        await expect(scheduled.reportSchedulerFailure(tenant,'KdosAbnormalTimeoutV1','81005')).resolves.toMatchObject({reported:true,changed:true});
+        expect(enqueue).toHaveBeenCalledTimes(4);
+        expect(await db.query("SELECT after_json FROM audit_logs WHERE action='extra_logistics.scheduler_failed' AND after_json->>'executionId'='81005'")).toHaveLength(1);
+      }finally{due.mockRestore();enqueue.mockRestore();}
+    });
+  });
+  it('sends one recovery notice for an unresolved pre-incident failure and does not repeat it',async()=>{
+    await withScheduled(async({scheduled,notifications})=>{
+      await scheduled.run(tenant,'DUE','92000');
+      const [legacyRun]=await db.query("INSERT INTO audit_logs(tenant_id,resource,record_id,action,after_json,request_id,source,created_at) VALUES($1,'extra-logistics-runtime',$2,'extra_logistics.timeout_failed',$3::jsonb,'legacy-timeout-test','api',clock_timestamp()-interval '1 millisecond') RETURNING record_id",[tenant,randomUUID(),JSON.stringify({runId:'legacy-runtime-run',failedAt:new Date().toISOString(),errorCode:'EXTRA_LOGISTICS_TIMEOUT_FAILED'})]);
+      const enqueue=jest.spyOn(notifications,'enqueueEvent').mockResolvedValue(undefined as never);
+      try{
+        await expect(scheduled.run(tenant,'DUE','92001')).resolves.toMatchObject({expired:0});
+        expect(enqueue).toHaveBeenCalledTimes(1);
+        expect(enqueue.mock.calls[0]?.[1]?.eventType).toBe('abnormal.expense.runtime_recovered');
+        const [recovered]=await db.query("SELECT after_json FROM audit_logs WHERE record_id=$1 AND action='extra_logistics.incident_recovered' AND after_json->>'recoveryExecutionId'='92001'",[legacyRun.record_id]);
+        expect(recovered.after_json).toMatchObject({rootCause:'LEGACY_UNCLASSIFIED_TIMEOUT_FAILURE',failureCount:1});
+        await expect(scheduled.run(tenant,'DUE','92002')).resolves.toMatchObject({expired:0});
+        expect(enqueue).toHaveBeenCalledTimes(1);
+      }finally{enqueue.mockRestore();}
     });
   });
   it('seeds a separate runtime failure rule only from existing configured operations recipients and preserves later edits',async()=>{
@@ -1027,6 +1090,14 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     expect((await db.query('SELECT enabled,config,version FROM notification_rules WHERE id=$1',[rule.id]))[0]).toMatchObject({enabled:true,version:2,config:{recipientTargets:[]}});
     expect(await db.query("SELECT id FROM audit_logs WHERE action='abnormal.runtime.failure_rule_seeded'")).toHaveLength(1);
     expect((await db.query("SELECT enabled,config FROM notification_rules WHERE tenant_id=$1 AND event_type='erp.sync.failed'",[tenant]))[0]).toEqual({enabled:false,config});
+    await db.query('UPDATE notification_rules SET enabled=true,config=$2::jsonb WHERE id=$1',[rule.id,JSON.stringify(config)]);
+    const recoveryMigration=new AbnormalRuntimeRecoveryNotification1797426000000();
+    await recoveryMigration.up(runner);
+    const [recoveryRule]=await db.query("SELECT enabled,config FROM notification_rules WHERE tenant_id=$1 AND event_type='abnormal.expense.runtime_recovered'",[tenant]);
+    expect(recoveryRule).toEqual({enabled:true,config:{recipientTargets:config.recipientTargets,runtimeSeedSourceRuleId:rule.id}});
+    await db.query("UPDATE notification_rules SET enabled=true,config=jsonb_set(config,'{recipientTargets}','[]'::jsonb),version=version+1 WHERE tenant_id=$1 AND event_type='abnormal.expense.runtime_recovered'",[tenant]);
+    await recoveryMigration.up(runner);
+    expect((await db.query("SELECT enabled,config,version FROM notification_rules WHERE tenant_id=$1 AND event_type='abnormal.expense.runtime_recovered'",[tenant]))[0]).toMatchObject({enabled:true,version:2,config:{recipientTargets:[]}});
   });
   it('executes the real compiled timeout CLI on the isolated schema and refuses an enabled system account',async()=>{
     await withScheduled(async()=>{

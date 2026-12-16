@@ -14,7 +14,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 JOBS = (
-    ('KdosAbnormalTimeoutV1', 'KDOS额外运杂费五自然日超时协调', '*/5 * * * *', 'data-operations/extra-logistics/process-timeouts.sh DUE', 180),
+    ('KdosAbnormalTimeoutV1', 'KDOS额外运杂费五自然日超时协调', '*/5 * * * *', 'data-operations/extra-logistics/process-timeouts.sh DUE {{ $execution.id }}', 180),
     ('KdosSalesDeliveriesDailyV1', 'KDOS三ERP统一销货每日核验同步', '10 4 * * *', 'data-operations/sales-deliveries/sync-sales-deliveries.sh REFRESH ALL', 2200),
 )
 
@@ -57,7 +57,7 @@ def build_workflows(template: dict, root: Path = ROOT) -> list[dict]:
         nodes = [
             {'id': str(uuid.uuid4()), 'name': '上海时间调度', 'type': 'n8n-nodes-base.scheduleTrigger', 'typeVersion': 1.2, 'position': [0, 0], 'parameters': {'rule': {'interval': [{'field': 'cronExpression', 'expression': cron}]}}},
             {'id': str(uuid.uuid4()), 'name': '受控人工补跑', 'type': 'n8n-nodes-base.executeWorkflowTrigger', 'typeVersion': 1.1, 'position': [0, 200], 'parameters': {'inputSource': 'passthrough'}},
-            {'id': str(uuid.uuid4()), 'name': 'KDOS受控命令', 'type': 'n8n-nodes-base.ssh', 'typeVersion': source.get('typeVersion', 1), 'position': [260, 100], 'parameters': {'resource': 'command', 'operation': 'execute', 'authentication': authentication, 'command': 'cd ' + shlex.quote(str(root)) + ' && ' + command}, 'credentials': {credential_type: dict(reference)}, 'onError': 'stopWorkflow'},
+            {'id': str(uuid.uuid4()), 'name': 'KDOS受控命令', 'type': 'n8n-nodes-base.ssh', 'typeVersion': source.get('typeVersion', 1), 'position': [260, 100], 'parameters': {'resource': 'command', 'operation': 'execute', 'authentication': authentication, 'command': ('=' if '{{' in command else '') + 'cd ' + shlex.quote(str(root)) + ' && ' + command}, 'credentials': {credential_type: dict(reference)}, 'onError': 'stopWorkflow'},
             {'id': str(uuid.uuid4()), 'name': '核对真实退出码', 'type': 'n8n-nodes-base.code', 'typeVersion': 2, 'position': [520, 100], 'parameters': {'mode': 'runOnceForAllItems', 'jsCode': "const rows = $input.all(); if (!rows.length || rows.some(item => typeof item.json.code !== 'number' || item.json.code !== 0)) throw new Error('KDOS_SCHEDULED_COMMAND_FAILED'); return [{json:{jobId:" + json.dumps(job_id) + ",status:'COMPLETED',finishedAt:new Date().toISOString()}}];"}},
         ]
         connections = {name: {'main': [[{'node': 'KDOS受控命令', 'type': 'main', 'index': 0}]]} for name in ['上海时间调度', '受控人工补跑']}

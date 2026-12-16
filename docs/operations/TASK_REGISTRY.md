@@ -715,6 +715,15 @@ V5.1运行记录入口：本节以上带日期的“未启用/拟用”均为当
 
 上线核实时核对 deploy SHA、健康、Worker 新鲜心跳、对应 DUE 运行审计与 n8n 执行历史。回滚保留新表、原始附件、审计、审批快照和历史索引，禁止 down 清表或覆盖生产库。代码记录不表示已发布，执行证据见当次交付报告。
 
+### ABNORMAL-TIMEOUT-001 生产故障调查与告警修复（2026-12-16）
+
+- 生产只读检查确认 `KdosAbnormalTimeoutV1` active、每5分钟、Asia/Shanghai；调用既有受控脚本、API编译CLI及审批Application。`KdosAbnormalScheduleErrorV1` active，仅Error Trigger。未新增调度器或改变周期。
+- API/Web当时部署SHA为`77c38e1094e3316f87c5ff1b86ef08397613e5bb`。生产 PostgreSQL 在18:05–20:30（上海）连续报告 `abnormal_expense_test_batches` relation missing；分类推进SQL在空队列时也查询此表。Migration `1797400800000`当时未进入生产migration账本，测试批次表及`test_batch_id/test_deadline/test_mode`字段均缺失，是持续失败根因。另有20:19:56一次API容器重启导致`exit=137`，为独立瞬时原因；20:25后恢复，不能与缺表故障合并计数。
+- 20:05 execution 6491与20:15 execution 6496均真实失败，Error Trigger随后成功；每次同时留下应用timeout_failed与scheduler_failed两类审计，旧代码按两个不同run ID分别发送，造成重复告警。
+- 修复实现候选：DUE CLI传递并审计n8n execution ID；Error Trigger按execution ID关联同一次应用STARTED/FAILED记录。每次失败都留独立审计，incident按任务/阶段/规范根因聚合：首次立即告警、相同根因只累计、满60分钟汇总、不同根因即时告警；真实成功后未恢复故障合并为一次恢复消息。错误内容只显示受控SQLSTATE/阶段/允许对象名称。
+- `migrate-abnormal-expense-v62`增补测试模式schema及恢复路由seed的白名单，并保留runner账本/架构一致性检查，禁止用全量通用migration替代。
+- 以上代码和迁移在正式发布前均为候选，尚不代表生产已恢复。最终部署SHA、备份/migration结果、n8n执行、恢复通知及健康状态待当次发布报告补记。
+
 ### IAM-001 组织架构完整性与手工触发
 
 保留当前用户级 `kdos-wecom-contact-sync.timer`，时区 Asia/Shanghai，无新增调度入口。代码实现包含递归稳定 ID 排除、原始/有效范围计数、工号冲突人员明细、`SUCCEEDED_WITH_WARNINGS`、以及固定清单身份迁移的受控 Application 入口；新迁移 `1797292900000` 保存身份变更历史。身份修复需在页面先读计划、再以明确确认语句执行；事务检查 UUID/外部身份/工号/状态并撤销会话及归属 API Key，不合并角色，不改审批/业务/审计历史。告警沿用消息中心和既有 Dispatcher，每次运行去重键仍按 run ID；跨运行异常聚合、恢复通知、漏跑主动检测及 API/数据库不可用时的独立送达路径尚未实现。当前状态列为 `IMPLEMENTED_LOCALLY_NOT_DEPLOYED`，不代表生产配置/迁移已应用。生产 timer/service 实际状态和 API 版本仍以最近主机审计为准；正式部署、身份维护写入、同步及线上验收须另行授权。回退保留身份历史、组织同步记录和已产生的业务数据。

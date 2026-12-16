@@ -25,7 +25,8 @@ class InactiveWorkflowPreparationTests(unittest.TestCase):
             self.assertNotIn('continueOnFail', command)
         encoded = json.dumps(workflows)
         self.assertNotIn('SYNTHETIC_PRIVATE_OLD_COMMAND', encoded)
-        self.assertIn('process-timeouts.sh DUE', encoded)
+        self.assertIn('process-timeouts.sh DUE {{ $execution.id }}', encoded)
+        self.assertTrue(workflows[0]['nodes'][2]['parameters']['command'].startswith('='))
         self.assertIn('sync-sales-deliveries.sh REFRESH ALL', encoded)
         error=workflows[2]
         self.assertFalse(error['active'])

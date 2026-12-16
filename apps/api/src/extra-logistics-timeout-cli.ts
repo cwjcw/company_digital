@@ -19,7 +19,7 @@ async function main(){
     const basics=new AbnormalExpenseBasicsApplication(db),main=new ExtraLogisticsApplication(basics),notifications=new NotificationService(db),notices=new ExtraLogisticsNotifications(notifications),workflow=new ExtraLogisticsWorkflow(main,basics,notices);
     const approval=new ExtraLogisticsApprovalApplication(main,basics,workflow,new ExtraLogisticsResponsibility(basics),notices);
     const commands=new ExtraLogisticsScheduledCommands(db,approval,basics,notifications,new ClassifiedApplication(basics,main,new ExtraLogisticsSalesQuery(),notifications));
-    const result=mode==='REPORT_SCHEDULER'?await commands.reportSchedulerFailure(tenant,process.argv[3]??'',process.argv[4]??''):await commands.run(tenant,mode);
+    const result=mode==='REPORT_SCHEDULER'?await commands.reportSchedulerFailure(tenant,process.argv[3]??'',process.argv[4]??''):await commands.run(tenant,mode,process.argv[3]||null);
     process.stdout.write(JSON.stringify({mode,...result})+'\n');
   }finally{await db.destroy();}
 }
