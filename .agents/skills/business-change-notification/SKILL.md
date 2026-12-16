@@ -29,6 +29,7 @@ Use this Skill when a KDOS change sends a notification because business data cha
 - Reuse the project's `WeChatPusher` from `/data/automation/code/work/basci/basic_code`; do not copy credentials into this repository. `WeChatPusher()` uses the Planning Center default self-built app. Use `WeChatPusher(app="...")` only when the module has an explicitly configured business app.
 - Robot delivery is allowed only through an explicit `send_robot_*()` call. Never silently fall back from self-built app delivery to a group robot.
 - Keep enterprise WeChat transport behind the existing notification delivery boundary. Business services should create a domain notification/outbox event, not call the external client directly.
+- For abnormal-expense test mode, route every registered event whose resource is `extra-logistics-expenses` through the exact configured test-recipient allowlist, including runtime failure and recovery events. Revalidate the actual recipient in the API immediately before the provider call; a frontend flag or outbox-time route alone is insufficient.
 
 ## Contract and verification
 

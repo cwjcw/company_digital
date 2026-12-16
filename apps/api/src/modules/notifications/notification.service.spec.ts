@@ -1,5 +1,5 @@
 import { NotificationService } from "./notification.service";
-import { EXTRA_LOGISTICS_EVENT, notificationEventDefinition } from "./notification-event.registry";
+import { EXTRA_LOGISTICS_EVENT, EXTRA_LOGISTICS_RUNTIME_FAILURE_EVENT, EXTRA_LOGISTICS_RUNTIME_RECOVERED_EVENT, notificationEventDefinition } from "./notification-event.registry";
 import { encryptGroupWebhook } from "./group-webhook.crypto";
 
 const tenantId = "KAINAN";
@@ -38,6 +38,39 @@ describe("NotificationService", () => {
       const service=new NotificationService(source as never);
       await expect(service.authorizeDelivery(tenantId,outboxId,"worker-1",deliveryId)).resolves.toEqual({authorized:true});
       expect(manager.query).toHaveBeenCalledTimes(2);
+    }finally{
+      if(previousEnabled===undefined)delete process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED;else process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED=previousEnabled;
+      if(previousIds===undefined)delete process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS;else process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS=previousIds;
+    }
+  });
+
+  it.each([EXTRA_LOGISTICS_RUNTIME_FAILURE_EVENT,EXTRA_LOGISTICS_RUNTIME_RECOVERED_EVENT])(
+    "rechecks runtime failure and recovery test delivery against the exact allowlist: %s",async eventType=>{
+      const previousEnabled=process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED,previousIds=process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS;
+      process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED="true";
+      process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS="00000000-0000-7000-8000-000000000004,00000000-0000-7000-8000-000000000005";
+      const {manager,source}=dataSource();
+      manager.query.mockResolvedValueOnce(undefined).mockResolvedValueOnce([{event_type:eventType,payload:{abnormalExpenseTestRouting:true},status:"PENDING",test_mode:true,actual_recipient_user_id:"00000000-0000-7000-8000-000000000004",display_name:"刘丽秋",wechat_user_id:"liu",enabled:true}]);
+      try{
+        const service=new NotificationService(source as never);
+        await expect(service.authorizeDelivery(tenantId,outboxId,"worker-1",deliveryId)).resolves.toEqual({authorized:true});
+      }finally{
+        if(previousEnabled===undefined)delete process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED;else process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED=previousEnabled;
+        if(previousIds===undefined)delete process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS;else process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS=previousIds;
+      }
+    }
+  );
+
+  it("blocks runtime alerts from reaching a non-allowlisted employee while test mode is enabled",async()=>{
+    const previousEnabled=process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED,previousIds=process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS;
+    process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED="true";
+    process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS="00000000-0000-7000-8000-000000000004,00000000-0000-7000-8000-000000000005";
+    const {manager,source}=dataSource();
+    manager.query.mockResolvedValueOnce(undefined).mockResolvedValueOnce([{event_type:EXTRA_LOGISTICS_RUNTIME_FAILURE_EVENT,payload:{},status:"PENDING",test_mode:false,actual_recipient_user_id:"00000000-0000-7000-8000-000000000099",display_name:"其他员工",wechat_user_id:"other",enabled:true}])
+      .mockResolvedValueOnce(undefined).mockResolvedValueOnce([]).mockResolvedValueOnce([{id:outboxId}]);
+    try{
+      const service=new NotificationService(source as never);
+      await expect(service.authorizeDelivery(tenantId,outboxId,"worker-1",deliveryId)).resolves.toEqual({authorized:false,reason:"TEST_RECIPIENT_NOT_AUTHORIZED"});
     }finally{
       if(previousEnabled===undefined)delete process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED;else process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED=previousEnabled;
       if(previousIds===undefined)delete process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS;else process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS=previousIds;

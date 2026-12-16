@@ -314,7 +314,9 @@ export class NotificationService {
         return {authorized:false,reason};
       };
       const payload=this.objectPayload(row.payload);
-      if(row.event_type!==EXTRA_LOGISTICS_EVENT)return {authorized:true};
+      const eventDefinition=notificationEventDefinition(String(row.event_type));
+      const abnormalExpenseEvent=eventDefinition?.resourceCode==="extra-logistics-expenses";
+      if(!abnormalExpenseEvent)return {authorized:true};
       const routed=payload.abnormalExpenseTestRouting===true||row.test_mode===true;
       const enabled=process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED==="true";
       if(routed&&!enabled)return deny("TEST_MODE_CLOSED");

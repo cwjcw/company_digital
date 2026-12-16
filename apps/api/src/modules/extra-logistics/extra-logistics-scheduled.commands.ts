@@ -87,12 +87,13 @@ export class ExtraLogisticsScheduledCommands {
         FROM audit_logs WHERE tenant_id=$1 AND resource=$2 AND action=ANY($3::text[]) AND after_json->>'jobId'='KdosAbnormalTimeoutV1'
         ORDER BY after_json->>'failureKey',created_at DESC,id DESC`,[actor.tenantId,resource,[incidentFailed,incidentSummary,incidentRecovered]]);
       const open=rows.filter(row=>row.action!==incidentRecovered);
-      const [lastSuccess]=await m.query(`SELECT created_at FROM audit_logs WHERE tenant_id=$1 AND resource=$2 AND action=$3 AND created_at<$4::timestamptz
-        ORDER BY created_at DESC,id DESC LIMIT 1`,[actor.tenantId,resource,completed,runStartedAt]);
+      const [lastLegacyRecovery]=await m.query(`SELECT created_at FROM audit_logs WHERE tenant_id=$1 AND resource=$2 AND action=$3
+        AND after_json->>'failureKey'=$4 AND created_at<$5::timestamptz ORDER BY created_at DESC,id DESC LIMIT 1`,
+        [actor.tenantId,resource,incidentRecovered,'KdosAbnormalTimeoutV1:LEGACY:EXTRA_LOGISTICS_TIMEOUT_FAILED',runStartedAt]);
       const legacyFailures:Array<{record_id:string;after_json:any;created_at:string}>=await m.query(`SELECT record_id,after_json,created_at FROM audit_logs
         WHERE tenant_id=$1 AND resource=$2 AND action=$3 AND created_at<$4::timestamptz
           AND ($5::timestamptz IS NULL OR created_at>$5::timestamptz) AND NOT(after_json ? 'jobId')
-        ORDER BY created_at,id`,[actor.tenantId,resource,failed,runStartedAt,lastSuccess?.created_at??null]);
+        ORDER BY created_at,id`,[actor.tenantId,resource,failed,runStartedAt,lastLegacyRecovery?.created_at??null]);
       if(!open.length&&!legacyFailures.length)return {recovered:false};
       const recoveredAt=new Date().toISOString(),incidentIds=open.map(row=>String(row.after_json.incidentId));
       if(legacyFailures.length)incidentIds.push(`legacy:${legacyFailures.at(-1)!.record_id}`);
@@ -156,7 +157,10 @@ export class ExtraLogisticsScheduledCommands {
           const reviews=this.classified?await this.transaction(actor,m=>this.classified!.advance(m,actor)):0;
           const outcome={runId,...result,reviews,interrupted:orphans.length};
           await this.transaction(actor,m=>this.audit.auditIn(m,actor,resource,runId,completed,null,{...outcome,executionId,jobId:'KdosAbnormalTimeoutV1',startedAt,finishedAt:new Date().toISOString(),durationMs:Date.now()-startedMs},'system'));
-          try{await this.recoverIncidents(actor,runId,executionId,startedAt,{expired:result.expired,reviews});}catch{/* The business run succeeded; the next successful run retries the transactional recovery outbox. */}
+          try{await this.recoverIncidents(actor,runId,executionId,startedAt,{expired:result.expired,reviews});}catch(error){
+            const diagnostic=this.errorFacts(error,'RECOVERY_NOTICE');
+            console.warn(JSON.stringify({event:'extra_logistics_recovery_notice_retryable_failure',errorCode:diagnostic.errorCode,rootCause:diagnostic.rootCause}));
+          }
           return outcome;
         }catch(error){
           // Raw exceptions may contain financial SQL parameters. Persist and

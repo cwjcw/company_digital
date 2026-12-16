@@ -722,7 +722,10 @@ V5.1运行记录入口：本节以上带日期的“未启用/拟用”均为当
 - 20:05 execution 6491与20:15 execution 6496均真实失败，Error Trigger随后成功；每次同时留下应用timeout_failed与scheduler_failed两类审计，旧代码按两个不同run ID分别发送，造成重复告警。
 - 修复实现候选：DUE CLI传递并审计n8n execution ID；Error Trigger按execution ID关联同一次应用STARTED/FAILED记录。每次失败都留独立审计，incident按任务/阶段/规范根因聚合：首次立即告警、相同根因只累计、满60分钟汇总、不同根因即时告警；真实成功后未恢复故障合并为一次恢复消息。错误内容只显示受控SQLSTATE/阶段/允许对象名称。
 - `migrate-abnormal-expense-v62`增补测试模式schema及恢复路由seed的白名单，并保留runner账本/架构一致性检查，禁止用全量通用migration替代。
-- 以上代码和迁移在正式发布前均为候选，尚不代表生产已恢复。最终部署SHA、备份/migration结果、n8n执行、恢复通知及健康状态待当次发布报告补记。
+- 2026-12-16 21:36（上海）完成主库、KDOS库和上传/回执归档备份，`pg_restore --list`校验通过，SHA-256见本地任务日志。专用 V6.2 runner 首次仅应用 `AbnormalExpenseTestMode1797400800000` 与 `AbnormalRuntimeRecoveryNotification1797426000000`，重跑为空；未运行通用 pending migrations。`deploy.sh all/check`及健康检查完成，Web/API/AI Worker均为`bc64b7e6356e202bccaa998fb5ded2f789322423`，Document Worker、PostgreSQL healthy。
+- 生产n8n `KdosAbnormalTimeoutV1`通过官方CLI仅更新SSH命令以传入`$execution.id`并发布；每5分钟Schedule、active状态和其他工作流保持不变，SQLite在线快照及原/新workflow导出留在受限本地`outputs/v62-live-test/n8n-snapshot/`。n8n重启后healthz=200；21:55自然execution6538成功，Application `timeout_started/timeout_completed`各1，处理/推进数量均0；21:45和21:50也成功且数量0。该运行没有改变待办或审批记录。
+- 部署前生产审计有44条配对的应用`timeout_failed`与n8n `scheduler_failed`，范围18:05–21:40（上海）；对应PG缺少`abnormal_expense_test_batches`。一次API容器`exit 137`为独立瞬时事件。部署后自然DUE已成功，但只读核查未找到`incident_recovered`或`recovery_notice_sent`，故障恢复通知尚未成立/送达。发现旧版legacy恢复查询用最新成功DUE作为失败窗口游标，恢复事务若失败，后续成功会排除旧失败；正在改为仅以成功提交的legacy恢复审计作为游标，且安全记录可重试诊断。该修复尚未部署。
+- 当前生产测试模式仍关闭。n8n自然DUE为成功，但收件人隔离修复、恢复通知核验、生产测试批次/企微双收件人及浏览器业务流程均未完成。最终SHA、告警恢复和线上验收待本轮任务报告确认，不从本段候选代码推断完成。
 
 ### IAM-001 组织架构完整性与手工触发
 

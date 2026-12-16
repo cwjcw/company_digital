@@ -1064,19 +1064,22 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
       }finally{due.mockRestore();enqueue.mockRestore();}
     });
   });
-  it('sends one recovery notice for an unresolved pre-incident failure and does not repeat it',async()=>{
+  it('retries a failed legacy recovery notice after later successful runs and does not repeat it',async()=>{
     await withScheduled(async({scheduled,notifications})=>{
       await scheduled.run(tenant,'DUE','92000');
       const [legacyRun]=await db.query("INSERT INTO audit_logs(tenant_id,resource,record_id,action,after_json,request_id,source,created_at) VALUES($1,'extra-logistics-runtime',$2,'extra_logistics.timeout_failed',$3::jsonb,'legacy-timeout-test','api',clock_timestamp()-interval '1 millisecond') RETURNING record_id",[tenant,randomUUID(),JSON.stringify({runId:'legacy-runtime-run',failedAt:new Date().toISOString(),errorCode:'EXTRA_LOGISTICS_TIMEOUT_FAILED'})]);
-      const enqueue=jest.spyOn(notifications,'enqueueEvent').mockResolvedValue(undefined as never);
+      const enqueue=jest.spyOn(notifications,'enqueueEvent').mockRejectedValueOnce(Error('synthetic recovery outbox failure')).mockResolvedValue(undefined as never);
       try{
         await expect(scheduled.run(tenant,'DUE','92001')).resolves.toMatchObject({expired:0});
         expect(enqueue).toHaveBeenCalledTimes(1);
-        expect(enqueue.mock.calls[0]?.[1]?.eventType).toBe('abnormal.expense.runtime_recovered');
-        const [recovered]=await db.query("SELECT after_json FROM audit_logs WHERE record_id=$1 AND action='extra_logistics.incident_recovered' AND after_json->>'recoveryExecutionId'='92001'",[legacyRun.record_id]);
-        expect(recovered.after_json).toMatchObject({rootCause:'LEGACY_UNCLASSIFIED_TIMEOUT_FAILURE',failureCount:1});
+        expect(await db.query("SELECT id FROM audit_logs WHERE record_id=$1 AND action='extra_logistics.incident_recovered'",[legacyRun.record_id])).toHaveLength(0);
         await expect(scheduled.run(tenant,'DUE','92002')).resolves.toMatchObject({expired:0});
-        expect(enqueue).toHaveBeenCalledTimes(1);
+        expect(enqueue).toHaveBeenCalledTimes(2);
+        expect(enqueue.mock.calls[1]?.[1]?.eventType).toBe('abnormal.expense.runtime_recovered');
+        const [recovered]=await db.query("SELECT after_json FROM audit_logs WHERE record_id=$1 AND action='extra_logistics.incident_recovered' AND after_json->>'recoveryExecutionId'='92002'",[legacyRun.record_id]);
+        expect(recovered.after_json).toMatchObject({rootCause:'LEGACY_UNCLASSIFIED_TIMEOUT_FAILURE',failureCount:1});
+        await expect(scheduled.run(tenant,'DUE','92003')).resolves.toMatchObject({expired:0});
+        expect(enqueue).toHaveBeenCalledTimes(2);
       }finally{enqueue.mockRestore();}
     });
   });
