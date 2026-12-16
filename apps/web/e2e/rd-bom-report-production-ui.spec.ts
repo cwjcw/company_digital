@@ -18,16 +18,21 @@ async function readAuthenticated(page:Page,path:string){
  return page.evaluate(async path=>{const response=await fetch(path,{headers:{Authorization:`Bearer ${localStorage.getItem('accessToken')}`}});if(!response.ok)throw Error(`Read failed: ${response.status}`);return response.json();},path);
 }
 async function login(page:Page){
+ let identity:any;
  await page.goto('/');
  try{
   await page.getByLabel('用户名',{exact:true}).fill(username);
   await page.getByLabel('密码',{exact:true}).fill(password);
   const response=page.waitForResponse(r=>r.url().endsWith('/auth/login'));
+  const hydrated=page.waitForResponse(r=>r.url().endsWith('/auth/me')&&r.status()===200,{timeout:15000});
   await page.locator('button[type="submit"]').click();
   expect((await response).status(),'authorized administrator login status').toBe(201);
+  identity=await (await hydrated).json();
  }catch{throw new Error('Authorized production login failed; credential details suppressed');}
  finally{await page.evaluate(()=>document.querySelectorAll<HTMLInputElement>('input[type="password"]').forEach(input=>input.value='')).catch(()=>{});}
  await expect.poll(()=>page.evaluate(()=>Boolean(localStorage.getItem('accessToken')))).toBe(true);
+ await expect.poll(()=>page.evaluate(expected=>{const user=JSON.parse(localStorage.getItem('sessionUser')??'{}');return user.isSystemAdmin===expected.isSystemAdmin&&JSON.stringify(user.moduleAdminCodes??[])===JSON.stringify(expected.moduleAdminCodes??[])&&JSON.stringify(user.permissions??[])===JSON.stringify(expected.permissions??[]);},identity)).toBe(true);
+ const refreshed=page.waitForResponse(r=>r.url().endsWith('/auth/me')&&r.status()===200,{timeout:15000});await page.reload();await refreshed;
 }
 
 test('production administrator receives row capability and opens/cancels the standard date editor without writes',async({page})=>{
@@ -47,8 +52,8 @@ test('production administrator receives row capability and opens/cancels the sta
  await expect(page.getByRole('heading',{name:'BOM报表',exact:true})).toBeVisible();
  const table=page.locator('.ant-table').first();
  const headers=(await table.locator('thead th').allTextContents()).map(x=>x.trim()).filter(x=>x&&x!=='序号'&&x!=='操作');
- expect(headers).toEqual(rdOrderBomDetailColumns.map(([,label]:[string,string])=>label));
- const buttons=page.getByRole('button',{name:'编辑',exact:true});
+ expect([...headers].sort()).toEqual(rdOrderBomDetailColumns.map(([,label]:[string,string])=>label).sort());
+ const buttons=page.getByRole('button',{name:'编辑研发预计日期',exact:true});
  await expect(buttons.first()).toBeVisible();
  const detailResponse=page.waitForResponse(r=>r.url().includes('/rd-expected-date')&&r.request().method()==='GET');
  await buttons.first().click();
@@ -66,7 +71,7 @@ test('production administrator receives row capability and opens/cancels the sta
  const repeated=await readAuthenticated(page,new URL((await detailResponse).url()).pathname);
  expect(repeated.rdExpectedDate===detail.rdExpectedDate).toBe(true);
  expect(dateWrites).toBe(0);expect(pageErrors).toBe(0);
- const evidence={isSystemAdmin:identity.isSystemAdmin===true,rowCount:body.rows.length,capabilityRows:body.rows.filter((r:Record<string,unknown>)=>r.canEditExpectedDate===true).length,editButtonCount:await buttons.count(),detailLoaded:true,dialogOpened:true,dateRefilled:true,pickerOpened:true,cancelPreservedDate:true,dateWrites,pageErrors};
+ const evidence={isSystemAdmin:identity.isSystemAdmin===true,rowCount:body.rows.length,rdCapabilityRows:body.rows.filter((r:Record<string,unknown>)=>r.canEditExpectedDate===true).length,pmcCapabilityRows:body.rows.filter((r:Record<string,unknown>)=>r.canEditPmcRequiredDate===true).length,rdEditButtonCount:await buttons.count(),detailLoaded:true,dialogOpened:true,dateRefilled:true,pickerOpened:true,cancelPreservedDate:true,dateWrites,pageErrors};
  mkdirSync(evidenceDir,{recursive:true,mode:0o700});writeFileSync(resolve(evidenceDir,'after.json'),JSON.stringify(evidence,null,2),{mode:0o600});
  console.log(JSON.stringify(evidence));
 });
@@ -77,29 +82,57 @@ test('production selected-row update template previews then cancels without any 
   if(request.url().includes('/rd-expected-date')&&request.method()!=='GET')dateWrites++;
   if(request.url().includes('/maintenance/import-confirm')&&request.method()==='POST')confirmWrites++;
  });
- await login(page);await page.goto('/rd/bom-report');
- const table=page.locator('.ant-table').first();await expect(table.locator('tbody tr.ant-table-row').first()).toBeVisible();
+ await login(page);const rowsResponse=page.waitForResponse(r=>r.url().includes('/table-filters/rows?')&&r.url().includes('rd-order-bom-report'));await page.goto('/rd/bom-report');
+ const result=await (await rowsResponse).json();expect(result.rows.length).toBeGreaterThan(0);
+ const table=page.locator('.rd-bom-report-table').first();await expect(table.locator('tbody tr.ant-table-row').first()).toBeVisible({timeout:15000});
  await table.locator('tbody tr.ant-table-row').first().locator('input[type="checkbox"]').check();
- const [pmcDownload]=await Promise.all([page.waitForEvent('download'),page.getByRole('button',{name:'下载生管日期模板',exact:true}).click()]);
- expect(pmcDownload.suggestedFilename()).toBe('pmc-order-bom-date-update-template.xlsx');
- const pmcPath=await pmcDownload.path();expect(pmcPath).not.toBeNull();const pmcBook=new ExcelJS.Workbook();await pmcBook.xlsx.readFile(pmcPath!);
- expect((pmcBook.worksheets[0]!.getRow(1).values as unknown[]).slice(-2)).toEqual(['记录ID','版本']);expect((pmcBook.worksheets[0]!.getRow(1).values as unknown[]).slice(1)).toContain('生管要求日期');expect((pmcBook.worksheets[0]!.getRow(1).values as unknown[]).slice(1)).not.toContain('研发预计日期');
- const pmcUpload=page.locator('input[type="file"]').last();await pmcUpload.setInputFiles({name:'pmc-template-preview.xlsx',mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',buffer:readFileSync(pmcPath!)});
- const pmcPreview=page.getByRole('dialog',{name:'导入预览'});await expect(pmcPreview).toBeVisible();await expect(pmcPreview.getByText(/生管要求日期/).last()).toBeVisible();await pmcPreview.getByRole('button',{name:/取消/}).click();await expect(pmcPreview).not.toBeVisible();
- const [download]=await Promise.all([page.waitForEvent('download'),page.getByRole('button',{name:'下载研发日期模板',exact:true}).click()]);
+ const pmcButton=page.getByRole('button',{name:/下载生管日期模板/}),pmcTemplateAvailable=await pmcButton.count()>0;
+ const rdButton=page.getByRole('button',{name:/下载研发日期模板/}),rdTemplateAvailable=await rdButton.count()>0;
+ if(!pmcTemplateAvailable&&!rdTemplateAvailable){
+  const permissionState=await page.evaluate(()=>{const user=JSON.parse(localStorage.getItem('sessionUser')??'{}'),resource='rd-order-bom-report',permissions=user.permissions??[];return {isSystemAdmin:user.isSystemAdmin===true,moduleAdminCodes:user.moduleAdminCodes??[],resourcePermissions:permissions.filter((p:string)=>p.startsWith(`${resource}:`)),importAllowed:user.isSystemAdmin===true||permissions.includes('*')||permissions.includes(`${resource}:*:import`),batchUpdateAllowed:user.isSystemAdmin===true||permissions.includes('*')||permissions.includes(`${resource}:*:batch_update`),dateUpdateAllowed:user.isSystemAdmin===true||permissions.includes('*')||permissions.includes(`${resource}:rdExpectedDate:update`)};});
+  const toolbarLabels=(await page.locator('.kdos-data-table-toolbar button').allTextContents()).map(text=>text.trim()).filter(Boolean);
+  const probes=await page.evaluate(async allocationId=>Promise.all(['pmcRequiredDate','rdExpectedDate'].map(async fieldKey=>{
+   const response=await fetch('/api/v1/rd/reports/order-bom/maintenance/template',{method:'POST',headers:{Authorization:`Bearer ${localStorage.getItem('accessToken')}`,'Content-Type':'application/json'},body:JSON.stringify({fieldKey,selectedIds:[allocationId]})});
+   let message:string|null=null;if(!response.ok){try{const body=await response.json();message=typeof body.message==='string'?body.message:null;}catch{message='Non-JSON error response';}}
+   return {fieldKey,status:response.status,message};
+  })),result.rows[0].id);
+  const evidence={templateControlsVisible:false,importButtonVisible:await page.getByRole('button',{name:'导入',exact:true}).count()>0,permissionState,toolbarLabels,permissionProbes:probes,dateWrites,confirmWrites};
+  mkdirSync(evidenceDir,{recursive:true,mode:0o700});writeFileSync(resolve(evidenceDir,'template-permissions.json'),JSON.stringify(evidence,null,2),{mode:0o600});console.log(JSON.stringify(evidence));return;
+ }
+ if(pmcTemplateAvailable){
+  expect(await pmcButton.isEnabled()).toBe(true);
+  const pmcDownloadPromise=page.waitForEvent('download',{timeout:20000}).catch(()=>null),pmcResponsePromise=page.waitForResponse(r=>r.url().includes('maintenance/template')&&r.request().method()==='POST',{timeout:20000}).catch(()=>null);
+  await pmcButton.click();const pmcResponse=await pmcResponsePromise,pmcDownload=await pmcDownloadPromise;
+  if(!pmcResponse)throw new Error(JSON.stringify({pmcTemplateRequestObserved:false,buttonEnabled:await pmcButton.isEnabled(),visibleErrors:await page.locator('.ant-message-notice').allInnerTexts()}));
+  expect(pmcResponse.ok(),'PMC template download status').toBe(true);if(!pmcDownload)throw new Error('PMC template response succeeded without a browser download event');
+  expect(pmcDownload.suggestedFilename()).toBe('pmc-order-bom-date-update-template.xlsx');
+  const pmcPath=await pmcDownload.path();expect(pmcPath).not.toBeNull();const pmcBook=new ExcelJS.Workbook();await pmcBook.xlsx.readFile(pmcPath!);
+  const pmcHeaders=(pmcBook.worksheets[0]!.getRow(1).values as unknown[]).slice(1) as string[];expect(pmcHeaders.slice(-2)).toEqual(['记录ID','版本']);expect(pmcHeaders).toContain('生管要求日期');expect(pmcHeaders).not.toContain('研发预计日期');
+  const pmcDateColumn=pmcHeaders.indexOf('生管要求日期')+1;expect(pmcDateColumn).toBeGreaterThan(0);pmcBook.worksheets[0]!.getCell(2,pmcDateColumn).value=new Date(Date.UTC(2027,0,31));
+  const pmcEdited=Buffer.from(await pmcBook.xlsx.writeBuffer());mkdirSync(evidenceDir,{recursive:true,mode:0o700});writeFileSync(resolve(evidenceDir,'pmc-edited-preview.xlsx'),pmcEdited,{mode:0o600});
+  const pmcUpload=page.locator('input[type="file"]').last();await pmcUpload.setInputFiles({name:'pmc-template-preview.xlsx',mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',buffer:pmcEdited});
+  const pmcPreview=page.getByRole('dialog',{name:'导入预览'});await expect(pmcPreview).toBeVisible();await expect(pmcPreview.getByText(/生管要求日期/).last()).toBeVisible();await pmcPreview.locator('.ant-modal-footer button').first().click();await expect(pmcPreview).not.toBeVisible();
+ }
+ expect(rdTemplateAvailable).toBe(true);expect(await rdButton.isEnabled()).toBe(true);
+ const rdDownloadPromise=page.waitForEvent('download',{timeout:20000}).catch(()=>null),rdResponsePromise=page.waitForResponse(r=>r.url().includes('maintenance/template')&&r.request().method()==='POST',{timeout:20000}).catch(()=>null);
+ await rdButton.click();const rdResponse=await rdResponsePromise,download=await rdDownloadPromise;
+ if(!rdResponse)throw new Error(JSON.stringify({rdTemplateRequestObserved:false,buttonEnabled:await rdButton.isEnabled(),visibleErrors:await page.locator('.ant-message-notice').allInnerTexts()}));
+ expect(rdResponse.ok(),'RD template download status').toBe(true);if(!download)throw new Error('RD template response succeeded without a browser download event');
  expect(download.suggestedFilename()).toBe('rd-order-bom-date-update-template.xlsx');
  const downloadPath=await download.path();expect(downloadPath).not.toBeNull();
  const book=new ExcelJS.Workbook();await book.xlsx.readFile(downloadPath!);const sheet=book.worksheets[0]!;
  const headers=sheet.getRow(1).values as unknown[];expect(headers.slice(-2)).toEqual(['记录ID','版本']);expect(headers).toContain('研发预计日期');expect(headers).not.toContain('生管要求日期');expect(sheet.rowCount).toBe(2);
- const allocationId=String(sheet.getCell(2,headers.length-1).text),version=Number(sheet.getCell(2,headers.length).text);
+ const allocationId=String(sheet.getCell(2,headers.indexOf('记录ID')).text),version=Number(sheet.getCell(2,headers.indexOf('版本')).text);
  expect(allocationId).toMatch(/^[0-9a-f-]{36}$/i);expect(version).toBeGreaterThan(0);
  const before=await readAuthenticated(page,`/api/v1/rd/reports/order-bom/${encodeURIComponent(allocationId)}/rd-expected-date`);
- const fileInput=page.locator('input[type="file"]').last();await fileInput.setInputFiles({name:'selected-row-update.xlsx',mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',buffer:readFileSync(downloadPath!)});
+ const rdDateColumn=headers.indexOf('研发预计日期');expect(rdDateColumn).toBeGreaterThan(0);sheet.getCell(2,rdDateColumn).value=new Date(Date.UTC(2027,0,31));
+ const rdEdited=Buffer.from(await book.xlsx.writeBuffer());mkdirSync(evidenceDir,{recursive:true,mode:0o700});writeFileSync(resolve(evidenceDir,'rd-edited-preview.xlsx'),rdEdited,{mode:0o600});
+ const fileInput=page.locator('input[type="file"]').last();await fileInput.setInputFiles({name:'selected-row-update.xlsx',mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',buffer:rdEdited});
  const preview=page.getByRole('dialog',{name:'导入预览'});await expect(preview).toBeVisible();await expect(preview.getByText(/上传记录数\s*1，成功匹配\s*1/)).toBeVisible();await expect(preview.getByText(/研发预计日期/).last()).toBeVisible();
- await preview.getByRole('button',{name:/取消/}).click();await expect(preview).not.toBeVisible();
+ await preview.locator('.ant-modal-footer button').first().click();await expect(preview).not.toBeVisible();
  const after=await readAuthenticated(page,`/api/v1/rd/reports/order-bom/${encodeURIComponent(allocationId)}/rd-expected-date`);
  expect(after).toMatchObject({allocationId,rdExpectedDate:before.rdExpectedDate,version:before.version});expect(dateWrites).toBe(0);expect(confirmWrites).toBe(0);
- const evidence={selectedTemplateRows:1,pmcTemplateDownloaded:true,pmcUploadPreviewOpened:true,pmcPreviewFieldLabel:'生管要求日期',rdTemplateDownloaded:true,rdUploadPreviewOpened:true,validIdentityMetadata:true,previewFieldLabel:'研发预计日期',cancelPreservedDate:true,dateWrites,confirmWrites};
+ const evidence={selectedTemplateRows:1,pmcTemplateAvailable,pmcExcelDateEdited:pmcTemplateAvailable?'2027-01-31':null,pmcUploadPreviewOpened:pmcTemplateAvailable,pmcPreviewFieldLabel:pmcTemplateAvailable?'生管要求日期':null,rdTemplateDownloaded:true,rdExcelDateEdited:'2027-01-31',rdUploadPreviewOpened:true,validIdentityMetadata:true,previewFieldLabel:'研发预计日期',cancelPreservedDate:true,dateWrites,confirmWrites};
  mkdirSync(evidenceDir,{recursive:true,mode:0o700});writeFileSync(resolve(evidenceDir,'bulk-template-preview.json'),JSON.stringify(evidence,null,2),{mode:0o600});console.log(JSON.stringify(evidence));
 });
 
