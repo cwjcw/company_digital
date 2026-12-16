@@ -725,7 +725,17 @@ V5.1运行记录入口：本节以上带日期的“未启用/拟用”均为当
 - 2026-12-16 21:36（上海）完成主库、KDOS库和上传/回执归档备份，`pg_restore --list`校验通过，SHA-256见本地任务日志。专用 V6.2 runner 首次仅应用 `AbnormalExpenseTestMode1797400800000` 与 `AbnormalRuntimeRecoveryNotification1797426000000`，重跑为空；未运行通用 pending migrations。`deploy.sh all/check`及健康检查完成，Web/API/AI Worker均为`bc64b7e6356e202bccaa998fb5ded2f789322423`，Document Worker、PostgreSQL healthy。
 - 生产n8n `KdosAbnormalTimeoutV1`通过官方CLI仅更新SSH命令以传入`$execution.id`并发布；每5分钟Schedule、active状态和其他工作流保持不变，SQLite在线快照及原/新workflow导出留在受限本地`outputs/v62-live-test/n8n-snapshot/`。n8n重启后healthz=200；21:55自然execution6538成功，Application `timeout_started/timeout_completed`各1，处理/推进数量均0；21:45和21:50也成功且数量0。该运行没有改变待办或审批记录。
 - 部署前生产审计有44条配对的应用`timeout_failed`与n8n `scheduler_failed`，范围18:05–21:40（上海）；对应PG缺少`abnormal_expense_test_batches`。一次API容器`exit 137`为独立瞬时事件。部署后自然DUE已成功，但只读核查未找到`incident_recovered`或`recovery_notice_sent`，故障恢复通知尚未成立/送达。发现旧版legacy恢复查询用最新成功DUE作为失败窗口游标，恢复事务若失败，后续成功会排除旧失败；正在改为仅以成功提交的legacy恢复审计作为游标，且安全记录可重试诊断。该修复尚未部署。
-- 当前生产测试模式仍关闭。n8n自然DUE为成功，但收件人隔离修复、恢复通知核验、生产测试批次/企微双收件人及浏览器业务流程均未完成。最终SHA、告警恢复和线上验收待本轮任务报告确认，不从本段候选代码推断完成。
+- 截至2026-12-16该次检查时，生产测试模式仍关闭；后续生产发布及验收以2026-12-17本段补记为准。
+
+### ABNORMAL-TIMEOUT-001 / V6.2生产发布及浏览器验收（2026-12-17）
+
+- `f548a15`已推送至GitHub main并部署生产；release门禁包含API 1738、Contracts 61、Web全量、network=none PostgreSQL 8套/148项及22套/378项、workspace build，全部通过。发布前备份编号`20261217_013820`及SHA位于本机`outputs/logs/2026-12-17/abnormal-v62-prod-recovery/`；healthcheck与deploy check均通过。无新增migration。
+- 五分钟`KdosAbnormalTimeoutV1`和Error Trigger定义未修改。此前自然执行成功证据见上一条部署记录；本次记录不声称已核验`f548a15`部署后的新自然执行ID。
+- 生产异常费用测试模式保持开启，批次`TEST-20261216143137`状态OPEN，测试时钟仍保持批次初始时间；不影响正式单据时间。
+- 真实Chrome已验证历史责任批量接口HTTP 201、总数/大类字段可读；历史归属查询仍由服务端排除带`test_batch_id`的测试记录。候选目录返回794名启用用户，岗位选项可编辑。
+- 合成申请`YCWL20261216001`（12000.00）质量80%/交期20%部门任务已完成；两条个人任务已提交真实AI并返回`MANUAL/REASSESS`，要求补充真实事故、SOP及岗位履职证据。合成申请`YCWL20261216002`（4800.00）SOP附件及部门任务完成，个人表单两名直接责任人提交后真实AI返回`MANUAL/REASSESS`，指出合成订单/SOP与真实事故证据不足。两单均未生成最终判定任务、送达时间或申诉截止时间；未伪造最终责任或推进测试时钟。
+- 生产Dispatcher的claim仍被旧MPS失败通知队列触发`uq_notification_delivery_recipient_attempt`冲突阻塞。没有补发/发送合成通知，没有修改MPS通知记录；刘丽秋、崔玮杰白名单保持既定配置。双收件人真实送达、递送回执及送达后期限测试仍BLOCKED。
+- 以上验收不改变审批人配置，不修改真实异常费用经济责任，不导入历史Excel。测试数据保留供用户查看；测试模式继续开启，直到用户明确结束。
 
 ### IAM-001 组织架构完整性与手工触发
 
