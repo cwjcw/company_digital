@@ -108,13 +108,15 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
   const reports=new RdOrderBomReportQueryService(db,{register:jest.fn()} as any,{} as any,{read:async()=>({enabled:true,match:()=>({status:'HAS_BOM',approvalDate:null,bomVerified:true}),syncText:'synthetic',warning:null})} as any);
   const actor:any={tenantId:tenant,userId,username:'synthetic-admin',permissions:['*'],isSystemAdmin:true,moduleAdminCodes:[],tableDataScopes:[],requestId:'bulk-maintenance-test',source:'api'};
   const exportBook=async(search:string,selectedIds?:string[])=>{const bytes=await reports.updateTemplate({context:{view:'detail',detailView:'all'},search,...(selectedIds?{selectedIds}:{})},actor);const book=new ExcelJS.Workbook();await book.xlsx.load(bytes as never);return book;};
-  const upload=async(book:ExcelJS.Workbook,search:string)=>reports.previewUpdateImport(Buffer.from(await book.xlsx.writeBuffer()),{context:{view:'detail',detailView:'all'},search},actor);
+  const upload=async(book:ExcelJS.Workbook,search:string,uploadActor=actor)=>reports.previewUpdateImport(Buffer.from(await book.xlsx.writeBuffer()),{context:{view:'detail',detailView:'all'},search},uploadActor);
   try{
    await expect(reports.previewUpdateImport(Buffer.from([0x88,0x7d,0x1c,0xe4]),{context:{view:'detail',detailView:'all'}},actor)).rejects.toThrow('该文件被加密,请解密后再导入.');
    const updateBook=await exportBook('BULK-UPDATE');expect(updateBook.worksheets[0]!.getRow(1).values).toEqual([undefined,'承接事业部','订单号','品号','品名','下单日期','研发预计日期','分配日期','客户交期','下单时BOM状态','BOM状态','BOM来源系统','BOM审核日期','BOM等待天数','记录ID','版本']);
    const restrictedActor={...actor,hasFieldPermission:(_resource:string,key:string,action:string)=>action==='read'?['itemCode','rdExpectedDate','bomStatus'].includes(key):key==='rdExpectedDate'};
    const restrictedBytes=await reports.updateTemplate({context:{view:'detail',detailView:'all'},search:'BULK-UPDATE'},restrictedActor);const restrictedBook=new ExcelJS.Workbook();await restrictedBook.xlsx.load(restrictedBytes as never);
    expect(restrictedBook.worksheets[0]!.getRow(1).values).toEqual([undefined,'品号','研发预计日期','BOM状态','记录ID','版本']);
+   const revokedReadActor={...actor,hasFieldPermission:(_resource:string,key:string,action:string)=>action!=='read'||key!=='itemCode'};
+   await expect(upload(updateBook,'BULK-UPDATE',revokedReadActor)).rejects.toThrow('模板字段读取权限已变化，请重新下载当前用户可用的模板');
    const tamperedId=await exportBook('BULK-UPDATE');tamperedId.worksheets[0]!.getCell('N2').value=randomUUID();
    const tamperedIdPreview=await upload(tamperedId,'BULK-UPDATE');expect(tamperedIdPreview.previewId).toBeNull();expect(tamperedIdPreview.errors.some((row:any)=>row.reason.includes('身份列'))).toBe(true);
    const tamperedVersion=await exportBook('BULK-UPDATE');tamperedVersion.worksheets[0]!.getCell('O2').value=99;

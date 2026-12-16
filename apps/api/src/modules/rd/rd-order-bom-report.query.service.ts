@@ -287,6 +287,8 @@ export class RdOrderBomReportQueryService {
     if(!['pmcRequiredDate','rdExpectedDate'].includes(dateField))throw new BadRequestException('模板身份字段合同无效，请重新下载正式模板');
     if(dateField==='pmcRequiredDate')this.assertPmcDateWrite(actor,['read','update','batch_update','import']);else this.assertDateWrite(actor,['read','update','batch_update','import']);
     const schema=Array.isArray(manifest.payload_json?.schema)?manifest.payload_json.schema as Array<{key:string;label:string}>:[{key:'itemCode',label:'品号'},{key:'itemName',label:'品名'},{key:'bomStatus',label:'BOM状态'},{key:dateField,label:dateField==='pmcRequiredDate'?'生管要求日期':'研发预计日期'}];
+    const currentlyReadable=new Set(viewFields('detail').filter(field=>field.key!==(dateField==='pmcRequiredDate'?'rdExpectedDate':'pmcRequiredDate')&&readable(actor,field.key)).map(field=>field.key));
+    if(schema.some(field=>!currentlyReadable.has(field.key)))throw new ConflictException('模板字段读取权限已变化，请重新下载当前用户可用的模板');
     const legacy=!Array.isArray(manifest.payload_json?.schema),expectedHeaders=legacy?['记录ID','版本','品号','品名','BOM状态',dateField==='pmcRequiredDate'?'生管要求日期':'研发预计日期']:[...schema.map(field=>field.key===dateField?(dateField==='pmcRequiredDate'?'生管要求日期':'研发预计日期'):field.label),'记录ID','版本'];
     const headers:string[]=[];sheet.getRow(1).eachCell({includeEmpty:true},cell=>headers.push(cell.text.trim()));
     if(JSON.stringify(headers)!==JSON.stringify(expectedHeaders))throw new BadRequestException('模板表头与正式字段合同不一致；若文件来自旧模板，请重新下载当前用户可用的模板');
