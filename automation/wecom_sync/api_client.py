@@ -52,7 +52,7 @@ class ContactSyncApi:
         deadline = time.monotonic() + 25 * 60
         while time.monotonic() < deadline:
             result = self._request(f"/integrations/wecom/contacts/runs/{run['id']}")
-            if result["status"] == "SUCCEEDED":
+            if result["status"] in {"SUCCEEDED", "SUCCEEDED_WITH_WARNINGS"}:
                 return result
             if result["status"] == "FAILED":
                 raise RuntimeError(f"同步运行 {run['id']} 失败：{result['errorMessage']}")

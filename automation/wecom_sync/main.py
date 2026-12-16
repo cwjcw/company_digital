@@ -13,12 +13,14 @@ if __package__ in {None, ""}:
     from automation.wecom_sync.api_client import ContactSyncApi
     from automation.wecom_sync.backup import backup_local_state
     from automation.wecom_sync.config import API_BASE_URL, BACKUP_DIR, BACKUP_RETENTION_DAYS, CREDENTIAL_FILE, DATA_DIR, LOCK_FILE, PROJECT_ROOT
-    from automation.wecom_sync.wecom_snapshot import export_live_snapshot, parse_snapshot
+    from automation.wecom_sync.live_snapshot import read_live_snapshot
+    from automation.wecom_sync.wecom_snapshot import parse_snapshot
 else:
     from .api_client import ContactSyncApi
     from .backup import backup_local_state
     from .config import API_BASE_URL, BACKUP_DIR, BACKUP_RETENTION_DAYS, CREDENTIAL_FILE, DATA_DIR, LOCK_FILE, PROJECT_ROOT
-    from .wecom_snapshot import export_live_snapshot, parse_snapshot
+    from .live_snapshot import read_live_snapshot
+    from .wecom_snapshot import parse_snapshot
 
 
 def provision() -> dict:
@@ -67,15 +69,24 @@ def run_sync(dry_run: bool, source: Path | None) -> dict:
                 raise RuntimeError("历史 Excel 只允许用于 --dry-run，正式同步必须实时读取企业微信")
             workbook_path = source.resolve()
             department_paths = None
+            payload = parse_snapshot(workbook_path, department_paths)
+            payload_file = backup_target / "normalized-payload.json"
+            payload_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            payload_file.chmod(0o600)
+            result = api.sync(payload, dry_run=dry_run)
+            manifest = {"result": result, "removedExpiredBackups": removed, "source": str(workbook_path)}
+            result_file = backup_target / "result.json"
+            result_file.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+            result_file.chmod(0o600)
+            return manifest
         else:
-            workbook_path, department_paths = export_live_snapshot(backup_target / "Contacts_wechat.xlsx")
-            workbook_path.chmod(0o600)
-        payload = parse_snapshot(workbook_path, department_paths)
+            payload = read_live_snapshot()
+            source = Path("wecom-verified-live-snapshot")
         payload_file = backup_target / "normalized-payload.json"
         payload_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         payload_file.chmod(0o600)
         result = api.sync(payload, dry_run=dry_run)
-        manifest = {"result": result, "removedExpiredBackups": removed, "source": str(workbook_path)}
+        manifest = {"result": result, "removedExpiredBackups": removed, "source": str(source)}
         result_file = backup_target / "result.json"
         result_file.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
         result_file.chmod(0o600)
