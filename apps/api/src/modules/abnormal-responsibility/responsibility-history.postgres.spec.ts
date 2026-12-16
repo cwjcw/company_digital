@@ -25,6 +25,7 @@ integration('V5.1 responsibility history isolated PostgreSQL',()=>{
     await db.query('INSERT INTO users VALUES($1,$3),($2,$4),($5,$3)',[user,otherUser,tenant,otherTenant,person]);
     await db.query('INSERT INTO organization_units VALUES($1),($2),($3),($4)',[primary,secondary,secondary2,newPrimary]);
     await db.transaction(async m=>new AbnormalResponsibilityHistory1796622000000().up({query:(sql:string,params?:unknown[])=>m.query(sql,params)} as QueryRunner));
+    await db.query('ALTER TABLE abnormal_responsibility_documents ADD COLUMN test_batch_id uuid');
     await db.query(`CREATE ROLE ${role} NOLOGIN;GRANT USAGE ON SCHEMA ${schema} TO ${role};GRANT SELECT ON ALL TABLES IN SCHEMA ${schema} TO ${role}`);
     query=new ResponsibilityHistoryQuery(db);
     new ResponsibilityHistoryFilterSource(registry,db).onModuleInit();
@@ -45,6 +46,12 @@ integration('V5.1 responsibility history isolated PostgreSQL',()=>{
     expect(result.subjects.map(s=>[s.totalResponsibilityCount,s.categoryResponsibilityCount])).toEqual([[3,2],[3,2],[1,1],[3,2]]);
     for(const s of result.subjects)expect(s.categoryResponsibilityCount!).toBeLessThanOrEqual(s.totalResponsibilityCount!);
     expect((await query.batch(request('POWDER_SCRAP'),actor)).subjects[0].categoryResponsibilityCount).toBe(1);
+  });
+  it('excludes marked test responsibility documents from formal history counts',async()=>{
+    const formal=await doc(),test=await doc();await fact(formal,'PERSONNEL',person);await fact(test,'PERSONNEL',person);
+    await db.query('UPDATE abnormal_responsibility_documents SET test_batch_id=$2::uuid WHERE id=$1::uuid',[test,randomUUID()]);
+    const result=await query.batch(request(),actor);
+    expect(result.subjects.find(s=>s.type==='PERSONNEL'&&s.id===person)).toMatchObject({totalResponsibilityCount:1,categoryResponsibilityCount:1});
   });
   it('excludes unconfirmed, excluded, pending-review, withdrawn, void, foreign-tenant and current source aliases',async()=>{
     for(const state of ['WITHDRAWN','VOID','PENDING_REVIEW']){const id=await doc('EXTRA_LOGISTICS',state);await fact(id);}

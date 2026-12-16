@@ -180,12 +180,20 @@ export class NotificationService {
           await this.quarantine(manager, tenantId, outbox, workerId, "UNSUPPORTED_RECIPIENT_RULE", "通知事件不允许使用该接收人规则");
           continue;
         }
-        const payload = this.objectPayload(outbox.payload);
+        let payload = this.objectPayload(outbox.payload);
+        const abnormalExpenseEvent = eventDefinition.resourceCode === "extra-logistics-expenses";
+        const businessUsers = abnormalExpenseEvent&&rule ? await this.resolveRecipients(manager,tenantId,rule,eventDefinition,payload) : [];
+        let testRoutingUsers: Array<Record<string,unknown>> | null = null;
+        if (abnormalExpenseEvent) {
+          const routed = await this.abnormalExpenseTestRoute(manager,tenantId,outbox,payload,workerId,businessUsers);
+          if (routed === null) continue;
+          if (routed) { payload=routed.payload;testRoutingUsers=routed.users; }
+        }
         const groupFallback = rule ? this.renderContent(rule, eventDefinition, payload) : this.renderTemplate(eventDefinition.defaultTemplate, payload);
-        const groupClaims = eventDefinition.defaultChannel === "WECHAT_GROUP_WEBHOOK" || eventDefinition.allowGroupRoute === true
+        const groupClaims = !testRoutingUsers && (eventDefinition.defaultChannel === "WECHAT_GROUP_WEBHOOK" || eventDefinition.allowGroupRoute === true)
           ? await this.prepareGroupWebhookClaims(manager, tenantId, outbox, groupFallback)
           : [];
-        if (!rule && !groupClaims.length) {
+        if (!rule && !groupClaims.length && !testRoutingUsers) {
           await this.quarantine(manager, tenantId, outbox, workerId, "NO_MATCHING_RULE", "没有匹配的启用通知规则或消息路由");
           continue;
         }
@@ -197,7 +205,7 @@ export class NotificationService {
           await manager.query("RELEASE SAVEPOINT allocation_delivery");
           continue;
         }
-        const users = rule ? await this.resolveRecipients(manager, tenantId, rule, eventDefinition, payload) : [];
+        const users = testRoutingUsers ?? (rule?(abnormalExpenseEvent?businessUsers:await this.resolveRecipients(manager,tenantId,rule,eventDefinition,payload)):[]);
         if(eventDefinition.eventType===EXTRA_LOGISTICS_EVENT&&(!users.length||users.some((user:Record<string,unknown>)=>user.enabled!==true||!String(user.wechatUserId??'').trim()))){
           await this.quarantine(manager,tenantId,outbox,workerId,'EXTRA_LOGISTICS_NOT_DELIVERABLE','异常单或任务状态已变化、接收人停用或未配置企业微信身份；请复核后在通知中心重试');continue;
         }
@@ -225,7 +233,11 @@ export class NotificationService {
           await this.completeWithoutDelivery(manager, tenantId, outbox, workerId);
           continue;
         }
-        if (deliveryRecipients.length && rule) claims.push({ notificationId: String(outbox.id), messageType: eventDefinition.eventType === "finance.monthly.daily_summary" ? "text" : eventDefinition.messageType, content: this.renderContent(rule, eventDefinition, payload), recipients: deliveryRecipients });
+        if (deliveryRecipients.length && (rule || testRoutingUsers)) {
+          const rendered=rule?this.renderContent(rule,eventDefinition,payload):this.renderTemplate(eventDefinition.defaultTemplate,payload);
+          const content=testRoutingUsers?`【KDOS异常费用测试】\n${rendered}\n原定业务接收人：${String(payload.testOriginalRecipient??"未指定")}\n当前流程节点：${String(payload.testStage??payload.stage??payload.kind??"异常费用流程")}\n测试批次/单据：${String(payload.testBatchLabel??"未生成批次")} / ${String(payload.documentNo??"待生成")}\n本消息为系统测试通知，不作为正式责任认定或经济处罚依据。`:rendered;
+          claims.push({notificationId:String(outbox.id),messageType:"text",content,recipients:deliveryRecipients});
+        }
         claims.push(...groupClaims);
       }
       return claims;
@@ -262,15 +274,93 @@ export class NotificationService {
       if (!rows[0]) throw new ConflictException("通知投递不存在、已被其他 worker 处理或状态已变化");
       const payload=rows[0].event_type===EXTRA_LOGISTICS_EVENT?this.objectPayload(rows[0].payload):{};
       if(rows[0].event_type===EXTRA_LOGISTICS_EVENT&&payload.classified===true&&payload.kind==='ASSIGNED'){
-        await manager.query(`UPDATE classified_tasks t SET delivered_at=d.delivered_at,deadline=d.delivered_at+interval '120 hours',
+        await manager.query(`UPDATE classified_tasks t SET
+          test_delivered_at=CASE WHEN d.test_mode THEN COALESCE(t.test_delivered_at,batch.test_clock_at) ELSE t.test_delivered_at END,
+          test_deadline=CASE WHEN d.test_mode THEN COALESCE(t.test_deadline,batch.test_clock_at+interval '120 hours') ELSE t.test_deadline END,
+          delivered_at=CASE WHEN NOT d.test_mode THEN d.delivered_at ELSE t.delivered_at END,
+          deadline=CASE WHEN NOT d.test_mode THEN d.delivered_at+interval '120 hours' ELSE t.deadline END,
           updated_at=now(),version=t.version+1 FROM notification_delivery_logs d
+          JOIN notification_outbox o ON o.tenant_id=d.tenant_id AND o.id=d.notification_outbox_id
+          JOIN classified_expenses root ON root.tenant_id=o.tenant_id AND root.id=(o.payload->>'expenseId')::uuid
+          LEFT JOIN abnormal_expense_test_batches batch ON batch.tenant_id=root.tenant_id AND batch.id=root.test_batch_id
           WHERE d.tenant_id=$1 AND d.notification_outbox_id=$2 AND d.id=$3 AND d.status='SENT'
-          AND t.tenant_id=d.tenant_id AND t.id=$4 AND t.revision=$5 AND t.assignee_id=d.recipient_user_id
-          AND t.kind='FINAL' AND t.status='PROPOSED' AND t.delivered_at IS NULL`,
+          AND t.tenant_id=d.tenant_id AND t.id=$4 AND t.revision=$5
+          AND ((d.test_mode AND root.test_batch_id IS NOT NULL)
+            OR (NOT d.test_mode AND root.test_batch_id IS NULL AND t.assignee_id=d.recipient_user_id))
+          AND t.kind='FINAL' AND t.status='PROPOSED' AND (d.test_mode AND t.test_delivered_at IS NULL OR NOT d.test_mode AND t.delivered_at IS NULL)`,
           [tenantId,outboxId,result.deliveryId,payload.taskId,payload.contentVersion]);
       }
       return this.reconcileOutbox(manager, tenantId, outboxId, workerId);
     });
+  }
+
+  /** Must be called by the external sender immediately before every provider call. */
+  async authorizeDelivery(tenantId:string,outboxId:string,workerId:string,deliveryId:string){
+    this.requireJobIdentity(tenantId,outboxId,workerId);this.requireText(deliveryId,"deliveryId",64);
+    return this.withManager(tenantId,undefined,async manager=>{
+      const [row]=await manager.query(`SELECT o.event_type,o.payload,d.status,d.test_mode,d.actual_recipient_user_id,
+          u.display_name,u.wechat_user_id,u.enabled
+        FROM notification_outbox o JOIN notification_delivery_logs d
+          ON d.tenant_id=o.tenant_id AND d.notification_outbox_id=o.id
+        LEFT JOIN users u ON u.tenant_id=d.tenant_id AND u.id=d.actual_recipient_user_id
+        WHERE o.tenant_id=$1 AND o.id=$2::uuid AND o.status='PROCESSING' AND o.locked_by=$3
+          AND d.id=$4::uuid AND d.status IN ('PENDING','PROCESSING') FOR UPDATE OF o,d`,[tenantId,outboxId,workerId,deliveryId]);
+      if(!row)return {authorized:false,reason:"DELIVERY_NOT_ACTIVE"};
+      const deny=async(reason:string)=>{
+        await manager.query(`UPDATE notification_delivery_logs SET status='SKIPPED',errcode=$4,errmsg=$5,error_message=$5,delivered_at=now()
+          WHERE tenant_id=$1 AND notification_outbox_id=$2::uuid AND id=$3::uuid AND status IN ('PENDING','PROCESSING')`,
+          [tenantId,outboxId,deliveryId,reason,"测试路由复核拒绝发送"]);
+        await this.reconcileOutbox(manager,tenantId,outboxId,workerId);
+        return {authorized:false,reason};
+      };
+      const payload=this.objectPayload(row.payload);
+      if(row.event_type!==EXTRA_LOGISTICS_EVENT)return {authorized:true};
+      const routed=payload.abnormalExpenseTestRouting===true||row.test_mode===true;
+      const enabled=process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED==="true";
+      if(routed&&!enabled)return deny("TEST_MODE_CLOSED");
+      if(enabled){
+        const expected=(process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS??"").split(",").map(x=>x.trim()).filter(Boolean);
+        const valid=expected.length===2&&new Set(expected).size===2&&expected.includes(String(row.actual_recipient_user_id??""))
+          && row.test_mode===true&&row.enabled===true&&["刘丽秋","崔玮杰"].includes(String(row.display_name??""))&&String(row.wechat_user_id??"").trim()!=="";
+        if(!valid)return deny("TEST_RECIPIENT_NOT_AUTHORIZED");
+      }else if(row.test_mode===true)return deny("TEST_MODE_CLOSED");
+      return {authorized:true};
+    });
+  }
+
+  private async abnormalExpenseTestRoute(manager:EntityManager,tenantId:string,outbox:Record<string,unknown>,payload:Record<string,unknown>,workerId:string,businessUsers:Array<Record<string,unknown>>){
+    const marked=payload.testBatchId!=null||payload.abnormalExpenseTestRouting===true;
+    const enabled=process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED==="true";
+    if(marked&&!enabled){await this.quarantine(manager,tenantId,outbox,workerId,"ABNORMAL_TEST_MODE_CLOSED","测试通知模式已关闭，测试消息不会回退到业务接收人");return null;}
+    if(!enabled)return false;
+    const ids=(process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS??"").split(",").map(x=>x.trim()).filter(Boolean);
+    if(ids.length!==2||new Set(ids).size!==2||ids.some(id=>!/^[0-9a-f-]{36}$/i.test(id))){
+      await this.quarantine(manager,tenantId,outbox,workerId,"ABNORMAL_TEST_RECIPIENT_CONFIG_INVALID","测试通知白名单必须配置两名唯一人员");return null;
+    }
+    const users=await manager.query(`SELECT id "userId",COALESCE(NULLIF(display_name,''),username) "displayName",
+      wechat_user_id "wechatUserId",enabled FROM users WHERE tenant_id=$1 AND id=ANY($2::uuid[]) ORDER BY id`,[tenantId,ids]) as Array<Record<string,unknown>>;
+    const names=new Set(users.map(user=>String(user.displayName??"")));
+    const wechatIds=users.map(user=>String(user.wechatUserId??"").trim());
+    if(users.length!==2||users.some(user=>user.enabled!==true)||!names.has("刘丽秋")||!names.has("崔玮杰")
+      ||new Set(wechatIds).size!==2||wechatIds.some(id=>!id)){
+      await this.quarantine(manager,tenantId,outbox,workerId,"ABNORMAL_TEST_RECIPIENTS_INVALID","测试通知白名单人员或企业微信标识未通过精确校验");return null;
+    }
+    const businessRecipient=String(payload.recipientId??businessUsers[0]?.userId??"");
+    const businessUser=businessRecipient?await manager.query("SELECT COALESCE(NULLIF(display_name,''),username) display_name FROM users WHERE tenant_id=$1 AND id=$2::uuid",[tenantId,businessRecipient]):[];
+    const businessName=String(businessUser[0]?.display_name??businessRecipient??"未指定");
+    const rootId=String(payload.expenseId??"");
+    let batchCode=String(payload.testBatchId??"");
+    if(rootId){const [root]=await manager.query(`SELECT root.test_batch_id,b.batch_code FROM classified_expenses root
+        LEFT JOIN abnormal_expense_test_batches b ON b.tenant_id=root.tenant_id AND b.id=root.test_batch_id
+        WHERE root.tenant_id=$1 AND root.id=$2::uuid`,[tenantId,rootId]);
+      if(root?.test_batch_id)batchCode=String(root.batch_code??batchCode);
+      if(root?.test_batch_id&&!enabled){await this.quarantine(manager,tenantId,outbox,workerId,"ABNORMAL_TEST_MODE_CLOSED","测试通知模式已关闭，测试消息不会回退到业务接收人");return null;}
+    }
+    const routedPayload={...payload,abnormalExpenseTestRouting:true,testOriginalRecipient:businessName,
+      testStage:String(payload.stage??payload.kind??"异常费用流程"),testBatchLabel:batchCode||String(payload.documentNo??"未生成批次")};
+    await manager.query(`UPDATE notification_outbox SET payload=payload||'{"abnormalExpenseTestRouting":true}'::jsonb,
+      updated_at=now(),version=version+1 WHERE tenant_id=$1 AND id=$2::uuid AND status='PROCESSING' AND locked_by=$3`,[tenantId,outbox.id,workerId]);
+    return {payload:routedPayload,users:users.map(user=>({...user,businessUserId:businessRecipient||String(user.userId),testMode:true}))};
   }
 
   async markDeliveryFailure(tenantId: string, outboxId: string, workerId: string, result: NotificationDeliveryResult) {
@@ -542,14 +632,14 @@ export class NotificationService {
   }
 
   private async prepareRecipientDeliveries(manager: EntityManager, tenantId: string, outbox: Record<string, unknown>, users: Array<Record<string, unknown>>) {
-    const userIds = users.map((user) => String(user.userId));
+    const userIds = users.map((user) => String(user.businessUserId??user.userId));
     const existing = userIds.length ? await manager.query(`SELECT DISTINCT ON (recipient_user_id) id,recipient_user_id,attempt,status
       FROM notification_delivery_logs WHERE tenant_id=$1 AND notification_outbox_id=$2::uuid AND recipient_user_id=ANY($3::uuid[])
       ORDER BY recipient_user_id,attempt DESC,id DESC`, [tenantId, outbox.id, userIds]) : [];
     const latest = new Map((existing as Array<Record<string, unknown>>).map((row) => [String(row.recipient_user_id), row]));
     const result: Array<{ deliveryId: string; userId: string; displayName: string; wechatUserId: string }> = [];
     for (const user of users) {
-      const userId = String(user.userId); const previous = latest.get(userId); const wechatUserId = String(user.wechatUserId ?? "").trim();
+      const userId = String(user.businessUserId??user.userId); const actualUserId=String(user.userId); const previous = latest.get(userId); const wechatUserId = String(user.wechatUserId ?? "").trim();
       if (user.enabled === false) {
         if (previous?.status !== "SKIPPED") await this.insertRecipientLog(manager, tenantId, outbox, userId, wechatUserId || null, Number(previous?.attempt ?? 0) + 1, "SKIPPED", "SKIPPED_DISABLED", "该用户当前处于禁用状态");
         continue;
@@ -560,20 +650,34 @@ export class NotificationService {
       }
       if (previous?.status === "SENT") continue;
       if (previous?.status === "PENDING" || previous?.status === "PROCESSING") {
+        if(user.testMode===true){
+          await manager.query(`UPDATE notification_delivery_logs SET wechat_user_id=$4,actual_recipient_user_id=$5::uuid,
+            actual_wechat_user_id=$4,test_mode=true WHERE tenant_id=$1 AND id=$2::uuid AND notification_outbox_id=$3::uuid
+            AND status IN ('PENDING','PROCESSING')`,[tenantId,previous.id,outbox.id,wechatUserId,actualUserId]);
+        }else{
+          await manager.query(`UPDATE notification_delivery_logs SET wechat_user_id=$4
+            WHERE tenant_id=$1 AND id=$2::uuid AND notification_outbox_id=$3::uuid AND status IN ('PENDING','PROCESSING')`,
+          [tenantId,previous.id,outbox.id,wechatUserId]);
+        }
         result.push({ deliveryId: String(previous.id), userId, displayName: String(user.displayName ?? userId), wechatUserId });
         continue;
       }
-      const row = await this.insertRecipientLog(manager, tenantId, outbox, userId, wechatUserId, Number(previous?.attempt ?? 0) + 1, "PENDING");
+      const row = await this.insertRecipientLog(manager, tenantId, outbox, userId, wechatUserId, Number(previous?.attempt ?? 0) + 1, "PENDING",undefined,undefined,actualUserId,user.testMode===true);
       result.push({ deliveryId: String(row.id), userId, displayName: String(user.displayName ?? userId), wechatUserId });
     }
     return result;
   }
 
-  private async insertRecipientLog(manager: EntityManager, tenantId: string, outbox: Record<string, unknown>, userId: string | null, wechatUserId: string | null, attempt: number, status: "PENDING" | "SKIPPED", errcode?: string, errmsg?: string) {
-    const rows = await manager.query(`INSERT INTO notification_delivery_logs(
-      tenant_id,notification_outbox_id,recipient_user_id,wechat_user_id,attempt,status,errcode,errmsg,error_message,delivered_at)
-      VALUES($1,$2::uuid,$3::uuid,$4,$5,$6,$7,$8,$9,CASE WHEN $6::varchar='SKIPPED' THEN now() ELSE NULL END) RETURNING *`,
-    [tenantId, outbox.id, userId, wechatUserId, Math.max(attempt, 1), status, errcode ?? null, errmsg ?? null, errmsg ?? null]);
+  private async insertRecipientLog(manager: EntityManager, tenantId: string, outbox: Record<string, unknown>, userId: string | null, wechatUserId: string | null, attempt: number, status: "PENDING" | "SKIPPED", errcode?: string, errmsg?: string, actualUserId?:string, testMode=false) {
+    const rows = testMode
+      ? await manager.query(`INSERT INTO notification_delivery_logs(
+          tenant_id,notification_outbox_id,recipient_user_id,wechat_user_id,actual_recipient_user_id,actual_wechat_user_id,test_mode,attempt,status,errcode,errmsg,error_message,delivered_at)
+          VALUES($1,$2::uuid,$3::uuid,$4,$5::uuid,$6,true,$7,$8,$9,$10,$11,CASE WHEN $8::varchar='SKIPPED' THEN now() ELSE NULL END) RETURNING *`,
+        [tenantId,outbox.id,userId,wechatUserId,actualUserId??userId,wechatUserId,Math.max(attempt,1),status,errcode??null,errmsg??null,errmsg??null])
+      : await manager.query(`INSERT INTO notification_delivery_logs(
+          tenant_id,notification_outbox_id,recipient_user_id,wechat_user_id,attempt,status,errcode,errmsg,error_message,delivered_at)
+          VALUES($1,$2::uuid,$3::uuid,$4,$5,$6,$7,$8,$9,CASE WHEN $6::varchar='SKIPPED' THEN now() ELSE NULL END) RETURNING *`,
+        [tenantId,outbox.id,userId,wechatUserId,Math.max(attempt,1),status,errcode??null,errmsg??null,errmsg??null]);
     return rows[0];
   }
 

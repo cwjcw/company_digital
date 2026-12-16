@@ -34,7 +34,7 @@ export class ExtraLogisticsAiResultQuery {
     if(!input||!fullFields(actor,HISTORY,['subject_type','subject_id','total_responsibility_count','category_responsibility_count'])||!fullFields(actor,HISTORY_DETAILS,Object.keys(historyColumns).filter(key=>key!=='id'))||!fullFields(actor,HISTORY_FACTS,Object.keys(responsibilityHistoryFactColumns)))return false;
     if(historyAdmin(actor))return true;
     const ids=input.historicalRecords.map(record=>record.id);if(!ids.length)return true;
-    const [{count}]=await m.query("SELECT count(*)::integer count FROM abnormal_responsibility_documents WHERE tenant_id=$1 AND id=ANY($2::uuid[]) AND status='CONFIRMED'",[actor.tenantId,ids]);return count===new Set(ids).size;
+    const [{count}]=await m.query("SELECT count(*)::integer count FROM abnormal_responsibility_documents WHERE tenant_id=$1 AND id=ANY($2::uuid[]) AND status='CONFIRMED' AND test_batch_id IS NULL",[actor.tenantId,ids]);return count===new Set(ids).size;
   }
   private statistics(input:LogisticsAiEvidence|undefined,actor:ExpenseActor,read:(key:string)=>boolean){
     if(!input?.history||!fullFields(actor,HISTORY,['subject_type','subject_id']))return {available:false,reason:'当时统计快照涉及未授权的历史范围'};

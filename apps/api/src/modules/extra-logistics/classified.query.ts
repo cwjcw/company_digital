@@ -20,6 +20,11 @@ function ownScope(actor:Actor,params:unknown[],action='read'){
 function mayTask(actor:Actor,write=false){
   try{taskAccess(actor,write);return true;}catch{return false;}
 }
+async function testClockIn(manager:import('typeorm').EntityManager,tenant:string,batchId:string|null|undefined){
+  if(!batchId)return new Date();
+  const [batch]=await manager.query("SELECT test_clock_at FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND id=$2::uuid AND status='OPEN'",[tenant,batchId]);
+  return batch?new Date(batch.test_clock_at):new Date();
+}
 @Injectable()
 export class ClassifiedQuery {
   constructor(private readonly service:ClassifiedApplication){}
@@ -27,18 +32,22 @@ export class ClassifiedQuery {
     return this.service.basics.transaction(actor,async m=>{
       const params:unknown[]=[actor.tenantId,actor.userId];
       let scope=ownScope(actor,params);
+      const rootFilter=actor.abnormalExpenseTestMode?'true':'record.test_batch_id IS NULL';
+      scope=`(${scope}) AND (${rootFilter})`;
       if(exporting){
         if(!logisticsCan(actor,'export')||!logisticsCan(actor)||!fields.every(k=>logisticsField(actor,k)))throw new ForbiddenException('无导出权限');
         scope+=' AND '+ownScope(actor,params,'export');
       }else if(mayTask(actor)){
-        scope+=` OR EXISTS(SELECT FROM classified_tasks t WHERE t.tenant_id=record.tenant_id AND t.root_id=record.id AND t.revision=record.revision
-          AND (t.assignee_id=$2::uuid OR t.payload->>'appellant'=$2::text OR t.payload->'firstOpinion'->>'by'=$2::text OR t.payload->'LIU_LIQIU'->>'actor'=$2::text))`;
+        scope=`(${scope}) OR ((${rootFilter}) AND EXISTS(SELECT FROM classified_tasks t WHERE t.tenant_id=record.tenant_id AND t.root_id=record.id AND t.revision=record.revision
+          AND (t.assignee_id=$2::uuid OR t.payload->>'appellant'=$2::text OR t.payload->'firstOpinion'->>'by'=$2::text OR t.payload->'LIU_LIQIU'->>'actor'=$2::text)))`;
       }
-      const rows:Row[]=await m.query(`SELECT record.id,record.document_no,record.status,record.loss,record.application->>'initiator' initiator,
+      const rows:Row[]=await m.query(`SELECT record.id,record.document_no,record.status,record.loss,record.test_batch_id,batch.batch_code,
+        record.application->>'initiator' initiator,
         record.application->>'initiatedOn' AS "day",record.application->>'severity' severity,record.application->'item_codes' items,
         (SELECT jsonb_agg(DISTINCT t.kind) FROM classified_tasks t WHERE t.tenant_id=record.tenant_id AND t.root_id=record.id
           AND record.status='ACTIVE' AND t.revision=record.revision AND t.assignee_id=$2::uuid AND t.status IN ('PENDING','MAPPING','FAILED','PROPOSED','MANUAL','REJUDGE','VERIFY_SOURCE')) mine
-        FROM classified_expenses record WHERE record.tenant_id=$1 AND (${scope}) ORDER BY record.created_at DESC`,params);
+        FROM classified_expenses record LEFT JOIN abnormal_expense_test_batches batch ON batch.tenant_id=record.tenant_id AND batch.id=record.test_batch_id
+        WHERE record.tenant_id=$1 AND (${scope}) ORDER BY record.created_at DESC`,params);
       return rows;
     });
   }
@@ -56,7 +65,7 @@ export class ClassifiedQuery {
       let kind='CREATE';
       if(taskId){
         taskAccess(actor);taskAccess(actor,true);
-        const [task]=await m.query("SELECT kind FROM classified_tasks WHERE tenant_id=$1 AND id=$2 AND assignee_id=$3 AND status IN ('PENDING','MAPPING')",[tenant,expenseUuid(taskId),actor.userId]);
+        const [task]=await m.query("SELECT task.kind FROM classified_tasks task JOIN classified_expenses root ON root.tenant_id=task.tenant_id AND root.id=task.root_id WHERE task.tenant_id=$1 AND task.id=$2 AND task.status IN ('PENDING','MAPPING') AND (($4::boolean AND root.test_batch_id IS NOT NULL) OR task.assignee_id=$3::uuid)",[tenant,expenseUuid(taskId),actor.userId,actor.abnormalExpenseTestMode===true]);
         if(!task)throw new ForbiddenException('任务无效');
         kind=task.kind;
       }else if(!logisticsCan(actor,'create'))throw new ForbiddenException('没有申请权限');
@@ -78,12 +87,17 @@ export class ClassifiedQuery {
 export async function classifiedDetail(basics:ClassifiedApplication['basics'],id:string,actor:Actor){
     return basics.transaction(actor,async m=>{
       const params:unknown[]=[actor.tenantId,expenseUuid(id)];
-      const [root]=await m.query(`SELECT record.id,record.document_no,record.loss,record.application,record.status,record.revision,record.version,record.initiator_id,record.lifecycle,
-        ${ownScope(actor,params)} AS readable FROM classified_expenses record WHERE record.tenant_id=$1 AND record.id=$2`,params);
+      const [root]=await m.query(`SELECT record.id,record.document_no,record.loss,record.application,record.status,record.revision,record.version,record.initiator_id,record.lifecycle,record.test_batch_id,batch.batch_code,
+        ${ownScope(actor,params)} AS readable FROM classified_expenses record
+        LEFT JOIN abnormal_expense_test_batches batch ON batch.tenant_id=record.tenant_id AND batch.id=record.test_batch_id
+        WHERE record.tenant_id=$1 AND record.id=$2 AND (${actor.abnormalExpenseTestMode?'true':'record.test_batch_id IS NULL'})`,params);
       if(!root)throw new NotFoundException('无权查看该单据');
-      const tasks:Row[]=await m.query(`SELECT t.*,u.display_name AS recipient,${appealAlreadyFiled} AS appeal_used FROM classified_tasks t LEFT JOIN users u ON u.id=t.assignee_id AND u.tenant_id=t.tenant_id
-        WHERE t.tenant_id=$1 AND t.root_id=$2 AND t.revision=$3 ORDER BY t.number`,[actor.tenantId,id,root.revision]);
-      const mine=mayTask(actor)?tasks.filter(t=>t.assignee_id===actor.userId||t.payload.appellant===actor.userId||t.payload.firstOpinion?.by===actor.userId||t.payload.LIU_LIQIU?.actor===actor.userId):[];
+      const tasks:Row[]=await m.query(`SELECT t.*,
+        CASE WHEN $4::boolean AND $5::uuid IS NOT NULL THEN t.test_delivered_at ELSE t.delivered_at END AS delivered_at,
+        CASE WHEN $4::boolean AND $5::uuid IS NOT NULL THEN t.test_deadline ELSE t.deadline END AS deadline,
+        u.display_name AS recipient,${appealAlreadyFiled} AS appeal_used FROM classified_tasks t LEFT JOIN users u ON u.id=t.assignee_id AND u.tenant_id=t.tenant_id
+        WHERE t.tenant_id=$1 AND t.root_id=$2 AND t.revision=$3 ORDER BY t.number`,[actor.tenantId,id,root.revision,actor.abnormalExpenseTestMode===true,root.test_batch_id??null]);
+      const mine=mayTask(actor)?(actor.abnormalExpenseTestMode&&root.test_batch_id?tasks:tasks.filter(t=>t.assignee_id===actor.userId||t.payload.appellant===actor.userId||t.payload.firstOpinion?.by===actor.userId||t.payload.LIU_LIQIU?.actor===actor.userId)):[];
       if(!root.readable&&!mine.length)throw new NotFoundException('无权查看该单据');
       const full=expenseAdmin(actor)||mine.some(t=>t.kind==='REVIEW');
       const shares:Row[]=await m.query(`SELECT s.*,o.name FROM classified_shares s LEFT JOIN organization_units o ON s.unit_id=o.id WHERE s.tenant_id=$1 AND s.root_id=$2 AND s.department_id=ANY($3::uuid[])`,[actor.tenantId,id,tasks.map(t=>t.id)]);
@@ -95,13 +109,16 @@ export async function classifiedDetail(basics:ClassifiedApplication['basics'],id
         }
       }
       const selected=tasks.filter(t=>full||visible.has(t.id));
-      const canWrite=mayTask(actor,true)&&root.status==='ACTIVE';
+      const canWrite=mayTask(actor,true)&&root.status==='ACTIVE',testNow=await testClockIn(m,actor.tenantId,root.test_batch_id);
+      const testCanActOnRoot=Boolean(actor.abnormalExpenseTestMode&&root.test_batch_id&&
+        (await m.query("SELECT id FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND id=$2::uuid AND status='OPEN'",[actor.tenantId,root.test_batch_id])).length);
       const result=selected.map(t=>{
         const owned=t.assignee_id===actor.userId;
-        const action=!canWrite?null:t.status==='CONFIG'&&expenseAdmin(actor)?'ASSIGN':!owned?null:
+        const testCanAct=testCanActOnRoot;
+        const action=!canWrite?null:t.status==='CONFIG'&&expenseAdmin(actor)?'ASSIGN':!owned&&!testCanAct?null:
           t.kind==='PERSONAL'&&t.status==='MANUAL'&&!t.payload.humanDecision?'REASSESS':
           t.kind==='DEPARTMENT'&&t.status==='VERIFY_SOURCE'?'VERIFY_SOURCE':
-          t.kind==='FINAL'?canAppeal(t,actor.userId!,new Date())?'APPEAL':null:
+          t.kind==='FINAL'?canAppeal(t,testCanAct&&t.assignee_id?t.assignee_id:actor.userId!,testNow)?'APPEAL':null:
           t.status==='MAPPING'?'MAP':t.status==='FAILED'?'RETRY':t.status!=='PENDING'?null:
           t.kind==='APPEAL'?'DECIDE':t.kind==='REVIEW'?'APPROVE':t.kind;
         const payload={...t.payload};

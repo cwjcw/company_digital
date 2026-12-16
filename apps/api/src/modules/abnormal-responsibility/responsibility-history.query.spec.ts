@@ -18,6 +18,7 @@ describe('responsibility history input and authorization',()=>{
   });
   it('uses only explicit current-resource scopes, with no planning-admin bypass',()=>{
     expect(historyScope({...actor,isSystemAdmin:false,permissions:[],moduleAdminCodes:['planning']},HISTORY,[])).toContain('1=0');
+    expect(historyScope(actor,HISTORY,[])).toContain("record.test_batch_id IS NULL");
     expect(historyScope({...actor,isSystemAdmin:false,permissions:[],tableDataScopes:[{resource:HISTORY_DETAILS,scope:'ALL'}]},HISTORY,[])).toContain('1=0');
     expect(responsibilityMatchSql()).not.toContain('bearing_amount');
   });

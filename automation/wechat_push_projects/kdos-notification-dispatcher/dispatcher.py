@@ -81,6 +81,11 @@ class KdosNotificationDispatcher:
                     delivery_id = str(recipient.get("deliveryId", ""))
                     if not delivery_id:
                         continue
+                    authorization = self.http_post(f"/internal/notifications/{notification_id}/authorize", {"deliveryId": delivery_id})
+                    if not isinstance(authorization, dict) or authorization.get("authorized") is not True:
+                        # The API closes/reconciles denied deliveries. Never let a
+                        # local success receipt bypass a fresh recipient check.
+                        continue
                     delivered = False
                     try:
                         receipt = self._read_receipt(delivery_id)

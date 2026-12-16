@@ -14,6 +14,6 @@ export function historyAssert(actor: HistoryActor, resource: string, action = 'r
 }
 export const historyColumns = Object.fromEntries(['id','document_no','category_code','category_name','subcategory_names','initiated_on','confirmed_at','primary_department_id','reason','bearing_amount'].map(key=>[key,key]));
 export function historyScope(actor: HistoryActor, resource: string, params: unknown[], action='read') {
-  if(historyAdmin(actor)) return "record.status='CONFIRMED'";
-  return `record.status='CONFIRMED' AND (${buildDataScopeClause({resource,action,columns:historyColumns,actor:{...actor,moduleAdminCodes:[]},params,numericFields:['bearing_amount']})})`;
+  if(historyAdmin(actor)) return "record.status='CONFIRMED' AND record.test_batch_id IS NULL";
+  return `record.status='CONFIRMED' AND record.test_batch_id IS NULL AND (${buildDataScopeClause({resource,action,columns:historyColumns,actor:{...actor,moduleAdminCodes:[]},params,numericFields:['bearing_amount']})})`;
 }

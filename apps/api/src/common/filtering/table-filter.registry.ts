@@ -61,6 +61,7 @@ export type TableFilterActor = {
   /** KN-PRINT-001：可信认证身份（来自 AuthGuard 后的 request.user），用于打印页眉等展示字段；不得用于权限判断。 */
   displayName?: string; username?: string;
   isSystemAdmin?: boolean; moduleAdminCodes?: string[];
+  abnormalExpenseTestMode?: boolean;
   tableDataScopes?: Array<{ resource: string; scope: string; match?: string; actions?: string[]; rules?: Array<{ fieldKey?: string; operator?: string; value?: unknown }> }>;
   hasPermission?: (resource: string, action: string) => boolean;
   hasFieldPermission?: (resource: string, field: string, action: "read" | "update") => boolean;

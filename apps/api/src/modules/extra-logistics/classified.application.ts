@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, ForbiddenException, Injectable } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import type { EntityManager as Manager } from 'typeorm';
 import { expenseCenters,expenseChildNumber,expenseLevel,fixed,scaled,splitMoney,sumMoney,virtualExpense,sopChoices,requiresGeneralManager } from '@kdos/contracts';
 import { AbnormalExpenseBasicsApplication } from './abnormal-expense-basics.application';
@@ -13,7 +13,7 @@ import { NotificationService } from '../notifications/notification.service';
 import { EXTRA_LOGISTICS_EVENT } from '../notifications/notification-event.registry';
 import { appealAlreadyFiled,canAppeal,checked,departmentAmounts,humanAllocation,only,positions,reconcile } from './classified.domain';
 
-const day=()=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date());
+const day=(at:Date=new Date())=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(at);
 const resource='extra-logistics-expenses';
 export function taskAccess(actor:Actor,write=false){
   const action=write?'update':'read';
@@ -35,6 +35,53 @@ const label:Record<string,string>={DEPARTMENT:'部门责任判定',PERSONAL:'个
 export class ClassifiedApplication {
   constructor(readonly basics:AbnormalExpenseBasicsApplication,readonly app:ExtraLogisticsApplication,
     readonly sales:ExtraLogisticsSalesQuery,readonly notices:NotificationService){}
+  async testMode(actor:Actor){
+    if(!actor.abnormalExpenseTestMode||!actor.userId)throw new ForbiddenException('当前账号未启用异常费用测试模式');
+    return this.basics.transaction(actor,async m=>{
+      const [batch]=await m.query("SELECT id,batch_code,status,test_clock_at,created_at,closed_at,version FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND status='OPEN'",[actor.tenantId]);
+      return {enabled:process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED==='true',batch:batch??null};
+    });
+  }
+  async openTestBatch(actor:Actor){
+    if(!actor.abnormalExpenseTestMode||!actor.userId)throw new ForbiddenException('当前账号未启用异常费用测试模式');
+    return this.basics.transaction(actor,async m=>{
+      await m.query("SELECT pg_advisory_xact_lock(hashtextextended($1,17974008))",[actor.tenantId]);
+      const [existing]=await m.query("SELECT id,batch_code,status,test_clock_at,created_at,closed_at,version FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND status='OPEN' FOR UPDATE",[actor.tenantId]);
+      if(existing)return {batch:existing,created:false};
+      const [{id}]=await m.query('SELECT uuidv7() AS id');
+      const stamp=new Date().toISOString().replace(/[-:TZ.]/g,'').slice(0,14),batchCode=`TEST-${stamp}`;
+      const [batch]=await m.query(`INSERT INTO abnormal_expense_test_batches(tenant_id,id,batch_code,created_by)
+        VALUES($1,$2::uuid,$3,$4::uuid) RETURNING id,batch_code,status,test_clock_at,created_at,closed_at,version`,[actor.tenantId,id,batchCode,actor.userId]);
+      await this.basics.auditIn(m,actor,'abnormal-expense-test-batches',id,'abnormal_expense.test_batch_opened',null,{batchCode,status:'OPEN'});
+      return {batch,created:true};
+    });
+  }
+  async setTestClock(id:string,raw:unknown,expectedVersion:number,actor:Actor){
+    if(!actor.abnormalExpenseTestMode||!actor.userId)throw new ForbiddenException('当前账号未启用异常费用测试模式');
+    if(typeof raw!=='string'||!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)$/.test(raw)||!Number.isSafeInteger(expectedVersion))throw new BadRequestException('测试时钟或版本无效');
+    const next=new Date(raw);if(!Number.isFinite(next.getTime())||next.getTime()>Date.now()+365*86400000)throw new BadRequestException('测试时钟最多可推进一年');
+    return this.basics.transaction(actor,async m=>{
+      const [batch]=await m.query("SELECT * FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND id=$2::uuid AND status='OPEN' FOR UPDATE",[actor.tenantId,expenseUuid(id)]);
+      if(!batch)throw new NotFoundException('开放测试批次不存在');
+      if(batch.version!==expectedVersion)throw new ConflictException('测试批次已更新，请刷新');
+      if(next.getTime()<new Date(batch.test_clock_at).getTime())throw new BadRequestException('测试时钟只允许向前推进');
+      const [updated]=await m.query(`UPDATE abnormal_expense_test_batches SET test_clock_at=$3::timestamptz,version=version+1
+        WHERE tenant_id=$1 AND id=$2::uuid AND status='OPEN' AND version=$4 RETURNING id,batch_code,status,test_clock_at,created_at,closed_at,version`,[actor.tenantId,id,next.toISOString(),expectedVersion]);
+      if(!updated)throw new ConflictException('测试批次已更新，请刷新');
+      await this.basics.auditIn(m,actor,'abnormal-expense-test-batches',id,'abnormal_expense.test_clock_advanced',{testClockAt:batch.test_clock_at},{testClockAt:updated.test_clock_at});
+      return {batch:updated};
+    });
+  }
+  async closeTestBatch(id:string,expectedVersion:number,actor:Actor){
+    if(!actor.abnormalExpenseTestMode||!actor.userId)throw new ForbiddenException('当前账号未启用异常费用测试模式');
+    return this.basics.transaction(actor,async m=>{
+      const [batch]=await m.query(`UPDATE abnormal_expense_test_batches SET status='CLOSED',closed_at=clock_timestamp(),version=version+1
+        WHERE tenant_id=$1 AND id=$2::uuid AND status='OPEN' AND version=$3 RETURNING id,batch_code,status,test_clock_at,created_at,closed_at,version`,[actor.tenantId,expenseUuid(id),expectedVersion]);
+      if(!batch)throw new ConflictException('测试批次不存在、已关闭或版本已变化');
+      await this.basics.auditIn(m,actor,'abnormal-expense-test-batches',id,'abnormal_expense.test_batch_closed',{status:'OPEN'},{status:'CLOSED',testClockAt:batch.test_clock_at});
+      return {batch};
+    });
+  }
   async notify(m:Manager,actor:Actor,root:Row,task:Row,kind='ASSIGNED',target=task.assignee_id){
     if(!target){
       const admins:Row[]=await m.query(`SELECT DISTINCT u.id FROM users u JOIN administrator_grants g ON g.tenant_id=u.tenant_id AND g.user_id=u.id
@@ -48,17 +95,26 @@ export class ClassifiedApplication {
     const link=(process.env.PUBLIC_WEB_URL??process.env.WEB_BASE_URL??'https://knplan.cuixiaoyuan.cn').replace(/\/$/,'')+'/abnormal-expense/extra-logistics?case='+root.id;
     await this.notices.enqueueEvent(actor.tenantId,{eventType:EXTRA_LOGISTICS_EVENT,channel:'WECHAT_WORK',createdBy:actor.userId,
       dedupKey:['v62',root.id,root.version,task.id,task.version,kind,target].join(':'),payload:{classified:true,expenseId:root.id,taskId:task.id,taskVersion:task.version,
-        contentVersion:root.revision,kind,recipientId:target,documentNo:root.document_no,title,message,stage:label[task.kind],dueAt:'见详情',link}},m);
+        contentVersion:root.revision,kind,recipientId:target,documentNo:root.document_no,title,message,stage:label[task.kind],dueAt:'见详情',link,
+        ...(root.test_batch_id?{testBatchId:root.test_batch_id}: {})}},m);
   }
   async issue(m:Manager,actor:Actor,root:Row,input:Row){
-    const recipient=input.assignee??null;
-    const [priorDelivery]=input.kind==='FINAL'&&recipient?await m.query(`SELECT delivered_at,deadline,amount FROM classified_tasks
-      WHERE tenant_id=$1 AND root_id=$2 AND unit_id=$3 AND assignee_id=$4 AND kind='FINAL' AND delivered_at IS NOT NULL
-      ORDER BY delivered_at LIMIT 1`,[actor.tenantId,root.id,input.unitId,recipient]):[];
-    const [task]=await m.query(`INSERT INTO classified_tasks(tenant_id,root_id,revision,kind,number,parent_id,category_id,unit_id,assignee_id,status,amount,ratio,payload,created_by,updated_by,decision_version,delivered_at,deadline)
-      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14::uuid,$14::text,$15,$16,$17) RETURNING *`,
+    let testOwner:string|null=null;
+    if(!input.assignee&&root.test_batch_id){const [batch]=await m.query("SELECT created_by FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND id=$2::uuid",[actor.tenantId,root.test_batch_id]);testOwner=batch?.created_by??null;}
+    const testAssigned=!input.assignee&&Boolean(root.test_batch_id)&&Boolean(testOwner||actor.abnormalExpenseTestMode);
+    const recipient=input.assignee??(testAssigned?testOwner??actor.userId:null);
+    const [priorDelivery]=input.kind==='FINAL'&&recipient?await m.query(`SELECT
+      CASE WHEN $5::uuid IS NOT NULL THEN COALESCE(test_delivered_at,delivered_at) ELSE delivered_at END delivered_at,
+      CASE WHEN $5::uuid IS NOT NULL THEN COALESCE(test_deadline,deadline) ELSE deadline END deadline,amount FROM classified_tasks
+      WHERE tenant_id=$1 AND root_id=$2 AND unit_id=$3 AND assignee_id=$4 AND kind='FINAL'
+        AND (CASE WHEN $5::uuid IS NOT NULL THEN COALESCE(test_delivered_at,delivered_at) ELSE delivered_at END) IS NOT NULL
+      ORDER BY 1 LIMIT 1`,[actor.tenantId,root.id,input.unitId,recipient,root.test_batch_id??null]):[];
+    const [task]=await m.query(`INSERT INTO classified_tasks(tenant_id,root_id,revision,kind,number,parent_id,category_id,unit_id,assignee_id,status,amount,ratio,payload,created_by,updated_by,decision_version,delivered_at,deadline,test_delivered_at,test_deadline)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14::uuid,$14::text,$15,$16,$17,$18,$19) RETURNING *`,
       [actor.tenantId,root.id,root.revision,input.kind,input.number,input.parentId??null,input.categoryId??null,input.unitId??null,recipient,
-        input.status??(recipient?'PENDING':'CONFIG'),input.amount,input.ratio??null,JSON.stringify(input.payload),actor.userId,input.decisionVersion??1,priorDelivery?.delivered_at??null,priorDelivery?.deadline??null]);
+        input.status??(recipient?'PENDING':'CONFIG'),input.amount,input.ratio??null,JSON.stringify({...input.payload,...(testAssigned?{testAssignment:{assignedToBatchOwner:recipient,createdBy:actor.userId,unconfiguredApprover:true,representedRole:input.payload?.role??input.kind}}:{})}),actor.userId,input.decisionVersion??1,
+        root.test_batch_id?null:priorDelivery?.delivered_at??null,root.test_batch_id?null:priorDelivery?.deadline??null,
+        root.test_batch_id?priorDelivery?.delivered_at??null:null,root.test_batch_id?priorDelivery?.deadline??null:null]);
     await this.basics.auditIn(m,actor,resource,task.id,'classified.issued',null,{root:root.id,revision:root.revision,kind:task.kind,number:task.number,assignee:recipient,status:task.status});
     if(priorDelivery){
       await this.notify(m,actor,root,{...task,payload:{...task.payload,previousAmount:priorDelivery.amount}},'RECONFIRM');
@@ -84,13 +140,18 @@ export class ClassifiedApplication {
     return this.basics.transaction(actor,async m=>{
       const receipt=await this.basics.receiptIn(m,actor,key,{action:'v62.submit',body,revision},async()=>{
       const tenant=actor.tenantId,units=(await this.app.organizationIn(m)).filter(u=>u.enabled);
+      let testBatch:Row|null=null;
+      if(actor.abnormalExpenseTestMode){
+        [testBatch]=await m.query("SELECT id,test_clock_at FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND status='OPEN' FOR SHARE",[tenant]);
+        if(!testBatch)throw new ConflictException('请先在测试模式中开启测试批次');
+      }
       const [user]=await m.query('SELECT display_name,department_paths FROM users WHERE id=$1 AND tenant_id=$2',[actor.userId,tenant]);
       const unit=(id:string)=>{const row=units.find(u=>u.id===expenseUuid(id));if(!row)throw new BadRequestException('部门不存在或已停用');return row;};
       if(!user.department_paths.some((path:string[])=>JSON.stringify(path)===JSON.stringify(unit(body.departmentId).path)))throw new ForbiddenException('请选择本人所属部门');
       const receiving=unit(body.receivingId),occurrence=unit(body.occurrenceId);
       if(!(await m.query(`SELECT id FROM abnormal_workflow_roles WHERE tenant_id=$1 AND department_id=$2 AND is_enabled AND deleted_at IS NULL AND role_code IN
         ('RECEIVING_DIVISION_1','RECEIVING_DIVISION_2','RECEIVING_DIVISION_3','RECEIVING_DIVISION_4','RECEIVING_PURCHASING')`,[tenant,receiving.id])).length)throw new BadRequestException('接单部门不在允许范围');
-      const loss=checked(()=>fixed(scaled(body.loss,2))),severity=checked(()=>expenseLevel(loss)),date=day();
+      const loss=checked(()=>fixed(scaled(body.loss,2))),severity=checked(()=>expenseLevel(loss)),date=day(testBatch?new Date(testBatch.test_clock_at):new Date());
       const levels=await m.query(`SELECT id,severity_name FROM incident_severity_levels WHERE tenant_id=$1 AND is_enabled AND deleted_at IS NULL AND
         ($2>amount_min OR ($2=amount_min AND include_min)) AND (amount_max IS NULL OR $2<amount_max OR ($2=amount_max AND include_max))`,[tenant,loss]);
       if(levels.length!==1||levels[0].severity_name+'事故'!==severity)throw new ConflictException('事故级别配置不一致');
@@ -134,8 +195,8 @@ export class ClassifiedApplication {
         ON CONFLICT(tenant_id,business_date) DO UPDATE SET last_number=extra_logistics_daily_counters.last_number+1 WHERE extra_logistics_daily_counters.last_number<999 RETURNING last_number`,[tenant,date]);
       if(!counter)throw new ConflictException('当天流水号已用完');
       const number='YCWL'+date.replaceAll('-','')+String(counter.last_number).padStart(3,'0');
-      [root]=await m.query(`INSERT INTO classified_expenses(tenant_id,initiator_id,loss,document_no,application,created_by,updated_by)
-        VALUES($1,$2::uuid,$3,$4,$5::jsonb,$2::uuid,$2::text) RETURNING *`,[tenant,actor.userId,loss,number,JSON.stringify(application)]);
+        [root]=await m.query(`INSERT INTO classified_expenses(tenant_id,initiator_id,loss,document_no,application,created_by,updated_by,test_batch_id)
+        VALUES($1,$2::uuid,$3,$4,$5::jsonb,$2::uuid,$2::text,$6::uuid) RETURNING *`,[tenant,actor.userId,loss,number,JSON.stringify(application),testBatch?.id??null]);
       }
       const number=root.document_no;
       application.product_files=await this.files(m,body.product_files??[],'PRODUCT',actor,root.id);
@@ -164,10 +225,13 @@ export class ClassifiedApplication {
       const args=[actor.tenantId,expenseUuid(id)];
       const [root]=await m.query('SELECT * FROM classified_expenses WHERE tenant_id=$1 AND id=$2 FOR UPDATE',args);
       if(!root||root.version!==body.expectedVersion||!['ACTIVE','ARCHIVED','RETURNED'].includes(root.status))throw new ConflictException('状态或版本已变化');
-      const tasks:Row[]=await m.query('SELECT * FROM classified_tasks WHERE tenant_id=$1 AND root_id=$2 AND revision=$3 ORDER BY number FOR UPDATE',[...args,root.revision]);
+      const tasks:Row[]=await m.query(`SELECT t.*,CASE WHEN e.test_batch_id IS NOT NULL THEN COALESCE(t.test_deadline,t.deadline) ELSE t.deadline END AS deadline
+        FROM classified_tasks t JOIN classified_expenses e ON e.tenant_id=t.tenant_id AND e.id=t.root_id
+        WHERE t.tenant_id=$1 AND t.root_id=$2 AND t.revision=$3 ORDER BY t.number FOR UPDATE OF t`,[...args,root.revision]);
       if(body.action==='REJUDGE'&&root.status!=='ARCHIVED'&&!tasks.some(t=>t.status==='CORRECTION_REQUIRED'))
         throw new ConflictException('仅归档或原部门确认需要更正时可退回');
-      if(root.status==='ACTIVE'&&tasks.some(t=>(t.kind==='APPEAL'&&!['REJECTED','RESOLVED'].includes(t.status))||t.kind==='FINAL'&&t.assignee_id&&(!t.deadline||t.deadline>=new Date())))
+      const lifecycleNow=await this.testNow(m,root);
+      if(root.status==='ACTIVE'&&tasks.some(t=>(t.kind==='APPEAL'&&!['REJECTED','RESOLVED'].includes(t.status))||t.kind==='FINAL'&&t.assignee_id&&(!t.deadline||t.deadline>=lifecycleNow)))
         throw new ConflictException('须先保护未结束的申诉和复核权利');
       const status=body.action==='REJUDGE'?'RETURNED':body.action==='VOID'?'VOID':'WITHDRAWN';
       const lifecycle={reason,by:actor.userId,at:new Date(),action:body.action};
@@ -184,9 +248,11 @@ export class ClassifiedApplication {
     }));
   }
   async change(m:Manager,actor:Actor,task:Row,status:string,data:Row,recipient=task.assignee_id){
+    const [root]=actor.abnormalExpenseTestMode?await m.query("SELECT test_batch_id FROM classified_expenses WHERE tenant_id=$1 AND id=$2::uuid",[actor.tenantId,task.root_id]):[];
+    const recordedData=root?.test_batch_id?{...data,testExecution:{actualActorId:actor.userId,representedRole:task.payload?.role??task.kind,testBatchId:root.test_batch_id}}:data;
     const [updated]=await m.query(`WITH changed AS (UPDATE classified_tasks SET status=$3,payload=payload||$4::jsonb,assignee_id=$5,
       version=version+1,updated_at=now(),updated_by=$6 WHERE tenant_id=$1 AND id=$2 AND version=$7 RETURNING *) SELECT * FROM changed`,
-      [actor.tenantId,task.id,status,JSON.stringify(data),recipient,actor.userId,task.version]);
+      [actor.tenantId,task.id,status,JSON.stringify(recordedData),recipient,actor.userId,task.version]);
     if(!updated)throw new ConflictException('任务已更新，请刷新');
     await this.basics.auditIn(m,actor,resource,task.id,'classified.'+task.kind.toLowerCase(),task,updated);
     return updated as Row;
@@ -229,6 +295,20 @@ export class ClassifiedApplication {
       if(!root)throw new ConflictException('申请单不存在或已结束');
       const [task]=await m.query('SELECT t.*, '+appealAlreadyFiled+' AS appeal_used FROM classified_tasks t WHERE t.tenant_id=$1 AND t.root_id=$2 AND t.id=$3 AND t.revision=$4 FOR UPDATE',[tenant,id,expenseUuid(body.taskId),root.revision]);
       if(!task||task.version!==body.expectedVersion)throw new ConflictException('任务版本已变化，请刷新');
+      const activeTestBatch=root.test_batch_id&&actor.abnormalExpenseTestMode
+        ?(await m.query("SELECT id FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND id=$2::uuid AND status='OPEN' FOR SHARE",[tenant,root.test_batch_id]))[0]
+        :null;
+      const testAct=Boolean(activeTestBatch);
+      if(root.test_batch_id&&actor.abnormalExpenseTestMode&&!testAct)throw new ConflictException('该测试批次已关闭，不能继续操作');
+      if(task.assignee_id!==actor.userId&&!testAct)throw new ForbiddenException('仅当前任务接收人可操作');
+      taskAccess(actor);taskAccess(actor,true);
+      if(testAct&&task.kind==='FINAL'){task.delivered_at=task.test_delivered_at;task.deadline=task.test_deadline;}
+      if(task.status==='CONFIG'&&body.action==='ASSIGN'&&testAct){
+        only(data,[]);
+        const next=await this.change(m,actor,task,'PENDING',{testAssignment:{actualActorId:actor.userId,representedRole:task.payload.role??task.kind}},actor.userId);
+        await this.notify(m,actor,root,next);
+        return {id};
+      }
       if(task.status==='CONFIG'&&body.action==='ASSIGN'&&expenseAdmin(actor)){
         only(data,[]);
         const binding=await configured(m,tenant,task.payload.role);
@@ -240,17 +320,18 @@ export class ClassifiedApplication {
         await this.notify(m,actor,root,next);
         return {id};
       }
-      if(task.assignee_id!==actor.userId)throw new ForbiddenException('仅当前任务接收人可操作');
-      taskAccess(actor);taskAccess(actor,true);
-      const args=[tenant,id,root.revision];
       if(body.action==='APPEAL'){
         only(data,['reason','files']);
-        const [{now}]=await m.query('SELECT clock_timestamp() AS now');
-        if(!canAppeal(task,actor.userId!,now))throw new ConflictException('结果未送达、已申诉或超过申诉期');
+        const testNow=testAct&&root.test_batch_id?(await m.query('SELECT test_clock_at FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND id=$2::uuid AND status=\'OPEN\'', [tenant,root.test_batch_id]))[0]?.test_clock_at:null;
+        const [{now}]=testNow? [{now:testNow}] : await m.query('SELECT clock_timestamp() AS now');
+        const appellant=testAct?task.assignee_id:actor.userId;
+        if(!canAppeal(task,appellant!,now))throw new ConflictException('结果未送达、已申诉或超过申诉期');
         const reason=expenseText(data.reason,'申诉理由',4000,true),files=await this.files(m,data.files??[],'EVIDENCE',actor,id);
         const reviewer=await configured(m,tenant,'LIU_LIQIU');
         await this.issue(m,actor,root,{kind:'APPEAL',number:'AP'+task.number,parentId:task.id,amount:task.amount,assignee:reviewer?.id,
-          payload:{role:'LIU_LIQIU',reason,files,appellant:actor.userId,originalRevision:task.decision_version,originalNumber:task.number,appellantName:actor.displayName}});
+          payload:{role:'LIU_LIQIU',reason,files,appellant,originalRevision:task.decision_version,originalNumber:task.number,
+            appellantName:actor.displayName,
+            ...(testAct?{testExecution:{actualActorId:actor.userId,representedRole:'APPELLANT'}}:{})}});
         await this.change(m,actor,task,'APPEALING',{});
         return {id};
       }
@@ -310,8 +391,8 @@ export class ClassifiedApplication {
         await this.decideAppeal(m,actor,root,task,data);
       }else if(task.kind==='REVIEW'&&body.action==='APPROVE'){
         only(data,['opinion','checked','vacantChecked','limitsChecked']);
-        const tasks=await m.query('SELECT * FROM classified_tasks WHERE tenant_id=$1 AND root_id=$2 AND revision=$3 AND status<>\'SUPERSEDED\'',args);
-        const summary=reconcile(root.loss,tasks,new Date());
+        const tasks=await this.tasksForRoot(m,root);
+        const summary=reconcile(root.loss,tasks,await this.testNow(m,root));
         if(data.checked!==true||data.limitsChecked!==true||data.vacantChecked!==true)throw new ConflictException('须人工核验责任、个人上限及无人岗位');
         const opinion=expenseText(data.opinion,'整单审核意见',4000,true);
         const sign={[task.payload.role]:{opinion,actor:actor.userId,at:new Date(),...summary,limitsChecked:true,vacantChecked:true}};
@@ -430,14 +511,17 @@ export class ClassifiedApplication {
     if(id&&!(await m.query('SELECT id FROM organization_units WHERE id=$1 AND enabled FOR SHARE',[id])).length)throw new BadRequestException('部门不存在或停用');
   }
   async advance(m:Manager,actor:Actor){
-    const roots:Row[]=await m.query(`SELECT e.* FROM classified_expenses e WHERE e.tenant_id=$1 AND e.status='ACTIVE'
+    const roots:Row[]=await m.query(`SELECT e.* FROM classified_expenses e LEFT JOIN abnormal_expense_test_batches b ON b.tenant_id=e.tenant_id AND b.id=e.test_batch_id
+      WHERE e.tenant_id=$1 AND e.status='ACTIVE'
       AND EXISTS(SELECT FROM classified_tasks t WHERE t.tenant_id=e.tenant_id AND t.root_id=e.id AND t.revision=e.revision AND t.kind='FINAL')
       AND NOT EXISTS(SELECT FROM classified_tasks t WHERE t.tenant_id=e.tenant_id AND t.root_id=e.id AND t.revision=e.revision AND
-      (t.kind='REVIEW' OR t.status NOT IN ('DONE','REJECTED','PROPOSED','RESOLVED','SUPERSEDED') OR (t.kind='FINAL' AND t.assignee_id IS NOT NULL AND (t.deadline IS NULL OR t.deadline>=now()))))
-      ORDER BY created_at LIMIT 100 FOR UPDATE SKIP LOCKED`,[actor.tenantId]);
+      (t.kind='REVIEW' OR t.status NOT IN ('DONE','REJECTED','PROPOSED','RESOLVED','SUPERSEDED') OR (t.kind='FINAL' AND t.assignee_id IS NOT NULL
+        AND (CASE WHEN e.test_batch_id IS NOT NULL THEN t.test_deadline ELSE t.deadline END IS NULL
+          OR CASE WHEN e.test_batch_id IS NOT NULL THEN t.test_deadline ELSE t.deadline END>=CASE WHEN e.test_batch_id IS NOT NULL THEN b.test_clock_at ELSE now() END))))
+      ORDER BY e.created_at LIMIT 100 FOR UPDATE OF e SKIP LOCKED`,[actor.tenantId]);
     for(const root of roots){
-      const tasks=await m.query('SELECT * FROM classified_tasks WHERE tenant_id=$1 AND root_id=$2 AND revision=$3 AND status<>\'SUPERSEDED\'',[actor.tenantId,root.id,root.revision]);
-      const summary=reconcile(root.loss,tasks,new Date());
+      const tasks=await this.tasksForRoot(m,root);
+      const summary=reconcile(root.loss,tasks,await this.testNow(m,root));
       const reviewer=await configured(m,actor.tenantId,'LIU_LIQIU');
       await this.issue(m,actor,root,{kind:'REVIEW',number:'RV'+root.document_no,assignee:reviewer?.id,amount:root.loss,payload:{role:'LIU_LIQIU',...summary}});
       await this.basics.auditIn(m,actor,resource,root.id,'classified.review',null,summary,'system');
@@ -447,12 +531,12 @@ export class ClassifiedApplication {
   private async archive(m:Manager,actor:Actor,root:Row,tasks:Row[],review:Row){
     const args=[actor.tenantId,root.id,root.revision,actor.userId];
     await m.query(`INSERT INTO abnormal_responsibility_documents(tenant_id,id,current_revision,created_by,updated_by,document_no,category_code,category_name,
-      subcategory_names,initiated_on,confirmed_at,status,reason,bearing_amount,confirmation_evidence)
-      VALUES($1,$2,$3,$4::uuid,$4::text,$5,'EXTRA_LOGISTICS','额外运杂费',$6::jsonb,$7,now(),'CONFIRMED',$8,$9,$10::jsonb)
+      subcategory_names,initiated_on,confirmed_at,status,reason,bearing_amount,confirmation_evidence,test_batch_id)
+      VALUES($1,$2,$3,$4::uuid,$4::text,$5,'EXTRA_LOGISTICS','额外运杂费',$6::jsonb,$7,now(),'CONFIRMED',$8,$9,$10::jsonb,$11::uuid)
       ON CONFLICT(tenant_id,id) DO UPDATE SET current_revision=EXCLUDED.current_revision,subcategory_names=EXCLUDED.subcategory_names,
         confirmed_at=now(),status='CONFIRMED',reason=EXCLUDED.reason,bearing_amount=EXCLUDED.bearing_amount,confirmation_evidence=EXCLUDED.confirmation_evidence,
-        updated_by=EXCLUDED.updated_by,updated_at=now(),version=abnormal_responsibility_documents.version+1`,
-      [...args,root.document_no,JSON.stringify(root.application.categories.map((c:Row)=>c.sub_category)),root.application.initiatedOn,root.application.reason,root.loss,JSON.stringify(review.payload)]);
+        test_batch_id=EXCLUDED.test_batch_id,updated_by=EXCLUDED.updated_by,updated_at=now(),version=abnormal_responsibility_documents.version+1`,
+      [...args,root.document_no,JSON.stringify(root.application.categories.map((c:Row)=>c.sub_category)),root.application.initiatedOn,root.application.reason,root.loss,JSON.stringify(review.payload),root.test_batch_id??null]);
     await m.query("INSERT INTO abnormal_responsibility_sources(tenant_id,document_id,source_system,source_document_id) VALUES($1,$2::uuid,'KDOS_V62',$2::text) ON CONFLICT DO NOTHING",args.slice(0,2));
     for(const task of tasks.filter(t=>t.kind==='PERSONAL')){
       const p=task.payload;
@@ -468,5 +552,15 @@ export class ClassifiedApplication {
     await m.query("UPDATE classified_tasks SET status='EFFECTIVE',version=version+1,updated_at=now(),updated_by=$4 WHERE tenant_id=$1 AND root_id=$2 AND revision=$3 AND kind='FINAL' AND status<>'SUPERSEDED'",args);
     await m.query("UPDATE classified_expenses SET status='ARCHIVED',archived_at=now(),updated_at=now(),updated_by=$4,version=version+1 WHERE tenant_id=$1 AND id=$2 AND revision=$3",args);
     await this.basics.auditIn(m,actor,resource,root.id,'classified.archived',root.status,review.payload);
+  }
+  private async testNow(m:Manager,root:Row){
+    if(root.test_batch_id){const [batch]=await m.query("SELECT test_clock_at FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND id=$2::uuid",[root.tenant_id,root.test_batch_id]);if(batch)return new Date(batch.test_clock_at);}
+    return new Date();
+  }
+  private async tasksForRoot(m:Manager,root:Row){
+    return m.query(`SELECT t.*,CASE WHEN $4::uuid IS NOT NULL THEN t.test_delivered_at ELSE t.delivered_at END AS delivered_at,
+      CASE WHEN $4::uuid IS NOT NULL THEN t.test_deadline ELSE t.deadline END AS deadline
+      FROM classified_tasks t WHERE t.tenant_id=$1 AND t.root_id=$2::uuid AND t.revision=$3 AND t.status<>'SUPERSEDED'`,
+      [root.tenant_id,root.id,root.revision,root.test_batch_id??null]);
   }
 }

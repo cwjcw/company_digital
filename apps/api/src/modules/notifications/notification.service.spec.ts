@@ -1,5 +1,5 @@
 import { NotificationService } from "./notification.service";
-import { notificationEventDefinition } from "./notification-event.registry";
+import { EXTRA_LOGISTICS_EVENT, notificationEventDefinition } from "./notification-event.registry";
 import { encryptGroupWebhook } from "./group-webhook.crypto";
 
 const tenantId = "KAINAN";
@@ -14,6 +14,77 @@ function dataSource() {
 }
 
 describe("NotificationService", () => {
+  it("rejects a queued abnormal-expense test delivery after test mode is closed",async()=>{
+    const previous=process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED;
+    delete process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED;
+    const {manager,source}=dataSource();
+    manager.query.mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce([{event_type:"abnormal.expense.workflow_changed",payload:{abnormalExpenseTestRouting:true},status:"PENDING",test_mode:true,actual_recipient_user_id:"00000000-0000-7000-8000-000000000004",display_name:"刘丽秋",wechat_user_id:"liu",enabled:true}])
+      .mockResolvedValueOnce(undefined).mockResolvedValueOnce([]).mockResolvedValueOnce([{id:outboxId}]);
+    try{
+      const service=new NotificationService(source as never);
+      await expect(service.authorizeDelivery(tenantId,outboxId,"worker-1",deliveryId)).resolves.toEqual({authorized:false,reason:"TEST_MODE_CLOSED"});
+      expect(manager.query.mock.calls.some(([sql])=>String(sql).includes("SET status='SKIPPED'"))).toBe(true);
+    }finally{if(previous===undefined)delete process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED;else process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED=previous;}
+  });
+
+  it("authorizes only a live delivery to an enabled exact-name test recipient",async()=>{
+    const previousEnabled=process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED,previousIds=process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS;
+    process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED="true";
+    process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS="00000000-0000-7000-8000-000000000004,00000000-0000-7000-8000-000000000005";
+    const {manager,source}=dataSource();
+    manager.query.mockResolvedValueOnce(undefined).mockResolvedValueOnce([{event_type:"abnormal.expense.workflow_changed",payload:{abnormalExpenseTestRouting:true},status:"PENDING",test_mode:true,actual_recipient_user_id:"00000000-0000-7000-8000-000000000004",display_name:"刘丽秋",wechat_user_id:"liu",enabled:true}]);
+    try{
+      const service=new NotificationService(source as never);
+      await expect(service.authorizeDelivery(tenantId,outboxId,"worker-1",deliveryId)).resolves.toEqual({authorized:true});
+      expect(manager.query).toHaveBeenCalledTimes(2);
+    }finally{
+      if(previousEnabled===undefined)delete process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED;else process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED=previousEnabled;
+      if(previousIds===undefined)delete process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS;else process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS=previousIds;
+    }
+  });
+
+  it("routes abnormal-expense messages only to exact enabled test recipients and preserves the business recipient",async()=>{
+    const previousEnabled=process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED,previousIds=process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS;
+    process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED="true";
+    process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS="00000000-0000-7000-8000-000000000004,00000000-0000-7000-8000-000000000005";
+    const {manager,source}=dataSource();
+    manager.query.mockResolvedValueOnce([
+      {userId:"00000000-0000-7000-8000-000000000004",displayName:"刘丽秋",wechatUserId:"liu",enabled:true},
+      {userId:"00000000-0000-7000-8000-000000000005",displayName:"崔玮杰",wechatUserId:"cui",enabled:true}
+    ]).mockResolvedValueOnce([{display_name:"业务责任人"}]).mockResolvedValueOnce(undefined);
+    try{
+      const service=new NotificationService(source as never);
+      const routed=await (service as any).abnormalExpenseTestRoute(manager,tenantId,{id:outboxId},
+        {recipientId:"00000000-0000-7000-8000-000000000099",documentNo:"YCWLTEST",stage:"最终判定"},"worker-1",[]);
+      expect(routed.payload).toMatchObject({abnormalExpenseTestRouting:true,testOriginalRecipient:"业务责任人",testStage:"最终判定"});
+      expect(routed.users).toEqual([
+        {userId:"00000000-0000-7000-8000-000000000004",displayName:"刘丽秋",wechatUserId:"liu",enabled:true,businessUserId:"00000000-0000-7000-8000-000000000099",testMode:true},
+        {userId:"00000000-0000-7000-8000-000000000005",displayName:"崔玮杰",wechatUserId:"cui",enabled:true,businessUserId:"00000000-0000-7000-8000-000000000099",testMode:true}
+      ]);
+      expect(String(manager.query.mock.calls[0][0])).toContain('id=ANY($2::uuid[])');
+      expect(String(manager.query.mock.calls[2][0])).toContain('abnormalExpenseTestRouting');
+    }finally{
+      if(previousEnabled===undefined)delete process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED;else process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED=previousEnabled;
+      if(previousIds===undefined)delete process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS;else process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS=previousIds;
+    }
+  });
+
+  it("keeps test notification delivery timestamps separate from formal appeal delivery",async()=>{
+    const {manager,source}=dataSource();
+    manager.query.mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce([{id:outboxId,event_type:EXTRA_LOGISTICS_EVENT,payload:{classified:true,kind:"ASSIGNED",taskId:"task",contentVersion:1},status:"PROCESSING"}])
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce([{status:"SENT",component:"text",count:1}])
+      .mockResolvedValueOnce([{id:outboxId,status:"SENT"}]);
+    const service=new NotificationService(source as never);
+    await service.markDeliverySuccess(tenantId,outboxId,"worker-1",{deliveryId});
+    const taskUpdate=manager.query.mock.calls.find(([sql])=>String(sql).includes("UPDATE classified_tasks t SET"));
+    expect(String(taskUpdate?.[0])).toContain("test_delivered_at=CASE WHEN d.test_mode");
+    expect(String(taskUpdate?.[0])).toContain("delivered_at=CASE WHEN NOT d.test_mode");
+    expect(String(taskUpdate?.[0])).toContain("root.test_batch_id IS NOT NULL");
+  });
+
   it("claims one equipment fault for both existing personal recipients and configured group targets", async () => {
     const { manager, source } = dataSource();
     const outbox = { id: outboxId, event_type: "equipment.status.fault_changed", notification_rule_id: ruleId, payload: { equipmentCode: "EQ-1" } };

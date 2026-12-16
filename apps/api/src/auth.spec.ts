@@ -52,6 +52,30 @@ describe("AuthService dynamic organization roles", () => {
     expect(claims.permissions).toContain("orders:*:read");
   });
 
+  it('enables abnormal expense test mode only for the exact configured system administrator',async()=>{
+    const oldMode=process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED,oldUsername=process.env.ADMIN_USERNAME;
+    process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED='true';process.env.ADMIN_USERNAME='member';
+    try{
+      const admin=await setup(true,{systemAdmin:true,moduleCodes:[]}).service.claimsForEnabledUser('user-1');
+      expect(admin.abnormalExpenseTestMode).toBe(true);
+      process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED='false';
+      const disabled=await setup(true,{systemAdmin:true,moduleCodes:[]}).service.claimsForEnabledUser('user-1');
+      process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED='true';
+      process.env.ADMIN_USERNAME='Member';
+      const mismatch=await setup(true,{systemAdmin:true,moduleCodes:[]}).service.claimsForEnabledUser('user-1');
+      expect(mismatch.abnormalExpenseTestMode).toBe(false);
+      expect(disabled.abnormalExpenseTestMode).toBe(false);
+      const nonAdmin=await setup(true,{systemAdmin:false,moduleCodes:['abnormal-expense']}).service.claimsForEnabledUser('user-1');
+      process.env.ADMIN_USERNAME='member';
+      const unprivileged=await setup(true,null).service.claimsForEnabledUser('user-1');
+      expect(nonAdmin.abnormalExpenseTestMode).toBe(false);
+      expect(unprivileged.abnormalExpenseTestMode).toBe(false);
+    }finally{
+      if(oldMode===undefined)delete process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED;else process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED=oldMode;
+      if(oldUsername===undefined)delete process.env.ADMIN_USERNAME;else process.env.ADMIN_USERNAME=oldUsername;
+    }
+  });
+
   it("filters legacy readonly edits without removing inherited operation grants", async () => {
     const h=setup();h.permissions.createQueryBuilder.mockReturnValue(queryBuilder([
       {roleId:'group-four',resource:'mps-base-plans',fieldKey:'*',read:true,create:false,update:true},

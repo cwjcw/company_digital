@@ -1,4 +1,4 @@
-import { Body,Controller,Get,Param,Post,Query,Req,Res,UseGuards } from '@nestjs/common';
+import { Body,Controller,Get,Param,Patch,Post,Query,Req,Res,UseGuards } from '@nestjs/common';
 import type { Request,Response } from 'express';
 import { AuthGuard } from '../../auth';
 import { expenseActor } from './abnormal-expense-basics.controller';
@@ -9,6 +9,10 @@ type Session=Request&{user:any;requestId:string};
 @UseGuards(AuthGuard)
 export class ClassifiedController{
   constructor(private readonly commands:ClassifiedApplication,private readonly query:ClassifiedQuery){}
+  @Get('test-mode') testMode(@Req() req:Session){return this.commands.testMode(expenseActor(req));}
+  @Post('test-batches') openTestBatch(@Req() req:Session){return this.commands.openTestBatch(expenseActor(req));}
+  @Patch('test-batches/:id/clock') testClock(@Param('id') id:string,@Body() body:{testClockAt:string;expectedVersion:number},@Req() req:Session){return this.commands.setTestClock(id,body.testClockAt,body.expectedVersion,expenseActor(req));}
+  @Post('test-batches/:id/close') closeTestBatch(@Param('id') id:string,@Body() body:{expectedVersion:number},@Req() req:Session){return this.commands.closeTestBatch(id,body.expectedVersion,expenseActor(req));}
   @Get() list(@Req() req:Session){return this.query.list(expenseActor(req));}
   @Get('options') options(@Query('task') task:string|undefined,@Req() req:Session){return this.query.options(expenseActor(req),task);}
   @Get('export') async export(@Req() req:Session,@Res() res:Response){

@@ -75,7 +75,15 @@ export class AuthService {
     const administratorGrant = await this.administratorGrants.findOneBy({ tenantId, userId: user.id });
     const isSystemAdmin = Boolean(administratorGrant?.systemAdmin);
     const administrableCodes = new Set<string>(administrableModuleRegistry.map((module) => module.code));
+    const testModeUsername = process.env.ADMIN_USERNAME?.trim() ?? "";
+    const abnormalExpenseTestMode = process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED === "true"
+      && Boolean(testModeUsername)
+      && user.username === testModeUsername
+      && isSystemAdmin;
     const moduleAdminCodes = isSystemAdmin ? [] : (administratorGrant?.moduleCodes ?? []).filter((code) => administrableCodes.has(code));
+    if (abnormalExpenseTestMode && !isSystemAdmin && administrableCodes.has("abnormal-expense") && !moduleAdminCodes.includes("abnormal-expense")) {
+      moduleAdminCodes.push("abnormal-expense");
+    }
     const isGroupAdmin = roles.some((role) => role.name === "集团管理员");
     const isDivisionPlanningGroup = roles.some((role) => role.name === "事业部计划组");
     const divisions = new Set(scopes.map((scope) => scope.division));
@@ -143,6 +151,7 @@ export class AuthService {
       roles: roles.map((role) => role.name),
       isSystemAdmin,
       moduleAdminCodes,
+      abnormalExpenseTestMode,
       tableDataScopes: [...effectivePermissionGroups.map((role) => {
         const operation = permissions.find((permission) => permission.roleId === role.id && permission.fieldKey === "*");
         const actions = operation ? ["read", "create", "copy", "update", "delete", "batch_print", "batch_update", "import", "export"]

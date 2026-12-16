@@ -7,7 +7,7 @@ import { AbnormalExpenseBasicsApplication } from './abnormal-expense-basics.appl
 import { AbnormalExpenseBasicsSpreadsheet } from './abnormal-expense-basics.spreadsheet';
 import type { ExpenseActor, ExpenseRow } from './abnormal-expense.policy';
 type ExpenseRequest=Request&{user:any;requestId:string};
-export function expenseActor(req:ExpenseRequest):ExpenseActor{return {tenantId:req.user?.tenantId??process.env.KDOS_DEFAULT_TENANT_CODE??'KAINAN',userId:req.user?.sub??null,displayName:req.user?.displayName,username:req.user?.username,permissions:req.user?.permissions??[],isSystemAdmin:req.user?.isSystemAdmin===true,moduleAdminCodes:req.user?.moduleAdminCodes??[],tableDataScopes:req.user?.tableDataScopes??[],requestId:req.requestId};}
+export function expenseActor(req:ExpenseRequest):ExpenseActor{return {tenantId:req.user?.tenantId??process.env.KDOS_DEFAULT_TENANT_CODE??'KAINAN',userId:req.user?.sub??null,displayName:req.user?.displayName,username:req.user?.username,permissions:req.user?.permissions??[],isSystemAdmin:req.user?.isSystemAdmin===true,moduleAdminCodes:req.user?.moduleAdminCodes??[],tableDataScopes:req.user?.tableDataScopes??[],abnormalExpenseTestMode:req.user?.abnormalExpenseTestMode===true,requestId:req.requestId};}
 @ApiTags('异常费用·基础表格')
 @ApiBearerAuth()
 @UseGuards(AuthGuard)

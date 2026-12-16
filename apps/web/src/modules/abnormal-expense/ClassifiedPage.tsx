@@ -204,11 +204,22 @@ export function ClassifiedPage(){
   const {message,modal}=App.useApp(),[form]=Form.useForm(),[id,setId]=useState(new URLSearchParams(location.search).get('case'));
   const [task,setTask]=useState<Row>(),[creating,setCreating]=useState(false),[busy,setBusy]=useState(false);
   const key=useRef(''),[error,setError]=useState('');
+  const testMode=useQuery({queryKey:['classified-test-mode'],queryFn:()=>api<Row>(base+'/test-mode'),retry:false,refetchOnWindowFocus:true});
   const rows=useQuery({queryKey:['classified'],queryFn:()=>api<Row[]>(base),refetchOnWindowFocus:true});
   const detail=useQuery({queryKey:['classified',id],enabled:!!id,queryFn:()=>api<Row>(base+'/'+id),refetchInterval:15000,staleTime:0});
   const options=useQuery({queryKey:['classified-options',task?.id??'create'],enabled:creating||['PERSONAL','DEPARTMENT','MAP'].includes(task?.action),
     queryFn:()=>api<Row>(base+'/options'+(task?'?task='+task.id:'')),staleTime:0});
   const root=detail.data,o=options.data;
+  const batch=testMode.data?.batch;
+  const openTestBatch=async()=>{try{await api(base+'/test-batches',{method:'POST'});await testMode.refetch();}catch(e){message.error((e as Error).message);}};
+  const advanceTestClock=()=>{
+    if(!batch)return;
+    let value=new Date(batch.test_clock_at).toLocaleString('sv-SE',{timeZone:'Asia/Shanghai'}).replace(' ','T');
+    modal.confirm({title:'推进测试时钟',content:<Input type="datetime-local" step="1" defaultValue={value} onChange={event=>{value=event.target.value;}}/>,okText:'确认推进',cancelText:'取消',onOk:async()=>{
+      try{await api(base+`/test-batches/${batch.id}/clock`,{method:'PATCH',body:JSON.stringify({testClockAt:new Date(value+'+08:00').toISOString(),expectedVersion:batch.version})});await testMode.refetch();await Promise.all([rows.refetch(),detail.refetch()]);}
+      catch(e){message.error((e as Error).message);throw e;}
+    }});
+  };
   const revision=creating&&root?.canRevise?root:undefined;
   const control=(action:string,label:string)=>{
     const receipt=crypto.randomUUID();let reason='';
@@ -266,18 +277,20 @@ export function ClassifiedPage(){
   const list=(rows.data??[]) as Array<Row & {id:string}>;
   return <div className="classified-page">
     <Space wrap><h2>异常费用申请表</h2>
+      {testMode.data?.enabled&&(!batch?<Button onClick={()=>void openTestBatch()}>开启异常费用测试批次</Button>:<><Tag color="volcano">测试模式 · {batch.batch_code}</Tag><Tag>测试时钟 {local(batch.test_clock_at)}</Tag><Button onClick={advanceTestClock}>调整测试时钟</Button></>)}
       {hasResourcePermission('extra-logistics-expenses','create')&&<Button type="primary" onClick={()=>start()}>新增申请</Button>}
       <Button onClick={()=>void rows.refetch()}>刷新</Button>
       {hasResourcePermission('extra-logistics-expenses','export')&&<Button onClick={()=>void download(base+'/export','classified_expenses.xlsx').catch(e=>message.error(e.message))}>导出 Excel</Button>}
       <TablePermissionButton resource="extra-logistics-expenses"/><ExtraLogisticsConfiguration/><LegacyAbnormalHistory/>
     </Space>
+    {testMode.data?.enabled&&<Alert showIcon type="warning" style={{marginBottom:12}} message="当前账号处于异常费用测试模式" description={batch?`测试批次 ${batch.batch_code}。本批次单据、AI判定、归档责任及通知均标记为测试数据，不计入正式责任统计；通知只发送给指定测试接收人。`:'请先开启测试批次。测试时钟仅影响测试批次，不修改服务器时间。'}/>}
     {rows.error&&<Alert type="error" message={rows.error.message}/>}
     <KdosDataTable<Row & {id:string}> simple systemFields={false} selectable={false} viewKey="classified" resource={hasResourcePermission('extra-logistics-expenses','read')?'extra-logistics-expenses':'extra-logistics-approval-tasks'} rowKey="id"  dataSource={list} loading={rows.isFetching} scroll={{x:980}} columns={[
       {title:'异常单号',dataIndex:'document_no',render:(value:string,r:Row)=><Button type="link" onClick={()=>setId(r.id)}>{value}</Button>},
       {title:'发起人',dataIndex:'initiator',permissionField:'initiator_id'},{title:'发起日期',dataIndex:'day',permissionField:'initiated_on'},{title:'损失金额（元）',dataIndex:'loss',permissionField:'actual_amount'},{title:'事故级别',dataIndex:'severity',permissionField:'severity_level_id'},
-      {title:'状态',dataIndex:'status',render:(s:string)=>status[s]},{title:'我的任务',dataIndex:'mine',permissionField:'document_no',render:(items:string[])=>items?.map(k=><Tag key={k} color="blue">{labels[k]}</Tag>)}]}/>
+      {title:'状态',dataIndex:'status',render:(s:string,r:Row)=><Space>{status[s]}{r.test_batch_id&&<Tag color="volcano">TEST · {r.batch_code}</Tag>}</Space>},{title:'我的任务',dataIndex:'mine',permissionField:'document_no',render:(items:string[])=>items?.map(k=><Tag key={k} color="blue">{labels[k]}</Tag>)}]}/>
     <Modal destroyOnHidden width={1240} className="classified-modal" title="异常费用详情" open={!!id} onCancel={()=>setId(null)} footer={<Space><Button onClick={()=>void detail.refetch()}>刷新</Button><Button onClick={()=>setId(null)}>关闭</Button></Space>}>
-      {detail.error?<Alert type="error" message={detail.error.message}/>:root?<><Space wrap><Tag>{status[root.status]} · 第 {root.revision} 版</Tag>
+      {detail.error?<Alert type="error" message={detail.error.message}/>:root?<><Space wrap><Tag>{status[root.status]} · 第 {root.revision} 版</Tag>{root.test_batch_id&&<Tag color="volcano">TEST · {root.batch_code}</Tag>}
         {root.canRevise&&<Button type="primary" onClick={()=>start()}>修订并重新提交</Button>}
         {root.canManage&&<>
           {(root.status==='ARCHIVED'||root.tasks.some((t:Row)=>t.status==='CORRECTION_REQUIRED'))&&<Button onClick={()=>control('REJUDGE','退回重新判定')}>退回重新判定</Button>}

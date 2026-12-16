@@ -68,6 +68,8 @@ class DispatcherTest(unittest.TestCase):
 
         def http_post(path, body):
             calls.append((path, body))
+            if path.endswith("/authorize"):
+                return {"authorized": True}
             return {"notifications": [self.notification()]} if path.endswith("/claim") else {}
 
         result = dispatcher.KdosNotificationDispatcher(self.config(), http_post, pusher).run_once()
@@ -76,6 +78,22 @@ class DispatcherTest(unittest.TestCase):
         callbacks = [(path, body) for path, body in calls if path.endswith("/success")]
         self.assertEqual([body["deliveryId"] for _, body in callbacks], ["delivery-zhang", "delivery-other"])
         self.assertTrue(all(set(body) == {"deliveryId", "providerMessageId", "errcode", "errmsg"} for _, body in callbacks))
+
+    def test_sender_rejects_delivery_when_live_authorization_fails(self):
+        notification=self.notification()
+        pusher=FakePusher()
+        calls=[]
+        def http_post(path,body):
+            calls.append(path)
+            if path.endswith("/claim"):
+                return {"notifications":[notification]}
+            if path.endswith("/authorize"):
+                return {"authorized":False,"reason":"TEST_MODE_CLOSED"}
+            return {}
+        result=dispatcher.KdosNotificationDispatcher(self.config(),http_post,pusher).run_once()
+        self.assertEqual(result,{"claimed":1,"sent":0,"failed":0})
+        self.assertEqual(pusher.calls,[])
+        self.assertEqual(sum(path.endswith("/authorize") for path in calls),2)
 
     def test_one_recipient_failure_does_not_prevent_other_recipient_send(self):
         calls = []
@@ -89,6 +107,8 @@ class DispatcherTest(unittest.TestCase):
 
         def http_post(path, body):
             calls.append((path, body))
+            if path.endswith("/authorize"):
+                return {"authorized": True}
             return {"notifications": [self.notification()]} if path.endswith("/claim") else {}
 
         result = dispatcher.KdosNotificationDispatcher(self.config(), http_post, pusher).run_once()
@@ -104,6 +124,8 @@ class DispatcherTest(unittest.TestCase):
 
         def http_post(path, body):
             calls.append((path, body))
+            if path.endswith("/authorize"):
+                return {"authorized": True}
             return {"notifications": [self.notification()]} if path.endswith("/claim") else {}
 
         result = dispatcher.KdosNotificationDispatcher(self.config(), http_post, pusher).run_once()
@@ -156,7 +178,7 @@ class FileDeliveryTest(unittest.TestCase):
         from unittest.mock import Mock
         filename="2026年10月接单统计-生管.xlsx"
         notification={"notificationId":"0199f000-0000-7000-8000-000000000001","messageType":"file","content":"summary","attachment":{"filename":filename,"downloadPath":"/internal/notifications/0199f000-0000-7000-8000-000000000001/finance-attachments/0199f000-0000-7000-8000-000000000002"},"recipients":[{"deliveryId":"finance-file-fixture","wechatUserId":"synthetic-finance"}]}
-        post=lambda path,body:{"notifications":[notification]} if path.endswith("claim") else {}
+        post=lambda path,body:{"notifications":[notification]} if path.endswith("claim") else {"authorized":True} if path.endswith("authorize") else {}
         class Pusher:
             def send_app_file(self,path,touser):
                 assert Path(path).name==filename
@@ -182,7 +204,7 @@ class FileDeliveryTest(unittest.TestCase):
                         received.append(touser)
                         return {"errcode":0,"msgid":"file-1"}
                 notification={"notificationId":"0199f000-0000-7000-8000-000000000001","messageType":"file","content":"test", "attachment":{"filename":filename,"downloadPath":"/internal/notifications/0199f000-0000-7000-8000-000000000001/attachments/0199f000-0000-7000-8000-000000000002"},"recipients":[{"deliveryId":"file-fixture","wechatUserId":"single-test"}]}
-                post=lambda path,body:{"notifications":[notification]} if path.endswith("claim") else {}
+                post=lambda path,body:{"notifications":[notification]} if path.endswith("claim") else {"authorized":True} if path.endswith("authorize") else {}
                 service=dispatcher.KdosNotificationDispatcher(DispatcherTest().config(),post,Pusher())
                 service._get_attachment=lambda path:b"PK-test"
                 self.assertEqual(service.run_once()["sent"],1)
@@ -194,7 +216,7 @@ class FileDeliveryTest(unittest.TestCase):
         for filename in names:
             with self.subTest(filename=filename):
                 notification={"notificationId":"0199f000-0000-7000-8000-000000000001","messageType":"file","content":"test", "attachment":{"filename":filename,"downloadPath":"/internal/notifications/0199f000-0000-7000-8000-000000000001/attachments/0199f000-0000-7000-8000-000000000002"},"recipients":[{"deliveryId":"unsafe-fixture","wechatUserId":"single-test"}]}
-                post=lambda path,body:{"notifications":[notification]} if path.endswith("claim") else {}
+                post=lambda path,body:{"notifications":[notification]} if path.endswith("claim") else {"authorized":True} if path.endswith("authorize") else {}
                 pusher=Mock()
                 service=dispatcher.KdosNotificationDispatcher(DispatcherTest().config(),post,pusher)
                 service._get_attachment=Mock()
@@ -211,6 +233,8 @@ class GroupWebhookDeliveryTest(unittest.TestCase):
         callbacks=[]; pusher=FakeGroupPusher()
         def post(path,body):
             callbacks.append((path,body))
+            if path.endswith("/authorize"):
+                return {"authorized": True}
             return {"notifications":[text,image]} if path.endswith("/claim") else {}
         service=dispatcher.KdosNotificationDispatcher(DispatcherTest().config(),post,pusher)
         service._get_group_image=lambda path:b"\x89PNG\r\n\x1a\nimage-data"
@@ -226,6 +250,8 @@ class GroupWebhookDeliveryTest(unittest.TestCase):
         callbacks=[]
         def post(path,body):
             callbacks.append((path,body))
+            if path.endswith("/authorize"):
+                return {"authorized": True}
             return {"notifications":[item]} if path.endswith("/claim") else {}
         class Broken(FakeGroupPusher):
             def send_robot_text(self,content): raise RuntimeError(f"request failed {self.robot_webhook}")
@@ -243,6 +269,7 @@ class GroupWebhookDeliveryTest(unittest.TestCase):
         ack_fails=[True]
         callbacks=[]
         def post(path,body):
+            if path.endswith("authorize"):return {"authorized":True}
             if path.endswith("claim"):return {"notifications":[notification]}
             callbacks.append(path)
             if ack_fails[0]:raise RuntimeError("callback unavailable")

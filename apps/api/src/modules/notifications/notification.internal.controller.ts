@@ -58,6 +58,11 @@ export class NotificationInternalController {
     return this.notifications.markDeliverySuccess(this.tenant(request), id, this.worker(request), this.delivery(body));
   }
 
+  @Post(":id/authorize")
+  authorize(@Param("id") id:string,@Req() request:NotificationInternalRequest,@Body() body:InternalBody){
+    return this.notifications.authorizeDelivery(this.tenant(request),id,this.worker(request),this.text(body.deliveryId,"deliveryId",64));
+  }
+
   @Post(":id/failure")
   failure(@Param("id") id: string, @Req() request: NotificationInternalRequest, @Body() body: InternalBody) {
     return this.notifications.markDeliveryFailure(this.tenant(request), id, this.worker(request), this.delivery(body));
