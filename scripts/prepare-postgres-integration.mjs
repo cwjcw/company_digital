@@ -57,7 +57,7 @@ for (let attempt = 0; attempt < 2; attempt++) {
     cwd: path.join(root, 'apps/api'), encoding: 'utf8', timeout: 300000, env: { ...process.env, DATABASE_URL: '' },
   });
   const result = JSON.parse(stdout.trim().split('\n').at(-1));
-  const expected = attempt === 0 ? ['DepartmentApprover1797206400000','ClassifiedExpense1797206460000'] : [];
+  const expected = attempt === 0 ? ['DepartmentApprover1797206400000','ClassifiedExpense1797206460000','AbnormalExpenseTestMode1797400800000'] : [];
   if (JSON.stringify(result.applied) !== JSON.stringify(expected)) throw new Error('V6.2 migration whitelist or idempotence check failed');
   console.log(`V6.2 compiled whitelist migration attempt ${attempt + 1}: ${result.applied.length} applied`);
 }
