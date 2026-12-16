@@ -11,6 +11,7 @@ const {FinanceOrdersApplicationService}=load('modules/finance/finance-orders.app
 const {FinanceMovementsApplicationService}=load('modules/finance/finance-movements.application.service');
 const {FinanceMonthlyNotificationService}=load('modules/finance/finance-monthly-notification.service');
 const {NotificationService}=load('modules/notifications/notification.service');
+const {priorFinanceDailyMovementSql,priorFinanceDailyAttemptCountSql,priorFinanceDailyBalanceSql}=load('modules/finance/finance-daily-run-reconciliation');
 const policy=load('modules/finance/finance-daily-retry.policy');
 const processStartedAt=new Date();
 const requestedMode=process.argv[2]||'INCREMENTAL';
@@ -34,14 +35,11 @@ if(!Number.isInteger(maxAttempts)||maxAttempts<1||maxAttempts>4||!Number.isInteg
  // SSH may lose its response after the remote command completed. Reconcile the
  // existing audit/run records first so transport retries cannot exceed the one
  // daily four-attempt budget or repeat an already completed E10 pipeline.
- const [priorComplete]=await repo.query(`SELECT r.id,r.changed_count AS "changedCount",r.completed_at AS "completedAt",r.source_summary AS "sourceSummary"
-  FROM finance_e10_movement_runs r JOIN audit_logs a ON a.tenant_id=r.tenant_id AND a.record_id=r.id AND a.resource='finance-e10-changes' AND a.action='finance.movements.started'
-  WHERE r.tenant_id=$1 AND r.status='SUCCESS' AND a.request_id LIKE $2 ORDER BY a.created_at DESC LIMIT 1`,[tenant,`${dailyPrefix}%`]);
+ const [priorComplete]=await repo.query(priorFinanceDailyMovementSql,[tenant,`${dailyPrefix}%`]);
  if(priorComplete){console.log(JSON.stringify({taskName:'KDOSFinanceMonthlySummaryV1',businessDate,runId:`finance-daily-${businessDate}`,status:'SUCCESS',alreadyCompleted:true,attempts:Number(priorComplete.sourceSummary?.dailyAttempt??1),maxAttempts,retryDelaySeconds,rawOrderRunId:priorComplete.sourceSummary?.balanceRunId,movementRunId:priorComplete.id,changedCount:priorComplete.changedCount??0,completedAt:priorComplete.completedAt,lastSuccessfulSyncAt:priorComplete.completedAt}));return;}
- const [priorAttempts]=await repo.query(`SELECT count(DISTINCT request_id)::integer count FROM audit_logs WHERE tenant_id=$1 AND resource='finance-e10-lines' AND action='finance.e10.refresh.started' AND request_id LIKE $2`,[tenant,`${dailyPrefix}%`]);
+ const [priorAttempts]=await repo.query(priorFinanceDailyAttemptCountSql,[tenant,`${dailyPrefix}%`]);
  const attemptOffset=Number(priorAttempts?.count??0);
- const [priorBalance]=attemptOffset?await repo.query(`SELECT r.id FROM finance_e10_runs r JOIN audit_logs a ON a.tenant_id=r.tenant_id AND a.record_id=r.id AND a.resource='finance-e10-lines' AND a.action='finance.e10.refresh.started'
-  WHERE r.tenant_id=$1 AND r.status='SUCCESS' AND a.request_id LIKE $2 ORDER BY a.created_at DESC LIMIT 1`,[tenant,`${dailyPrefix}%`]):[undefined];
+ const [priorBalance]=attemptOffset?await repo.query(priorFinanceDailyBalanceSql,[tenant,`${dailyPrefix}%`]):[undefined];
  let attempts=attemptOffset,balanceRunId=priorBalance?.id??null,movementRunId=null,lastFailure=null;
  const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
  const pollRun=async(table,id,limit=policy.FINANCE_DAILY_STAGE_TIMEOUT_SECONDS*5)=>{

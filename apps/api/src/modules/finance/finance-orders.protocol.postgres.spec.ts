@@ -9,6 +9,7 @@ import { FinanceOrdersController } from './finance-orders.controller';
 import { FinanceOrdersApplicationService } from './finance-orders.application.service';
 import { FinanceOrdersQueryService } from './finance-orders.query.service';
 import { FinanceRepository } from './finance.repository';
+import { priorFinanceDailyAttemptCountSql, priorFinanceDailyBalanceSql, priorFinanceDailyMovementSql } from './finance-daily-run-reconciliation';
 
 const integration = process.env.KDOS_SYNC_RELIABILITY_TEST_SOCKET ? describe : describe.skip;
 const tenant = 'FINANCE-R4-SYNTHETIC', user = '0199d000-0000-7000-8000-000000000001';
@@ -92,6 +93,26 @@ integration('finance month protocol: real HTTP and isolated PostgreSQL', () => {
     expect(r.body.rows.map((v: any) => [v.customerCode, v.orderTotal])).toEqual([['SYN-B', '200.00'], ['SYN-A', '80.00'], ['SYN-ZERO', '0.00']]);
     for (const group of [d.body.channels, d.body.departments, d.body.months, d.body.matrix])
       expect(group.reduce((sum: number, v: any) => sum + Number(v.amount), 0)).toBe(280);
+  });
+  it('reconciles UUID finance run IDs against varchar audit record IDs', async () => {
+    await db.query(`CREATE TABLE finance_e10_runs(id uuid PRIMARY KEY,tenant_id varchar,status varchar)`);
+    await db.query(`CREATE TABLE finance_e10_movement_runs(id uuid PRIMARY KEY,tenant_id varchar,status varchar,changed_count integer,completed_at timestamptz,source_summary jsonb)`);
+    await db.query(`CREATE TABLE audit_logs(tenant_id varchar,record_id varchar,resource varchar,action varchar,request_id varchar,created_at timestamptz DEFAULT now())`);
+    const rawId='0199d000-0000-7000-8000-000000000101',movementId='0199d000-0000-7000-8000-000000000102';
+    await db.query(`INSERT INTO finance_e10_runs(id,tenant_id,status) VALUES($1,$2,'SUCCESS')`,[rawId,tenant]);
+    await db.query(`INSERT INTO finance_e10_movement_runs(id,tenant_id,status,changed_count,completed_at,source_summary) VALUES($1,$2,'SUCCESS',3,now(),'{}')`,[movementId,tenant]);
+    await db.query(`INSERT INTO audit_logs(tenant_id,record_id,resource,action,request_id) VALUES
+      ($1,$2,'finance-e10-lines','finance.e10.refresh.started','finance-daily-2026-12-16-1'),
+      ($1,$3,'finance-e10-changes','finance.movements.started','finance-daily-2026-12-16-1'),
+      ($1,$2,'finance-e10-lines','finance.e10.refresh.started','finance-daily-2026-12-16-2')`,[tenant,rawId,movementId]);
+
+    await expect(db.query(`SELECT r.id FROM finance_e10_movement_runs r JOIN audit_logs a ON a.record_id=r.id`)).rejects.toThrow(/character varying = uuid/);
+    const movement=await db.query(priorFinanceDailyMovementSql,[tenant,'finance-daily-2026-12-16-%']);
+    const balance=await db.query(priorFinanceDailyBalanceSql,[tenant,'finance-daily-2026-12-16-%']);
+    const attempts=await db.query(priorFinanceDailyAttemptCountSql,[tenant,'finance-daily-2026-12-16-%']);
+    expect(movement).toMatchObject([{id:movementId,changedCount:3}]);
+    expect(balance).toEqual([{id:rawId}]);
+    expect(attempts).toEqual([{count:2}]);
   });
   it.each([
     [{ monthFrom: '2026-11' }, '50.00', ['2026-11', '2026-12', '2027-01']],
