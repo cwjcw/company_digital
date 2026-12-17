@@ -634,14 +634,18 @@ export class NotificationService {
   }
 
   private async prepareRecipientDeliveries(manager: EntityManager, tenantId: string, outbox: Record<string, unknown>, users: Array<Record<string, unknown>>) {
-    const userIds = users.map((user) => String(user.businessUserId??user.userId));
+    // In an explicit test route, multiple allowlisted test users can stand in for
+    // one business recipient. Delivery identity must still be unique per real
+    // test destination or both inserts will claim the same component attempt.
+    const recipientId = (user: Record<string, unknown>) => String(user.testMode === true ? user.userId : user.businessUserId ?? user.userId);
+    const userIds = [...new Set(users.map(recipientId))];
     const existing = userIds.length ? await manager.query(`SELECT DISTINCT ON (recipient_user_id) id,recipient_user_id,attempt,status
       FROM notification_delivery_logs WHERE tenant_id=$1 AND notification_outbox_id=$2::uuid AND recipient_user_id=ANY($3::uuid[])
       ORDER BY recipient_user_id,attempt DESC,id DESC`, [tenantId, outbox.id, userIds]) : [];
     const latest = new Map((existing as Array<Record<string, unknown>>).map((row) => [String(row.recipient_user_id), row]));
     const result: Array<{ deliveryId: string; userId: string; displayName: string; wechatUserId: string }> = [];
     for (const user of users) {
-      const userId = String(user.businessUserId??user.userId); const actualUserId=String(user.userId); const previous = latest.get(userId); const wechatUserId = String(user.wechatUserId ?? "").trim();
+      const userId = recipientId(user); const actualUserId=String(user.userId); const previous = latest.get(userId); const wechatUserId = String(user.wechatUserId ?? "").trim();
       if (user.enabled === false) {
         if (previous?.status !== "SKIPPED") await this.insertRecipientLog(manager, tenantId, outbox, userId, wechatUserId || null, Number(previous?.attempt ?? 0) + 1, "SKIPPED", "SKIPPED_DISABLED", "该用户当前处于禁用状态");
         continue;

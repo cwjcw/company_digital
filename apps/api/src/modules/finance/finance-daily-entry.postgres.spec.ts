@@ -1,4 +1,5 @@
 import { DataSource } from 'typeorm';
+import { NotificationService } from '../notifications/notification.service';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,6 +12,9 @@ const tenant='FINANCE-DAILY-ENTRY-E2E';
 const user='0199d000-0000-7000-8000-000000000203';
 const priorRun='0199d000-0000-7000-8000-000000000204';
 const priorMovement='0199d000-0000-7000-8000-000000000205';
+const testRecipientA='0199d000-0000-7000-8000-000000000206';
+const testRecipientB='0199d000-0000-7000-8000-000000000207';
+const testOutbox='0199d000-0000-7000-8000-000000000208';
 
 integration('actual daily shell/CLI/Application Services and n8n result validator on isolated PostgreSQL',()=>{
  let db:DataSource,control:DataSource,temp:string;
@@ -23,6 +27,9 @@ integration('actual daily shell/CLI/Application Services and n8n result validato
   db=new DataSource({...dbOptions,database});await db.initialize();
   await db.query(`INSERT INTO users(id,tenant_id,username,display_name,password_hash,enabled,created_by,updated_by)
    VALUES($1,$2,'finance-daily-e2e','Finance daily E2E','synthetic',true,$1,'test')`,[user,tenant]);
+  await db.query(`INSERT INTO users(id,tenant_id,username,display_name,password_hash,enabled,created_by,updated_by) VALUES
+   ($1,$3,'finance-daily-test-a','Finance daily test A','synthetic',true,$1,'test'),
+   ($2,$3,'finance-daily-test-b','Finance daily test B','synthetic',true,$2,'test')`,[testRecipientA,testRecipientB,tenant]);
   await db.query(`INSERT INTO administrator_grants(tenant_id,user_id,system_admin,module_codes,created_by,updated_by)
    VALUES($1,$2,true,'[]'::jsonb,$2,'test')`,[tenant,user]);
   await db.query(`INSERT INTO finance_e10_runs(id,tenant_id,actor_id,status,mode,source_summary,completed_at)
@@ -66,4 +73,24 @@ integration('actual daily shell/CLI/Application Services and n8n result validato
    expect(raw.count).toBe(1);expect(movement.count).toBe(1);expect(line.count).toBe(1);expect(outbox.count).toBe(1);expect(Number(running.count)).toBe(0);
   });
  },120000);
+
+ it('tracks two test destinations independently when they stand in for one business recipient',async()=>{
+  await db.query(`INSERT INTO notification_outbox(id,tenant_id,event_type,channel,dedup_key,payload)
+   VALUES($1,$2,'abnormal.expense.workflow_changed','WECHAT_WORK','test-recipient-identity','{}'::jsonb)`,[testOutbox,tenant]);
+  const service=new NotificationService(db);
+  const users=[testRecipientA,testRecipientB].map((userId,index)=>({userId,businessUserId:user,displayName:`Synthetic ${index}`,wechatUserId:`synthetic-wechat-${index}`,enabled:true,testMode:true}));
+  const first=await db.transaction(async manager=>{
+   await manager.query("SELECT set_config('app.tenant_id',$1,true)",[tenant]);
+   return (service as any).prepareRecipientDeliveries(manager,tenant,{id:testOutbox,attempts:1},users);
+  });
+  const second=await db.transaction(async manager=>{
+   await manager.query("SELECT set_config('app.tenant_id',$1,true)",[tenant]);
+   return (service as any).prepareRecipientDeliveries(manager,tenant,{id:testOutbox,attempts:2},users);
+  });
+  expect(first).toHaveLength(2);expect(second.map((row:any)=>row.deliveryId).sort()).toEqual(first.map((row:any)=>row.deliveryId).sort());
+  const rows=await db.query(`SELECT recipient_user_id::text,actual_recipient_user_id::text,test_mode,component,attempt,status
+   FROM notification_delivery_logs WHERE tenant_id=$1 AND notification_outbox_id=$2 ORDER BY recipient_user_id`,[tenant,testOutbox]);
+  expect(rows).toHaveLength(2);expect(rows.map((row:any)=>row.recipient_user_id).sort()).toEqual([testRecipientA,testRecipientB].sort());
+  expect(rows.every((row:any)=>row.test_mode&&row.component==='text'&&row.attempt===1&&row.status==='PENDING')).toBe(true);
+ },30000);
 });
