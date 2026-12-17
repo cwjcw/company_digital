@@ -275,10 +275,10 @@
 ### FIN-004 2026-12-17 连续故障专项治理
 
 - 生产实证：n8n执行6715于08:30:00触发、08:30:27结束为error；基础订单批次`01a28167-f657-7fd2-a09e-9baf67cc7cd1`成功，金额台账批次`01a28168-4ad5-79df-9492-7040b6315fed`留在RUNNING。只读查询复现PostgreSQL 42703：每日CLI把`page_count`用于没有此列的`finance_e10_movement_runs`；对应调度CLI随后退出，未完成台账发布，正常日报因此短路。
-- 代码修复（隔离验证完成、生产部署待本轮后续更新）：两种run表独立白名单轮询SQL；基础成功批次跨进程复用；共享requestId的每日尝试预留审计及并发预算校验；CLI等待真实Application Service终态；API启动不再无差别失败所有RUNNING批次；日报结果保留业务日、最大尝试次数、成功水位及已完成标记；日常INCREMENTAL不会隐式降为FULL。
-- 验证：真实迁移PG18上的每日Shell→CLI→财务Application Services→PostgreSQL→outbox→工作流Code校验节点；连续执行两次仅一次订单/台账写入与日报入队。完整发布门禁、生产部署、当日恢复、生产Chrome验收与自然08:30运行状态以专项实施报告/进度文件的最新记录为准；不得把隔离验证描述为生产任务已恢复。
-- 投递链路补充发现：12/17数据恢复后，常驻Dispatcher调用claim接口收到PostgreSQL 23505，唯一约束为`uq_notification_delivery_recipient_attempt`。日志定位到测试路由中多个测试目的地共用一个业务接收人键，服务又按业务接收人创建多条同组件attempt=1记录，claim事务回滚并阻塞待处理队列。修复为仅在明确`testMode`时按实际测试目的地标识投递；正常业务接收人身份保持原规则。隔离PG真实表测试复核两个目的地不冲突且重领复用原投递记录。修复已验证、生产部署待后续更新；不改收件人配置、不手写消息状态。
-- 日志/详细报告：`outputs/logs/2026-12-17/finance-daily-sync-continuity-governance/`与`outputs/finance-daily-sync-investigation/2026-12-17-code-audit.md`（均为本机受限材料，不入库）。
+- 代码修复（已部署`181ebf5df7806e049970c5f1c453650d9c05cd2e`）：两种run表独立白名单轮询SQL；基础成功批次跨进程复用；共享requestId的每日尝试预留审计及并发预算校验；CLI等待真实Application Service终态；API启动不再无差别失败所有RUNNING批次；日报结果保留业务日、最大尝试次数、成功水位及已完成标记；日常INCREMENTAL不会隐式降为FULL。第二处通知claim修复仅在显式testMode使用各测试目标自身ID作投递键，避免测试路由共享businessUserId导致23505；正常业务路由键不变。
+- 验证/生产恢复：真实迁移PG18上的每日Shell→CLI→财务Application Services→PostgreSQL→outbox→工作流Code校验节点通过；同一业务日再次调用返回`alreadyCompleted=true`、复用同一订单/台账run、`enqueued=0`，未重复入账或推送。完整`pnpm verify:release`、第二次标准备份、API/Worker正式部署、管理员Chrome核验均已完成；12/18 08:30自然调度仍待发生，须观察后追加，不能把隔离验证描述成自然调度成功。
+- 投递链路补充发现并已闭环：12/17数据恢复后，常驻Dispatcher调用claim接口收到PostgreSQL 23505，唯一约束为`uq_notification_delivery_recipient_attempt`。根因是测试路由多个目标共用业务接收人键，claim事务回滚并阻塞队列。修复后生产当日摘要outbox只一条且状态SENT；正文和Excel附件组件各对2个目标SENT，errcode=0。未改收件人/规则，未手动领取或发送消息。历史队列继续由既有Dispatcher处理；最后只读快照仍有4条异常费用/分配事件PROCESSING，应按原服务继续观测。
+- 日志/详细报告：`outputs/logs/2026-12-17/finance-daily-sync-continuity-governance/`与`outputs/finance-daily-sync-investigation/2026-12-17-code-audit.md`（均为本机受限材料，不入库）。最终发布SHA、备份、组件回执、管理员登录与正式注销记录详见专项实施报告。
 
 ### FIN-004 / MSG-001 2026-10-21 每日财务Excel附件
 
