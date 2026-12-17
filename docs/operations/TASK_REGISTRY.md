@@ -272,6 +272,13 @@
 - 备份/回滚：095740两库/uploads与切换前n8n一致SQLite/两个规则的REST快照；使用各自原发布版本显式回滚，避免新旧入口并存；保留同步和通知审计，不回写覆盖数据库。
 - 运行核验：已通过受权限/checksum保护的n8n在线API完成发布/取消发布，未用CLI改库后假称内存已刷新。下一次2026-10-22 08:30；尚未观察未来首次定时触发或宣称企业微信实际送达。负责人：财务管理员/系统维护。说明见docs/finance-monthly-notifications.md。
 
+### FIN-004 2026-12-17 连续故障专项治理
+
+- 生产实证：n8n执行6715于08:30:00触发、08:30:27结束为error；基础订单批次`01a28167-f657-7fd2-a09e-9baf67cc7cd1`成功，金额台账批次`01a28168-4ad5-79df-9492-7040b6315fed`留在RUNNING。只读查询复现PostgreSQL 42703：每日CLI把`page_count`用于没有此列的`finance_e10_movement_runs`；对应调度CLI随后退出，未完成台账发布，正常日报因此短路。
+- 代码修复（隔离验证完成、生产部署待本轮后续更新）：两种run表独立白名单轮询SQL；基础成功批次跨进程复用；共享requestId的每日尝试预留审计及并发预算校验；CLI等待真实Application Service终态；API启动不再无差别失败所有RUNNING批次；日报结果保留业务日、最大尝试次数、成功水位及已完成标记；日常INCREMENTAL不会隐式降为FULL。
+- 验证：真实迁移PG18上的每日Shell→CLI→财务Application Services→PostgreSQL→outbox→工作流Code校验节点；连续执行两次仅一次订单/台账写入与日报入队。完整发布门禁、生产部署、当日恢复、生产Chrome验收与自然08:30运行状态以专项实施报告/进度文件的最新记录为准；不得把隔离验证描述为生产任务已恢复。
+- 日志/详细报告：`outputs/logs/2026-12-17/finance-daily-sync-continuity-governance/`与`outputs/finance-daily-sync-investigation/2026-12-17-code-audit.md`（均为本机受限材料，不入库）。
+
 ### FIN-004 / MSG-001 2026-10-21 每日财务Excel附件
 
 - 授权及入口：用户明确要求每天08:30给财务的当月月度数据Excel，名称`YYYY年M月接单统计-生管.xlsx`，例如`2026年10月接单统计-生管.xlsx`。复用FIN-004唯一日流程和MSG-001消费者；n8n命令、08:30上海时间、更新阶段、接收人及金额口径不变。

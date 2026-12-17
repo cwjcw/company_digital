@@ -80,10 +80,42 @@ export KDOS_DEFAULT_TENANT_CODE=KAINAN
 node -e 'const {Client}=require("pg");(async()=>{const c=new Client({host:process.env.DATABASE_HOST,port:+process.env.DATABASE_PORT,user:process.env.DATABASE_USER,password:process.env.DATABASE_PASSWORD,database:"postgres"});await c.connect();await c.query("CREATE DATABASE kdos_mps_integration");await c.query("CREATE DATABASE monthly_base_test");await c.end()})().catch(e=>{console.error(e);process.exit(1)})'
 node scripts/prepare-postgres-integration.mjs
 
-echo "Running the 22 PostgreSQL integration suites (including organization governance and abnormal expense V5.1)."
+if [[ "${KDOS_FINANCE_E2E_ONLY:-false}" == true ]]; then
+  suite_paths=(src/modules/finance/finance-orders.protocol.postgres.spec.ts src/modules/finance/finance-daily-entry.postgres.spec.ts)
+  echo "Running the two finance PostgreSQL contract/entry suites on the disposable migrated database."
+else
+  suite_paths=(
+    src/modules/master-plan-system/master-plan.demand-links.postgres.spec.ts
+    src/modules/master-plan-system/master-plan.demand-quantity.postgres.spec.ts
+    src/modules/master-plan-system/master-plan.review-application.postgres.spec.ts
+    src/modules/master-plan-system/master-plan.monthly-base.postgres.spec.ts
+    src/modules/master-plan-system/master-plan.shipping-window.postgres.spec.ts
+    src/modules/master-plan-system/master-plan.allocation-division-transfer.postgres.spec.ts
+    src/modules/master-plan-system/master-plan.dashboard-gaps.postgres.spec.ts
+    src/modules/master-plan-system/master-plan.order-progress.postgres.spec.ts
+    src/modules/supervision/supervision.task-creation.postgres.spec.ts
+    src/modules/supervision/supervision.delete.postgres.spec.ts
+    src/modules/abnormal-cost/abnormal-cost.postgres.spec.ts
+    src/modules/abnormal-responsibility/responsibility-history.postgres.spec.ts
+    src/modules/extra-logistics/abnormal-expense-foundation.postgres.spec.ts
+    src/modules/contact-sync/contact-sync.postgres.spec.ts
+    src/data-operations/order-sync/sales-delivery-sync.postgres.spec.ts
+    src/data-operations/order-sync/e10-inbound.postgres.spec.ts
+    src/modules/marketing/logistics.postgres.spec.ts
+    src/modules/rd/plm-progress.postgres.spec.ts
+    src/modules/rd/rd-allocation-bom.postgres.spec.ts
+    src/modules/rd/tplus-bom-sync.postgres.spec.ts
+    src/modules/rd/rd-bom-master-index-sync.postgres.spec.ts
+    src/modules/equipment/equipment-register-edit.postgres.spec.ts
+    src/modules/finance/finance-orders.protocol.postgres.spec.ts
+    src/modules/finance/finance-daily-entry.postgres.spec.ts
+  )
+  echo "Running the 24 PostgreSQL integration suites (including finance daily entry and real finance SQL contracts)."
+fi
 env -u DATABASE_URL \
   KDOS_POSTGRES_INTEGRATION=true \
   KDOS_SYNC_RELIABILITY_TEST_SOCKET="$ROOT/test/mps_sync_reliability/pg_socket" \
+  KDOS_FINANCE_DAILY_ENTRY_TEST_SOCKET="$abnormal_socket" \
   KDOS_MONTHLY_BASE_TEST_SOCKET="$monthly_socket" \
   KDOS_SUPERVISION_DELETE_TEST_SOCKET="$ROOT/test/supervision_delete/pg_socket" \
   ABNORMAL_V51_TEST_PG_SOCKET="$v51_socket" \
@@ -93,34 +125,13 @@ env -u DATABASE_URL \
   KDOS_LOGISTICS_LOCAL_TEST=true KDOS_LOGISTICS_LOCAL_PORT="$port" \
   PGPASSWORD=isolated-test-only \
   pnpm --filter @tracker/api exec jest --runInBand --json --outputFile="$integration_results" --runTestsByPath \
-    src/modules/master-plan-system/master-plan.demand-links.postgres.spec.ts \
-    src/modules/master-plan-system/master-plan.demand-quantity.postgres.spec.ts \
-    src/modules/master-plan-system/master-plan.review-application.postgres.spec.ts \
-    src/modules/master-plan-system/master-plan.monthly-base.postgres.spec.ts \
-    src/modules/master-plan-system/master-plan.shipping-window.postgres.spec.ts \
-    src/modules/master-plan-system/master-plan.allocation-division-transfer.postgres.spec.ts \
-    src/modules/master-plan-system/master-plan.dashboard-gaps.postgres.spec.ts \
-    src/modules/master-plan-system/master-plan.order-progress.postgres.spec.ts \
-    src/modules/supervision/supervision.task-creation.postgres.spec.ts \
-    src/modules/supervision/supervision.delete.postgres.spec.ts \
-    src/modules/abnormal-cost/abnormal-cost.postgres.spec.ts \
-    src/modules/abnormal-responsibility/responsibility-history.postgres.spec.ts \
-    src/modules/extra-logistics/abnormal-expense-foundation.postgres.spec.ts \
-    src/modules/contact-sync/contact-sync.postgres.spec.ts \
-    src/data-operations/order-sync/sales-delivery-sync.postgres.spec.ts \
-    src/data-operations/order-sync/e10-inbound.postgres.spec.ts \
-    src/modules/marketing/logistics.postgres.spec.ts \
-    src/modules/rd/plm-progress.postgres.spec.ts \
-    src/modules/rd/rd-allocation-bom.postgres.spec.ts \
-    src/modules/rd/tplus-bom-sync.postgres.spec.ts \
-    src/modules/rd/rd-bom-master-index-sync.postgres.spec.ts \
-    src/modules/equipment/equipment-register-edit.postgres.spec.ts
+    "${suite_paths[@]}"
 
 node - "$integration_results" <<'NODE'
 const fs = require('node:fs');
 const path = require('node:path');
 const report = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-const expected = [
+const allExpected = [
   'master-plan.demand-links.postgres.spec.ts', 'master-plan.demand-quantity.postgres.spec.ts',
   'master-plan.review-application.postgres.spec.ts', 'master-plan.monthly-base.postgres.spec.ts',
   'master-plan.shipping-window.postgres.spec.ts', 'master-plan.allocation-division-transfer.postgres.spec.ts',
@@ -130,7 +141,10 @@ const expected = [
   'abnormal-cost.postgres.spec.ts', 'logistics.postgres.spec.ts', 'plm-progress.postgres.spec.ts',
   'rd-allocation-bom.postgres.spec.ts', 'tplus-bom-sync.postgres.spec.ts',
   'rd-bom-master-index-sync.postgres.spec.ts', 'equipment-register-edit.postgres.spec.ts',
+  'finance-orders.protocol.postgres.spec.ts', 'finance-daily-entry.postgres.spec.ts',
 ];
+const expected = process.env.KDOS_FINANCE_E2E_ONLY === 'true'
+  ? ['finance-orders.protocol.postgres.spec.ts', 'finance-daily-entry.postgres.spec.ts'] : allExpected;
 const results = new Map(report.testResults.map(result => [path.basename(result.name), result.status]));
 for (const name of expected) console.log(`${results.get(name) === 'passed' ? 'PASS' : 'NOT PASSED'} ${name}: ${results.get(name) ?? 'not discovered'}`);
 const missing = expected.filter(name => results.get(name) !== 'passed');

@@ -11,7 +11,7 @@ const {FinanceOrdersApplicationService}=load('modules/finance/finance-orders.app
 const {FinanceMovementsApplicationService}=load('modules/finance/finance-movements.application.service');
 const {FinanceMonthlyNotificationService}=load('modules/finance/finance-monthly-notification.service');
 const {NotificationService}=load('modules/notifications/notification.service');
-const {priorFinanceDailyMovementSql,priorFinanceDailyAttemptCountSql,priorFinanceDailyBalanceSql}=load('modules/finance/finance-daily-run-reconciliation');
+ const {priorFinanceDailyMovementSql,priorFinanceDailyAttemptCountSql,priorFinanceDailyBalanceSql,reserveFinanceDailyAttemptSql,financeRunPollSql}=load('modules/finance/finance-daily-run-reconciliation');
 const policy=load('modules/finance/finance-daily-retry.policy');
 const processStartedAt=new Date();
 const requestedMode=process.argv[2]||'INCREMENTAL';
@@ -27,8 +27,14 @@ if(!Number.isInteger(maxAttempts)||maxAttempts<1||maxAttempts>4||!Number.isInteg
   WHERE g.tenant_id=$1 AND u.enabled AND (g.system_admin OR g.module_codes ? 'finance') ORDER BY g.system_admin,u.id LIMIT 1`,[tenant]);
  if(!principal)throw Object.assign(new Error('No enabled authorized finance administrator; scheduled run denied'),{code:'FINANCE_PRINCIPAL_UNAVAILABLE'});
  const baseActor={tenantId:tenant,userId:principal.id,username:'财务台账自动同步',permissions:[],isSystemAdmin:principal.system_admin,moduleAdminCodes:principal.module_codes,source:'api'};
- const orders=new FinanceOrdersApplicationService(repo,new FinanceOrderReader());
- const movements=new FinanceMovementsApplicationService(repo,new FinanceMovementReader(),orders);
+ let orderReader=new FinanceOrderReader(),movementReader=new FinanceMovementReader();
+ if(process.env.FINANCE_DAILY_TEST_READER_ADAPTER){
+  if(process.env.NODE_ENV!=='test'||process.env.FINANCE_DAILY_TEST_MODE!=='1')throw Object.assign(new Error('Test reader adapter is restricted to the isolated test mode'),{code:'FINANCE_TEST_ADAPTER_FORBIDDEN'});
+  const adapter=require(path.resolve(process.env.FINANCE_DAILY_TEST_READER_ADAPTER));
+  orderReader=adapter.createOrderReader();movementReader=adapter.createMovementReader();
+ }
+ const orders=new FinanceOrdersApplicationService(repo,orderReader);
+ const movements=new FinanceMovementsApplicationService(repo,movementReader,orders);
  const notifications=new NotificationService(ds);
  const financeNotifications=new FinanceMonthlyNotificationService(repo,notifications);
  const startedAt=new Date(),businessDate=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format(startedAt),dailyPrefix=`finance-daily-${businessDate}-`;
@@ -43,8 +49,10 @@ if(!Number.isInteger(maxAttempts)||maxAttempts<1||maxAttempts>4||!Number.isInteg
  let attempts=attemptOffset,balanceRunId=priorBalance?.id??null,movementRunId=null,lastFailure=null;
  const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
  const pollRun=async(table,id,limit=policy.FINANCE_DAILY_STAGE_TIMEOUT_SECONDS*5)=>{
+  let pollSql;try{pollSql=financeRunPollSql(table);}catch(error){throw Object.assign(error,{runId:id});}
   for(let i=0;i<limit;i++){
-   const [row]=await repo.query(`SELECT status,changed_count AS "changedCount",error_summary AS "errorSummary",source_summary AS "sourceSummary",page_count AS "pageCount",line_count AS "lineCount",started_at AS "startedAt",completed_at AS "completedAt" FROM ${table} WHERE tenant_id=$1 AND id=$2`,[tenant,id]);
+   let row;try{[row]=await repo.query(pollSql,[tenant,id]);}
+   catch(error){const wrapped=Object.assign(new Error(error.message||'Finance run poll failed'),{code:error.code||'FINANCE_RUN_POLL_FAILED',sqlState:error.code,runId:id,details:{stage:'RUN_POLL',runTable:table}});throw wrapped;}
    if(!row)throw Object.assign(new Error('Finance run record missing'),{code:'FINANCE_RUN_RECORD_MISSING'});
    if(row.status!=='RUNNING')return row;
    await wait(200);
@@ -57,25 +65,31 @@ if(!Number.isInteger(maxAttempts)||maxAttempts<1||maxAttempts>4||!Number.isInteg
   let alert={status:'FAILED',reason:'ALERT_ENQUEUE_FAILED'};try{alert=await financeNotifications.recordDailySyncFailure({...baseActor,requestId:`finance-daily-failure-${businessDate}`},failure);}catch{}
   console.log(JSON.stringify({...failure,alert}));process.exitCode=1;return;
  }
- const dailyResult=await policy.executeFinanceDailyAttempts({maxAttempts:Math.max(1,maxAttempts-attemptOffset),retryDelayMs:retryDelaySeconds*1000,mode:requestedMode,
+ const dailyResult=await policy.executeFinanceDailyAttempts({maxAttempts:Math.max(1,maxAttempts-attemptOffset),retryDelayMs:retryDelaySeconds*1000,mode:requestedMode,recoveryBalanceRunId:balanceRunId??undefined,
+  onAttemptStarting:async(attempt)=>repo.transaction(tenant,async manager=>{
+   await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[`finance-daily-attempt:${tenant}:${businessDate}`]);
+   const [stored]=await manager.query(reserveFinanceDailyAttemptSql,[tenant,`${dailyPrefix}%`]);
+   const expected=attemptOffset+attempt,observed=Number(stored?.count??0);
+   if(observed!==expected-1)throw Object.assign(new Error('Daily attempt reservation is out of sequence'),{code:'FINANCE_DAILY_ATTEMPT_RESERVATION_CONFLICT',details:{expected,observed}});
+   const {AuditLog}=load('entities');
+   await manager.save(AuditLog,{tenantId:tenant,actorId:principal.id,actorName:'财务台账自动同步',resource:'finance-daily-orchestration',recordId:`finance-daily-${businessDate}`,action:'finance.daily.attempt.started',source:'api',requestId:`finance-daily-${businessDate}-${expected}`,afterJson:{businessDate,attempt:expected,maxAttempts}});
+  }),
   refreshBalance:async(attempt,mode)=>{
-   attempts=attemptOffset+attempt;const [last]=await repo.query("SELECT id FROM finance_e10_runs WHERE tenant_id=$1 AND status='SUCCESS' ORDER BY completed_at DESC LIMIT 1",[tenant]);
-   const balanceMode=mode==='FULL'?'FULL':last?'INCREMENTAL':'FULL',requestId=`finance-daily-${businessDate}-${attemptOffset+attempt}`;
-   const run=await orders.refresh({...baseActor,requestId},{mode:balanceMode});balanceRunId=run.id;
-   const result=await pollRun('finance_e10_runs',balanceRunId);
-   return result.status==='SUCCESS'?{id:balanceRunId,status:'SUCCESS'}:{id:balanceRunId,status:'FAILED',details:policy.parseFinanceFailureSummary(result.errorSummary)};
+   attempts=attemptOffset+attempt;
+   const balanceMode=mode==='FULL'?'FULL':'INCREMENTAL',requestId=`finance-daily-${businessDate}-${attemptOffset+attempt}`;
+   const result=await orders.refreshForDaily({...baseActor,requestId},{mode:balanceMode});balanceRunId=result.id;
+   return result.status==='SUCCESS'?{id:balanceRunId,status:'SUCCESS'}:{id:balanceRunId,status:'FAILED',details:policy.parseFinanceFailureSummary(result.errorSummary)??{code:'FINANCE_BALANCE_REFRESH_FAILED',retryable:false,runId:balanceRunId}};
   },
   refreshLedger:async(balanceId,attempt,mode)=>{
    attempts=attemptOffset+attempt;const requestId=`finance-daily-${businessDate}-${attemptOffset+attempt}`;
-   const run=await movements.refreshAfterSuccessfulBalance({...baseActor,requestId},balanceId,mode);movementRunId=run.id;
-   const result=await pollRun('finance_e10_movement_runs',movementRunId);
-   return result.status==='SUCCESS'?{id:movementRunId,status:'SUCCESS'}:{id:movementRunId,status:'FAILED',details:policy.parseFinanceFailureSummary(result.errorSummary)};
+   const result=await movements.refreshAfterSuccessfulBalanceAndWait({...baseActor,requestId},balanceId,mode);movementRunId=result.id;
+   return result.status==='SUCCESS'?{id:movementRunId,status:'SUCCESS'}:{id:movementRunId,status:'FAILED',details:policy.parseFinanceFailureSummary(result.errorSummary)??{code:'FINANCE_MOVEMENT_REFRESH_FAILED',retryable:false,runId:movementRunId}};
   },
   onFailure:async(failure,attempt,finalAttempt)=>{
    attempts=attemptOffset+attempt;const table=failure.stage==='BALANCE_REFRESH'?'finance_e10_runs':'finance_e10_movement_runs';
-   const row=failure.runId?await pollRun(table,failure.runId):undefined;
+   let row, pollError;try{row=failure.runId?await pollRun(table,failure.runId):undefined;}catch(error){pollError={code:error.code??'FINANCE_RUN_POLL_FAILED',sqlState:error.sqlState??error.code,message:String(error.message??'').slice(0,300),runId:failure.runId,status:'UNKNOWN'};}
    const original=failure.details??{};
-   const details={...original,stage:failure.stage,dailyAttempt:attempt,maxAttempts,retryDelaySeconds,finalAttempt};
+   const details={...original,...(pollError?{pollError,status:'UNKNOWN'}:{}),stage:failure.stage,dailyAttempt:attemptOffset+attempt,maxAttempts,retryDelaySeconds,finalAttempt};
    if(row&&failure.runId){
     if(table==='finance_e10_runs'){
      // Keep the varchar(500) summary valid JSON; richer bounded run metadata lives
@@ -87,7 +101,7 @@ if(!Number.isInteger(maxAttempts)||maxAttempts<1||maxAttempts>4||!Number.isInteg
     }else await repo.query(`UPDATE ${table} SET error_summary=$3,source_summary=COALESCE(source_summary,'{}'::jsonb)||$4::jsonb WHERE tenant_id=$1 AND id=$2`,
       [tenant,failure.runId,JSON.stringify(details),JSON.stringify({dailyAttempt:attemptOffset+attempt,maxAttempts,retryDelaySeconds,finalAttempt,stage:failure.stage})]);
    }
-   lastFailure={...failure,details,row,code:details.code??'FINANCE_STAGE_FAILED',watermarkAdvanced:details.watermarkAdvanced===true};
+   lastFailure={...failure,details,row,code:pollError?.code??details.code??'FINANCE_STAGE_FAILED',watermarkAdvanced:details.watermarkAdvanced===true};
   },
   wait
  });

@@ -56,6 +56,8 @@ See `ARCHITECTURE.md`, `SECURITY.md`, `docs/runbook.md`, and `docs/integration-g
 - 新建任务默认一个权威的自动调度入口；新建或确有必要迁移前检查生产 systemd（含 user）、cron、n8n 及应用内调度。**用户已确认现有任务不按业务重复任务处理，现有运行任务均维持原状，不强制迁移、不擅自停用或合并；即使不同调度器共享代码，也应在台账客观记录但不得自动整改。**不得仅凭仓库存在 unit 或脚本推断它已启用。
 - 增改停任务时同步更新任务台账；仅有代码或 README 更改不等于生产迁移。必须提供执行证明、幂等/防并发、失败告警、补偿和回滚，并保护凭据及既有数据。
 
+- 涉及同一重要定时任务连续生产故障、自动恢复预算、异步运行生命周期、真实入口端到端验收或调度SQL契约时，必须同时读取 `.agents/skills/scheduled-task-reliability/SKILL.md`。该Skill补充 `kdos-task-orchestration` 的生产排障与验收要求，不自动授权改动其他已运行任务。
+
 ## KDOS 业务表格删除标准
 
 - 新增、修改或补齐**业务可维护表格**的删除入口、接口、权限或批量删除时，先阅读 `.agents/skills/table-delete-standard/SKILL.md` 并执行其检查清单。

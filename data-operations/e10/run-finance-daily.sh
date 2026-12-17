@@ -13,7 +13,7 @@ import json, sys
 try:
     result = json.loads([line for line in sys.stdin.read().splitlines() if line.strip()][-1])
     if result.get("status") != "SUCCESS": raise ValueError("unsuccessful task")
-    allowed=("id","status","rawOrderRunId","movementRunId","attempts","maxAttempts","retryDelaySeconds","changedCount","enqueued","skipped","completedAt","lastSuccessfulSyncAt")
+    allowed=("id","taskName","businessDate","status","alreadyCompleted","rawOrderRunId","movementRunId","attempts","maxAttempts","retryDelaySeconds","changedCount","enqueued","skipped","completedAt","lastSuccessfulSyncAt")
     print(json.dumps({key: result.get(key) for key in allowed if key in result}))
 except (ValueError, IndexError, AttributeError):
     sys.exit("Finance daily stage did not return SUCCESS; inspect the task run history")
@@ -60,9 +60,11 @@ fi
 python3 - "$update_result" "$summary_result" <<'PY'
 import datetime, json, sys
 update, summary = map(json.loads, sys.argv[1:])
-print(json.dumps({"status": "SUCCESS", "updateRunId": update.get("movementRunId",update.get("id")),
+print(json.dumps({"status": "SUCCESS", "taskName":update.get("taskName"),"businessDate":update.get("businessDate"),
+                  "updateRunId": update.get("movementRunId",update.get("id")),"alreadyCompleted":update.get("alreadyCompleted",False),
                   "rawOrderRunId":update.get("rawOrderRunId"),"movementRunId":update.get("movementRunId"),
                   "attempts":update.get("attempts"),"changedCount": update.get("changedCount",0), "enqueued": summary.get("enqueued") or 0,
+                  "maxAttempts":update.get("maxAttempts"),"retryDelaySeconds":update.get("retryDelaySeconds"),"lastSuccessfulSyncAt":update.get("lastSuccessfulSyncAt"),
                   "skipped": summary.get("skipped"),
                   "completedAt": datetime.datetime.now(datetime.timezone.utc).isoformat()}))
 PY

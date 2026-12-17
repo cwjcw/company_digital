@@ -1,4 +1,4 @@
-import { BadRequestException,ConflictException,ForbiddenException,Injectable,OnModuleInit } from '@nestjs/common';
+import { BadRequestException,ConflictException,ForbiddenException,Injectable } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { FinanceMovementReader } from '../../integrations/e10/finance-movement.reader';
 import { E10ReadError } from '../../integrations/e10/e10-read-error';
@@ -11,9 +11,8 @@ const canonical=(v:any):any=>Array.isArray(v)?v.map(canonical):v&&typeof v==='ob
 const hash=(v:unknown)=>createHash('sha256').update(JSON.stringify(canonical(v))).digest('hex');
 const guid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 @Injectable()
-export class FinanceMovementsApplicationService implements OnModuleInit {
+export class FinanceMovementsApplicationService {
  constructor(private readonly repository:FinanceRepository,private readonly reader:FinanceMovementReader,private readonly orders:FinanceOrdersApplicationService){}
- async onModuleInit(){await this.repository.transaction(process.env.KDOS_DEFAULT_TENANT_CODE??'KAINAN',m=>m.query("UPDATE finance_e10_movement_runs SET status='FAILED',completed_at=now(),error_summary='服务重启中断，请重新读取；已发布台账保留' WHERE tenant_id=$1::varchar AND status='RUNNING'",[process.env.KDOS_DEFAULT_TENANT_CODE??'KAINAN']));}
  async refresh(a:FinanceActor,input:Record<string,unknown>={}){
   if(!financeAdmin(a)||!a.userId)throw new ForbiddenException('台账读取需要财务模块管理员权限');
   if(Object.keys(input).some(k=>k!=='mode')||input.mode&&!['FULL','INCREMENTAL'].includes(String(input.mode)))throw new BadRequestException('台账读取模式无效');
@@ -27,19 +26,33 @@ export class FinanceMovementsApplicationService implements OnModuleInit {
   if(balance?.status!=='SUCCESS')throw new ConflictException('金额台账要求已成功的基础订单批次');
   return this.start(a,mode,balanceRunId);
  }
- private async start(a:FinanceActor,requestedMode:string,balanceRunId?:string){
+ /** Await the actual finance write before the CLI releases its datasource. */
+ async refreshAfterSuccessfulBalanceAndWait(a:FinanceActor,balanceRunId:string,mode='INCREMENTAL'){
+  if(!financeAdmin(a)||!a.userId)throw new ForbiddenException('台账读取需要财务模块管理员权限');
+  if(!['FULL','INCREMENTAL'].includes(mode))throw new BadRequestException('台账读取模式无效');
+  const [balance]=await this.repository.query("SELECT status FROM finance_e10_runs WHERE tenant_id=$1 AND id=$2",[a.tenantId,balanceRunId]);
+  if(balance?.status!=='SUCCESS')throw new ConflictException('金额台账要求已成功的基础订单批次');
+  return this.start(a,mode,balanceRunId,true);
+ }
+ private async start(a:FinanceActor,requestedMode:string,balanceRunId?:string,waitForCompletion=false){
   const run=await this.repository.transaction(a.tenantId,async m=>{
    await m.query('SELECT pg_advisory_xact_lock(hashtextextended($1::varchar,0))',[`finance-movements:${a.tenantId}`]);
    await m.query("UPDATE finance_e10_movement_runs SET status='FAILED',completed_at=now(),error_summary='读取超时，可安全重试' WHERE tenant_id=$1::varchar AND status='RUNNING' AND started_at<now()-interval '25 minutes'",[a.tenantId]);
    if((await m.query("SELECT id FROM finance_e10_movement_runs WHERE tenant_id=$1::varchar AND status='RUNNING'",[a.tenantId])).length)throw new ConflictException('变更台账正在读取');
    const [last]=await m.query("SELECT source_summary FROM finance_e10_movement_runs WHERE tenant_id=$1::varchar AND status='SUCCESS' ORDER BY completed_at DESC LIMIT 1",[a.tenantId]);
-   const mode=last&&requestedMode!=='FULL'?'INCREMENTAL':'FULL';
+   if(!last&&requestedMode!=='FULL')throw new ConflictException('金额台账尚未初始化；需要通过明确授权的初始化命令全量读取');
+   const mode=requestedMode==='FULL'?'FULL':'INCREMENTAL';
    const requestMatch=String(a.requestId??'').match(/^(finance-daily-\d{4}-\d{2}-\d{2})-(\d+)$/);
    const runSummary=balanceRunId?JSON.stringify({balanceRunId,...(requestMatch?{dailyRunId:requestMatch[1],dailyAttempt:Number(requestMatch[2])}:{})}):null;
    const [r]=await m.query("INSERT INTO finance_e10_movement_runs(tenant_id,actor_id,status,mode,source_summary) VALUES($1::varchar,$2,'RUNNING',$3,$4::jsonb) RETURNING id",[a.tenantId,a.userId,mode,runSummary]);
    await m.save(AuditLog,{tenantId:a.tenantId,actorId:a.userId,actorName:a.username,resource:'finance-e10-changes',recordId:r.id,action:'finance.movements.started',source:a.source??'web',requestId:a.requestId,afterJson:{mode}});
    return {id:r.id,mode,since:mode==='INCREMENTAL'?last.source_summary.observedAt:undefined,balanceRunId};
   });
+  if(waitForCompletion){
+   try{await this.execute(a,run);}catch(error){throw Object.assign(error instanceof Error?error:new Error('Finance movement run failed'),{runId:run.id,stage:'MOVEMENT_REFRESH'});}
+   const [result]=await this.repository.query('SELECT id,status,changed_count AS "changedCount",error_summary AS "errorSummary",source_summary AS "sourceSummary",started_at AS "startedAt",completed_at AS "completedAt" FROM finance_e10_movement_runs WHERE tenant_id=$1 AND id=$2',[a.tenantId,run.id]);
+   return result;
+  }
   void this.execute(a,run).catch(()=>undefined);return {id:run.id,status:'RUNNING'};
  }
  private async execute(a:FinanceActor,run:{id:string;mode:string;since?:string;balanceRunId?:string}){

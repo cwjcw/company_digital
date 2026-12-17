@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, OnModuleInit } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
 import DecimalBase from 'decimal.js';
 const Decimal=DecimalBase.clone({precision:40});
 import { financeOrderSourceFields, financeOrderMinimumDate } from '@kdos/contracts';
@@ -47,14 +47,22 @@ export function validatePresencePage(rows:unknown):Record<string,any>[] {
  });
 }
 @Injectable()
-export class FinanceOrdersApplicationService implements OnModuleInit {
+export class FinanceOrdersApplicationService {
  constructor(private readonly repository:FinanceRepository,private readonly reader:FinanceOrderReader){}
- async onModuleInit(){
-  // A process restart cannot silently leave an apparently running manual refresh.
-  const tenant=process.env.KDOS_DEFAULT_TENANT_CODE??'KAINAN';
-  await this.repository.transaction(tenant,m=>m.query("UPDATE finance_e10_runs SET status='FAILED',completed_at=now(),error_summary='服务重启中断；可重新刷新，已发布数据保留' WHERE tenant_id=$1 AND status='RUNNING'",[tenant]));
- }
  async refresh(actor:FinanceActor,input:Record<string,unknown>={}){
+  const run=await this.createRun(actor,input);
+  // Explicit user command only; no timer, scheduler, or worker polling is introduced.
+  void this.execute(run.id,actor,run.options,run.pageNo).catch(()=>undefined);
+  return {id:run.id,status:'RUNNING'};
+ }
+ /** Awaitable application entry used by the daily orchestrator so it owns the full run lifecycle. */
+ async refreshForDaily(actor:FinanceActor,input:Record<string,unknown>={}){
+  const run=await this.createRun(actor,input);
+  try{await this.execute(run.id,actor,run.options,run.pageNo);}catch(error){throw Object.assign(error instanceof Error?error:new Error('Finance order run failed'),{runId:run.id,stage:'BALANCE_REFRESH'});}
+  const [result]=await this.repository.query('SELECT id,status,changed_count AS "changedCount",error_summary AS "errorSummary",source_summary AS "sourceSummary",page_count AS "pageCount",line_count AS "lineCount",started_at AS "startedAt",completed_at AS "completedAt" FROM finance_e10_runs WHERE tenant_id=$1 AND id=$2',[actor.tenantId,run.id]);
+  return result;
+ }
+ private async createRun(actor:FinanceActor,input:Record<string,unknown>){
   if(Object.keys(input).some(k=>!["mode","resumeId"].includes(k))||input.mode&&!['FULL','INCREMENTAL'].includes(String(input.mode)))throw new BadRequestException("刷新模式无效");
   orderAuthorize(actor,'finance-e10-lines','update');orderAuthorize(actor,'finance-e10-lines');
   // Refresh changes a shared read model: partial scopes or hidden source fields cannot submit it.
@@ -84,9 +92,7 @@ export class FinanceOrdersApplicationService implements OnModuleInit {
    Object.assign(r,{options,pageNo:0});
    await m.save(AuditLog,{tenantId:actor.tenantId,actorId:actor.userId,actorName:actor.username,resource:'finance-e10-lines',recordId:r.id,action:'finance.e10.refresh.started',requestId:actor.requestId,source:actor.source??'web',afterJson:{minimumOrderDate:financeOrderMinimumDate}});return r;
   });
-  // Explicit user command only; no timer, scheduler, or worker polling is introduced.
-  void this.execute(run.id,actor,run.options,run.pageNo).catch(()=>undefined);
-  return {id:run.id,status:'RUNNING'};
+  return run;
  }
  private async execute(id:string,actor:FinanceActor,options?:Record<string,unknown>,startPage=0){
   let source:Record<string,any>|undefined;let complete=false;let verified=false;let presencePageNo=0;let presenceStartPages=0;let presenceEndStarted=false;let pageNo=startPage;let stage='EXTRACT';

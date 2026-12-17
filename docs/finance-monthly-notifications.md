@@ -12,6 +12,14 @@ FIN-004仍复用原n8n `KDOSFinanceMonthlySummaryV1` 每日08:30上海时间入�
 
 Reader一致性仍受E10实际隔离能力限制：生产E10禁用SNAPSHOT，仅启用READ_COMMITTED_SNAPSHOT，故多SQL语句没有共享事务快照。本修复在独立coverage之外增加两侧全量来源身份和修改时间检查，并严格拒绝无法勾稽的批次；这降低时间窗内源变化导致的错误发布风险，但不能保证检测更新时间不变的短暂写入/回滚。不得把RCSI称为跨语句快照，也不得通过修改ERP数据库设置或增加长时间锁规避此限制。
 
+## 连续故障专项治理（2026-12-17）
+
+每日CLI通过FIN-004当前工作流入口调用财务Application Service的可等待命令，等待基础订单及金额台账各自落定终态后才释放连接；HTTP手工入口仍保留原异步响应。运行状态查询分别使用 `finance_e10_runs` 与 `finance_e10_movement_runs` 的真实字段契约。同步失败、轮询失败或提交状态不明分别保留运行ID和错误码；未知提交状态不得推断为业务未发布。
+
+每个每日尝试在阶段启动前，使用租户+北京时间业务日事务锁写入 `finance.daily.attempt.started` 审计。重启恢复时以该预留及订单/台账阶段启动审计的共享requestId去重计数；业务尝试最多4次、间隔300秒。基础订单只有属于本业务日且已成功发布的批次可复用。普通API进程启动不再把其他进程的RUNNING财务批次批量改为失败；明确的运行入口仍仅对超过Reader时限的遗留运行执行受控超时回收。
+
+每日自动INCREMENTAL入口不会把缺少水位或首次台账初始化自动改成FULL。初始化全量必须通过明确授权的初始化命令。隔离端到端测试调用真实 `run-finance-daily.sh`、每日CLI、财务Application Service、PostgreSQL及工作流结果校验节点；仅E10 Reader使用合成只读流，消息验收止于事务outbox，不调用真实企业微信。真实生产自然调度的验收仍以任务台账及本轮实施报告中的线上执行证据为准。
+
 `FinanceE10LiveOrderDuplicates1722920100000` 仅重建 `finance_e10_orders_all` 派生视图。按 tenant/source_database/source_order_id 聚合后，只有 `missing_lines < line_count` 的来源订单组参与同号重复判断。完全来源缺失的历史组继续保留，且仍因来源缺失不能进入月度。两个尚有有效品项的同号来源组仍需复核；其余冲突、序号、审核、材料单、异常及指定结束校验保持。依赖该视图的月度、统计大屏、排名、发生额和Excel采用同一判定，无需重新同步。
 
 消息中心事件为 `finance.monthly.daily_summary`，资源 `finance-e10-monthly`，归属财务中心。系统管理员和财务模块管理员可配置；其他模块管理员不能管理此财务规则。事件和规则的模块显示、模块筛选从正式资源/事件注册表获得。

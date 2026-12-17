@@ -35,6 +35,18 @@ describe('finance daily retry policy',()=>{
   const result=await executeFinanceDailyAttempts({maxAttempts:4,retryDelayMs:300000,mode:'INCREMENTAL',refreshBalance:balance,refreshLedger:ledger,onFailure:jest.fn(),wait:jest.fn()});
   expect(result).toMatchObject({status:'SUCCESS',attempts:2,balanceRunId:'balance-1',movementRunId:'ledger-2'});expect(balance).toHaveBeenCalledTimes(1);expect(ledger).toHaveBeenCalledTimes(2);expect(ledger).toHaveBeenNthCalledWith(2,'balance-1',2,'INCREMENTAL');
  });
+ it('reuses a durably recovered successful balance batch after process restart',async()=>{
+  const balance=jest.fn(),ledger=jest.fn().mockResolvedValue({id:'ledger-recovered',status:'SUCCESS'});
+  const result=await executeFinanceDailyAttempts({maxAttempts:3,retryDelayMs:300000,mode:'INCREMENTAL',recoveryBalanceRunId:'balance-recovered',refreshBalance:balance,refreshLedger:ledger,onFailure:jest.fn(),wait:jest.fn()});
+  expect(result).toMatchObject({status:'SUCCESS',balanceRunId:'balance-recovered',movementRunId:'ledger-recovered'});
+  expect(balance).not.toHaveBeenCalled();expect(ledger).toHaveBeenCalledWith('balance-recovered',1,'INCREMENTAL');
+ });
+ it('preserves the underlying poll error code, run ID and SQLSTATE',async()=>{
+  const failure=jest.fn(),error=Object.assign(new Error('poll query failed'),{code:'42703',sqlState:'42703',runId:'movement-1'});
+  const result=await executeFinanceDailyAttempts({maxAttempts:4,retryDelayMs:300000,mode:'INCREMENTAL',recoveryBalanceRunId:'balance-1',refreshBalance:jest.fn(),refreshLedger:jest.fn().mockRejectedValue(error),onFailure:failure,wait:jest.fn()});
+  expect(result).toMatchObject({status:'FAILED',movementRunId:'movement-1',failure:{runId:'movement-1',details:{code:'42703',sqlState:'42703',publishedBalance:true}}});
+  expect(failure).toHaveBeenCalledWith(expect.objectContaining({runId:'movement-1',details:expect.objectContaining({code:'42703',sqlState:'42703'})}),1,true);
+ });
  it('stops on deterministic errors and caps recoverable failures at four daily attempts',async()=>{
   const nonrecoverable=await executeFinanceDailyAttempts({maxAttempts:4,retryDelayMs:300000,mode:'INCREMENTAL',refreshBalance:jest.fn().mockResolvedValue({id:'bad',status:'FAILED',details:{code:'E10_READ_FAILED',retryable:false}}),refreshLedger:jest.fn(),onFailure:jest.fn(),wait:jest.fn()});
   expect(nonrecoverable).toMatchObject({status:'FAILED',attempts:1});
