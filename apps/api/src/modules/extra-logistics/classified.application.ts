@@ -100,8 +100,10 @@ export class ClassifiedApplication {
   }
   async issue(m:Manager,actor:Actor,root:Row,input:Row){
     let testOwner:string|null=null;
-    if(!input.assignee&&root.test_batch_id){const [batch]=await m.query("SELECT created_by FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND id=$2::uuid",[actor.tenantId,root.test_batch_id]);testOwner=batch?.created_by??null;}
-    const testAssigned=!input.assignee&&Boolean(root.test_batch_id)&&Boolean(testOwner||actor.abnormalExpenseTestMode);
+    // An unstaffed FINAL is an unallocated amount, never an approval assignment.
+    const simulateMissingApprover=!input.assignee&&input.kind!=='FINAL'&&Boolean(root.test_batch_id);
+    if(simulateMissingApprover){const [batch]=await m.query("SELECT created_by FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND id=$2::uuid",[actor.tenantId,root.test_batch_id]);testOwner=batch?.created_by??null;}
+    const testAssigned=simulateMissingApprover&&Boolean(testOwner||actor.abnormalExpenseTestMode);
     const recipient=input.assignee??(testAssigned?testOwner??actor.userId:null);
     const [priorDelivery]=input.kind==='FINAL'&&recipient?await m.query(`SELECT
       CASE WHEN $5::uuid IS NOT NULL THEN COALESCE(test_delivered_at,delivered_at) ELSE delivered_at END delivered_at,
@@ -300,7 +302,11 @@ export class ClassifiedApplication {
         :null;
       const testAct=Boolean(activeTestBatch);
       if(root.test_batch_id&&actor.abnormalExpenseTestMode&&!testAct)throw new ConflictException('该测试批次已关闭，不能继续操作');
-      if(task.assignee_id!==actor.userId&&!testAct)throw new ForbiddenException('仅当前任务接收人可操作');
+      if(root.test_batch_id&&!testAct)throw new ForbiddenException('仅开放批次的测试操作员可操作');
+      // CONFIG has no assignee. Only an administrator may resolve it, never sign on its behalf.
+      const resolveMissing=!root.test_batch_id&&task.status==='CONFIG'&&task.assignee_id==null
+        &&body.action==='ASSIGN'&&expenseAdmin(actor)&&!!actor.userId;
+      if(task.assignee_id!==actor.userId&&!testAct&&!resolveMissing)throw new ForbiddenException('仅当前任务接收人可操作');
       taskAccess(actor);taskAccess(actor,true);
       if(testAct&&task.kind==='FINAL'){task.delivered_at=task.test_delivered_at;task.deadline=task.test_deadline;}
       if(task.status==='CONFIG'&&body.action==='ASSIGN'&&testAct){
@@ -309,7 +315,7 @@ export class ClassifiedApplication {
         await this.notify(m,actor,root,next);
         return {id};
       }
-      if(task.status==='CONFIG'&&body.action==='ASSIGN'&&expenseAdmin(actor)){
+      if(resolveMissing){
         only(data,[]);
         const binding=await configured(m,tenant,task.payload.role);
         const unit=task.kind==='DEPARTMENT'?binding?.department_id:task.unit_id;

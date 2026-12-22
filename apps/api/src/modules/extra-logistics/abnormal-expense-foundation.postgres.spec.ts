@@ -1070,7 +1070,16 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
   it('retries a failed legacy recovery notice after later successful runs and does not repeat it',async()=>{
     await withScheduled(async({scheduled,notifications})=>{
       await scheduled.run(tenant,'DUE','92000');
-      const [legacyRun]=await db.query("INSERT INTO audit_logs(tenant_id,resource,record_id,action,after_json,request_id,source,created_at) VALUES($1,'extra-logistics-runtime',$2,'extra_logistics.timeout_failed',$3::jsonb,'legacy-timeout-test','api',clock_timestamp()-interval '1 millisecond') RETURNING record_id",[tenant,randomUUID(),JSON.stringify({runId:'legacy-runtime-run',failedAt:new Date().toISOString(),errorCode:'EXTRA_LOGISTICS_TIMEOUT_FAILED'})]);
+      const [legacyRun]=await db.query("INSERT INTO audit_logs(tenant_id,resource,record_id,action,after_json,request_id,source,created_at) VALUES($1,'extra-logistics-runtime',$2,'extra_logistics.timeout_failed',$3::jsonb,'legacy-timeout-test','api',clock_timestamp()-interval '1 millisecond') RETURNING record_id,created_at",[tenant,randomUUID(),JSON.stringify({runId:'legacy-runtime-run',failedAt:new Date().toISOString(),errorCode:'EXTRA_LOGISTICS_TIMEOUT_FAILED'})]);
+      // The command compares a JS millisecond timestamp to a PostgreSQL timestamp with a strict <.
+      // Establish that the synthetic incident precedes the run on both clocks.
+      const afterStoredTime=async(stamp:Date)=>{
+        const delta=Date.now()-stamp.getTime();
+        console.info('fixture app clock minus PG timestamp ms',delta);
+        if(delta<=1)await new Promise(resolve=>setTimeout(resolve,2-delta));
+        expect(Date.now()).toBeGreaterThan(stamp.getTime());
+      };
+      await afterStoredTime(legacyRun.created_at);
       const enqueue=jest.spyOn(notifications,'enqueueEvent').mockRejectedValueOnce(Error('synthetic recovery outbox failure')).mockResolvedValue(undefined as never);
       try{
         await expect(scheduled.run(tenant,'DUE','92001')).resolves.toMatchObject({expired:0});
@@ -1079,8 +1088,9 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
         await expect(scheduled.run(tenant,'DUE','92002')).resolves.toMatchObject({expired:0});
         expect(enqueue).toHaveBeenCalledTimes(2);
         expect(enqueue.mock.calls[1]?.[1]?.eventType).toBe('abnormal.expense.runtime_recovered');
-        const [recovered]=await db.query("SELECT after_json FROM audit_logs WHERE record_id=$1 AND action='extra_logistics.incident_recovered' AND after_json->>'recoveryExecutionId'='92002'",[legacyRun.record_id]);
+        const [recovered]=await db.query("SELECT after_json,created_at FROM audit_logs WHERE record_id=$1 AND action='extra_logistics.incident_recovered' AND after_json->>'recoveryExecutionId'='92002'",[legacyRun.record_id]);
         expect(recovered.after_json).toMatchObject({rootCause:'LEGACY_UNCLASSIFIED_TIMEOUT_FAILURE',failureCount:1});
+        await afterStoredTime(recovered.created_at);
         await expect(scheduled.run(tenant,'DUE','92003')).resolves.toMatchObject({expired:0});
         expect(enqueue).toHaveBeenCalledTimes(2);
       }finally{enqueue.mockRestore();}
@@ -1488,4 +1498,88 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     });
   });
 
+  it('V6.2 diagnostic - resolve a missing configuration after setup',async()=>{
+    const {primary,secondary}=logisticsSetup;
+    const service=new ClassifiedApplication(app,logistics,new ExtraLogisticsSalesQuery(),new NotificationService(db));
+    const view=new ClassifiedQuery(service);
+    const [c]=await db.query("SELECT id FROM abnormal_expense_categories WHERE tenant_id=$1 AND sub_category='品质原因' AND is_enabled AND deleted_at IS NULL",[tenant]);
+    await db.query("UPDATE users SET department_paths=$2::jsonb WHERE id=$1",[user,JSON.stringify([['合成公司','合成一级部门','合成二级部门']])]);
+    await db.query('UPDATE organization_units SET approval_user_id=NULL WHERE id=$1',[primary]);
+    const a=await service.submit({departmentId:secondary,receivingId:primary,occurrenceId:primary,discoveredOn:'2026-12-12',loss:'5000.00',quantity:0,reason:'配置恢复验证',customer_code:'@NEW_CUSTOMER',order_number:'@VIRTUAL_ORDER',item_codes:['@VIRTUAL_ITEM'],categories:[{id:c.id,ratio:'100'}]},randomUUID(),actor);
+    const t=(await view.detail(a.id,actor)).tasks[0];
+    const missing={taskId:t.id,expectedVersion:t.version,action:'ASSIGN',data:{}};
+    await expect(service.act(a.id,missing,randomUUID(),actor)).rejects.toMatchObject({status:409});
+    await db.query('UPDATE organization_units SET approval_user_id=$2 WHERE id=$1',[primary,user]);
+    expect(t.status).toBe('CONFIG');expect(t.action).toBe('ASSIGN');
+    const command=missing;
+    await expect(service.act(a.id,command,randomUUID(),{...actor,isSystemAdmin:false,permissions:[]})).rejects.toMatchObject({status:403});
+    await service.act(a.id,command,randomUUID(),actor);
+    const next=(await view.detail(a.id,actor)).tasks[0];
+    expect(next.status).toBe('PENDING');expect(next.assignee_id).toBe(user);
+    await expect(service.act(a.id,command,randomUUID(),actor)).rejects.toMatchObject({status:409});
+  });
+  it('V6.2 test batch - one named person plus vacant posts, dual receipt, five days, 5000 exactly',async()=>{
+    const {primary,secondary}=logisticsSetup,operator={...actor,abnormalExpenseTestMode:true};
+    const notices=new NotificationService(db),service=new ClassifiedApplication(app,logistics,new ExtraLogisticsSalesQuery(),notices);
+    const view=new ClassifiedQuery(service);
+    const testIds=[randomUUID(),randomUUID()];
+    for(const [i,id] of testIds.entries())await db.query("INSERT INTO users(id,tenant_id,username,display_name,wechat_user_id,enabled) VALUES($1,$2,$3,$4,$5,true)",[id,tenant,'simulated_'+i,['刘丽秋','崔玮杰'][i],'LOCAL_ONLY_'+i]);
+    process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED='true';process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS=testIds.join(',');
+    try{
+    const {batch}=await service.openTestBatch(operator);
+    const [c]=await db.query("SELECT id FROM abnormal_expense_categories WHERE tenant_id=$1 AND sub_category='品质原因' AND is_enabled AND deleted_at IS NULL",[tenant]);
+    const [rule]=await db.query("SELECT id FROM abnormal_department_responsibility_rules WHERE tenant_id=$1 AND rule_code='QUALITY_PROCESS_01'",[tenant]);
+    const a=await service.submit({departmentId:secondary,receivingId:primary,occurrenceId:primary,discoveredOn:'2026-12-12',loss:'5000.00',quantity:0,reason:'空岗验证',customer_code:'@NEW_CUSTOMER',order_number:'@VIRTUAL_ORDER',item_codes:['@VIRTUAL_ITEM'],categories:[{id:c.id,ratio:'100'}]},randomUUID(),operator);
+    const detail=()=>view.detail(a.id,operator);
+    const wb=new ExcelJS.Workbook();await wb.xlsx.load(await view.export(operator));
+    const rows=wb.worksheets[0]!.getSheetValues().filter(Array.isArray) as unknown[][];
+    expect(rows[0]![8]).toBe('测试批次');
+    expect(rows.find(r=>r[1]===a.number)?.[8]).toBe(batch.batch_code);
+    expect(rows.some(r=>r[8]==='正式')).toBe(true);
+    const formal=new ExcelJS.Workbook();await formal.xlsx.load(await view.export(actor));
+    expect(formal.worksheets[0]!.columnCount).toBe(7);
+    expect(formal.worksheets[0]!.getSheetValues().flat()).not.toContain(a.number);
+    const act=async(action:string,data:ExpenseRow)=>{const t=(await detail()).tasks.find((t:ExpenseRow)=>t.action===action)!;await service.act(a.id,{action,taskId:t.id,expectedVersion:t.version,data},randomUUID(),operator);};
+    await act('DEPARTMENT',{ruleId:rule.id,shares:[{role:'PRODUCTION',unitId:primary,ratio:'100'}]});
+    await act('PERSONAL',{people:{DIRECT:[testIds[0]]},confirmed:true});
+    let round=0;
+    const ai=new ClassifiedAiJobs(db,new ClassifiedAiQuery(new ResponsibilityHistoryQuery(db),service),service,{
+      complete:async(_alias:string,_system:string,evidence:ExpenseRow)=>({content:round++===0?{review:true,reason:'需补充验证'}:{
+        nature:'B',review:false,skill:'YES',special:'NONE',sop:'合成规则',basis:'合成操作偏差',facts:'合成事实',unknown:'无',history:'未知',skillReason:'合成培训',evidence:['APPLICATION'],
+        posts:evidence.posts.map((post:ExpenseRow)=>({id:post.id,ratio:post.ratio}))
+      }})
+    } as never);
+    const run=()=>withScheduled(async()=>{expect(await ai.process(tenant,async()=>aiReadActor(actor))).toBe(true);});
+    await run();await act('REASSESS',{confirmed:true,opinion:'隔离合成首件报告'});await run();
+    const final=(await detail()).tasks.filter((t:ExpenseRow)=>t.kind==='FINAL');
+    expect(final).toHaveLength(4);
+    expect(final.filter((f:ExpenseRow)=>!f.assignee_id)).toHaveLength(3);
+    const worker='isolated-check';
+    const ids=(await db.query("SELECT id FROM notification_outbox WHERE payload->>'expenseId'=$1 AND payload->>'kind'='ASSIGNED' AND (payload->>'taskId')::uuid=ANY($2::uuid[])",[a.id,final.map((f:ExpenseRow)=>f.id)])).map((x:ExpenseRow)=>x.id);
+    const claims=(await notices.claimForDispatcher(tenant,worker,100)).filter(c=>ids.includes(c.notificationId));
+    expect(claims.length).toBe(ids.length);expect(claims.length).toBeGreaterThan(0);
+    for(const claim of claims){
+      expect(claim.recipients).toHaveLength(2);
+      expect(claim.content).toMatch(/^【KDOS异常费用测试】本消息为测试阶段发送的消息。/);
+      for(const r of claim.recipients){
+        expect((await notices.authorizeDelivery(tenant,claim.notificationId,worker,r.deliveryId)).authorized).toBe(true);
+        await notices.markDeliverySuccess(tenant,claim.notificationId,worker,{deliveryId:r.deliveryId,errcode:'0'});
+      }
+    }
+    const delivered=(await detail()).tasks.find((t:ExpenseRow)=>t.assignee_id===testIds[0]&&t.kind==='FINAL');
+    expect(delivered.action).toBe('APPEAL');
+    expect(delivered.deadline.getTime()-delivered.delivered_at.getTime()).toBe(432000000);
+    expect(await db.transaction(m=>service.advance(m,actor))).toBe(0);
+    await service.setTestClock(batch.id,new Date(delivered.deadline.getTime()+1000).toISOString(),batch.version,operator);
+    expect(await db.transaction(m=>service.advance(m,actor))).toBe(1);
+    const review=(await detail()).tasks.find((t:ExpenseRow)=>t.kind==='REVIEW');
+    expect(review.payload).toMatchObject({company:'3500.00',assigned:'450.00',unassigned:'1050.00'});
+    await act('APPROVE',{checked:true,limitsChecked:true,vacantChecked:true,opinion:'合成金额核验'});
+    expect((await detail()).status).toBe('ARCHIVED');
+    expect(final.filter((f:ExpenseRow)=>f.assignee_id)).toHaveLength(1);expect(claims).toHaveLength(1);
+    expect(Number(review.payload.unassigned)).toBeGreaterThan(0);
+    expect(await db.query("SELECT id FROM abnormal_responsibility_facts WHERE document_id=$1 AND subject_type='PERSONNEL'",[a.id])).toHaveLength(1);
+    expect(await db.query("SELECT id FROM abnormal_responsibility_documents WHERE id=$1 AND test_batch_id=$2",[a.id,batch.id])).toHaveLength(1);
+    }finally{delete process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED;delete process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS;}
+  },30000);
 });

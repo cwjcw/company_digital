@@ -38,7 +38,7 @@ function Files({purpose,task,value=[],onChange,root}:{purpose?:string;task?:stri
     {root?<Button size="small" onClick={()=>void download(filesUrl+'/'+f.id+'?case='+root,f.name).catch(e=>message.error(e.message))}>下载</Button>:<Button type="link" onClick={()=>onChange?.(value.filter(x=>x.id!==f.id))}>移除</Button>}
   </Space>)}</Space>;
 }
-function ApplicationFields({options:o,original}:{options:Row;original?:Row}){
+function ApplicationFields({options:o,original,testClock}:{options:Row;original?:Row;testClock?:string}){
   const form=Form.useFormInstance(),v=Form.useWatch([],{form,preserve:true})??{};
   const categories:Row[]=o.categories.filter((c:Row)=>v.selected?.includes(c.id));
   const parts=categories.map(c=>({id:c.id,ratio:categories.length===1?'100':v.ratios?.[c.id]}));
@@ -51,7 +51,7 @@ function ApplicationFields({options:o,original}:{options:Row;original?:Row}){
       <Form.Item label="发起人"><Input disabled value={original?.application.initiator??o.initiator}/></Form.Item>
       <Form.Item name="departmentId" label="发起部门" rules={required}><ReadableSelect options={choices(o.own)}/></Form.Item>
       <Form.Item name="receivingId" label="接单部门" rules={required}><ReadableSelect options={choices(receiving)}/></Form.Item>
-      <Form.Item label="发起日期"><Input disabled value={original?.application.initiatedOn??new Date().toLocaleDateString('sv-SE',{timeZone:'Asia/Shanghai'})}/></Form.Item>
+      <Form.Item label="发起日期"><Input disabled value={original?.application.initiatedOn??(testClock?new Date(testClock):new Date()).toLocaleDateString('sv-SE',{timeZone:'Asia/Shanghai'})}/></Form.Item>
       <Form.Item label="异常大类"><Input disabled value="额外运杂费"/></Form.Item><Form.Item label="异常单号"><Input disabled value={original?.document_no??'首次提交生成'}/></Form.Item>
     </div>
     <h3>异常信息</h3><div className="classified-grid">
@@ -168,9 +168,12 @@ function TaskDetails({root,task:t}:{root:Row;task:Row}){
     {t.kind==='REVIEW'&&<><p>金额核验通过 · 按整单损失 {root.loss} 元审批 · 第三方责任未自动抵减</p><p>公司承担 {p.company} 元 · 实名人员 {p.assigned} 元 · 无明确人员 {p.unassigned} 元</p><p>整单审核 {p.LIU_LIQIU?.opinion??'—'} ·  总经理 {p.GENERAL_MANAGER?.opinion??'—'}</p></>}
   </>;
 }
-function appealIsOpen(task:Row,now=Date.now()){
+// The API evaluates test deadlines against the batch clock. The browser clock
+// can be several days ahead or behind. Submission revalidates the task in SQL.
+function appealIsOpen(task:Row,testBatchId?:string|null){
+  const now=Date.now();
   return task.action==='APPEAL'&&!task.appeal_used&&!!task.delivered_at&&!!task.deadline&&
-    now>=Date.parse(task.delivered_at)&&now<=Date.parse(task.deadline);
+    (!!testBatchId||(now>=Date.parse(task.delivered_at)&&now<=Date.parse(task.deadline)));
 }
 
 function HumanDecisionFields({review}:{review:Row}){
@@ -237,7 +240,7 @@ export function ClassifiedPage(){
     if(busy)return;
     if(task?.action==='APPEAL'){
       const current=root?.tasks.find((row:Row)=>row.id===task.id);
-      if(!current||!appealIsOpen(current)){setError('结果未送达、已申诉或超过申诉期');return;}
+      if(!current||!appealIsOpen(current,root?.test_batch_id)){setError('结果未送达、已申诉或超过申诉期');return;}
     }
     const data:Row={...values};
     for(const field of ['product_files','evidence_files','sopFiles','files'])if(data[field])data[field]=data[field].map((f:Row)=>f.id);
@@ -303,7 +306,7 @@ export function ClassifiedPage(){
         {Object.keys(labels).map(kind=>{
           const tasks=root.tasks.filter((t:Row)=>t.kind===kind);
           return !!tasks.length&&<section key={kind}><h3>{labels[kind]}</h3>{tasks.map((t:Row)=><div key={t.id} className="classified-task">
-            <TaskDetails root={root} task={t}/>{t.action&&(t.action!=='APPEAL'||appealIsOpen(t))&&<Button type="primary" onClick={()=>start(t)}>{actions[t.action]}</Button>}
+            <TaskDetails root={root} task={t}/>{t.action&&(t.action!=='APPEAL'||appealIsOpen(t,root.test_batch_id))&&<Button type="primary" onClick={()=>start(t)}>{actions[t.action]}</Button>}
           </div>)}</section>;
         })}</>:'正在读取…'}
     </Modal>
@@ -313,7 +316,7 @@ export function ClassifiedPage(){
       {error&&<Alert type="error" message={error}/>}
       {(creating||taskOptions)&&options.error&&<Alert type="error" message={options.error.message}/>}
       {ready&&<Form layout="vertical" form={form} clearOnDestroy onFinish={values=>void submit(values)} initialValues={revision?{...revision.application,selected:revision.application.categories.map((c:Row)=>c.id),ratios:Object.fromEntries(revision.application.categories.map((c:Row)=>[c.id,c.ratio]))}:creating?{quantity:0,departmentId:o!.own.length===1?o!.own[0].id:undefined}:{}}>
-        {creating?<ApplicationFields options={o!} original={revision}/>:task&&root&&<>
+        {creating?<ApplicationFields options={o!} original={revision} testClock={batch?.test_clock_at}/>:task&&root&&<>
           <ReadonlyApplication root={root}/>
           {['REVIEW','APPEAL'].includes(task.kind)&&<Collapse items={[{key:'related',label:task.kind==='REVIEW'?'查看部门、人员、最终判定和全部申诉明细':'原判定及责任依据',children:root.tasks.filter((other:Row)=>task.kind==='REVIEW'?other.kind!=='REVIEW':other.id===task.parent_id).map((other:Row)=><div className="classified-task" key={other.id}><b>{labels[other.kind]}</b><TaskDetails task={other} root={root}/></div>)}]}/>}
           <TaskDetails root={root} task={task}/>

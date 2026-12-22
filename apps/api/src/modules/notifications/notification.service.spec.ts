@@ -19,7 +19,7 @@ describe("NotificationService", () => {
     delete process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED;
     const {manager,source}=dataSource();
     manager.query.mockResolvedValueOnce(undefined)
-      .mockResolvedValueOnce([{event_type:"abnormal.expense.workflow_changed",payload:{abnormalExpenseTestRouting:true},status:"PENDING",test_mode:true,actual_recipient_user_id:"00000000-0000-7000-8000-000000000004",display_name:"刘丽秋",wechat_user_id:"liu",enabled:true}])
+      .mockResolvedValueOnce([{event_type:"abnormal.expense.workflow_changed",payload:{abnormalExpenseTestRouting:true},status:"PENDING",test_mode:true,actual_recipient_user_id:"00000000-0000-7000-8000-000000000004",display_name:"刘丽秋",wechat_user_id:"liu",enabled:true,identity_matches:true}])
       .mockResolvedValueOnce(undefined).mockResolvedValueOnce([]).mockResolvedValueOnce([{id:outboxId}]);
     try{
       const service=new NotificationService(source as never);
@@ -33,7 +33,7 @@ describe("NotificationService", () => {
     process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED="true";
     process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS="00000000-0000-7000-8000-000000000004,00000000-0000-7000-8000-000000000005";
     const {manager,source}=dataSource();
-    manager.query.mockResolvedValueOnce(undefined).mockResolvedValueOnce([{event_type:"abnormal.expense.workflow_changed",payload:{abnormalExpenseTestRouting:true},status:"PENDING",test_mode:true,actual_recipient_user_id:"00000000-0000-7000-8000-000000000004",display_name:"刘丽秋",wechat_user_id:"liu",enabled:true}]);
+    manager.query.mockResolvedValueOnce(undefined).mockResolvedValueOnce([{event_type:"abnormal.expense.workflow_changed",payload:{abnormalExpenseTestRouting:true},status:"PENDING",test_mode:true,actual_recipient_user_id:"00000000-0000-7000-8000-000000000004",display_name:"刘丽秋",wechat_user_id:"liu",enabled:true,identity_matches:true}]);
     try{
       const service=new NotificationService(source as never);
       await expect(service.authorizeDelivery(tenantId,outboxId,"worker-1",deliveryId)).resolves.toEqual({authorized:true});
@@ -50,7 +50,7 @@ describe("NotificationService", () => {
       process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED="true";
       process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS="00000000-0000-7000-8000-000000000004,00000000-0000-7000-8000-000000000005";
       const {manager,source}=dataSource();
-      manager.query.mockResolvedValueOnce(undefined).mockResolvedValueOnce([{event_type:eventType,payload:{abnormalExpenseTestRouting:true},status:"PENDING",test_mode:true,actual_recipient_user_id:"00000000-0000-7000-8000-000000000004",display_name:"刘丽秋",wechat_user_id:"liu",enabled:true}]);
+      manager.query.mockResolvedValueOnce(undefined).mockResolvedValueOnce([{event_type:eventType,payload:{abnormalExpenseTestRouting:true},status:"PENDING",test_mode:true,actual_recipient_user_id:"00000000-0000-7000-8000-000000000004",display_name:"刘丽秋",wechat_user_id:"liu",enabled:true,identity_matches:true}]);
       try{
         const service=new NotificationService(source as never);
         await expect(service.authorizeDelivery(tenantId,outboxId,"worker-1",deliveryId)).resolves.toEqual({authorized:true});
@@ -60,6 +60,21 @@ describe("NotificationService", () => {
       }
     }
   );
+
+  it("rejects an expense delivery when the WeCom identity changed after claim",async()=>{
+    const previousEnabled=process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED,previousIds=process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS;
+    process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED="true";
+    process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS="00000000-0000-7000-8000-000000000004,00000000-0000-7000-8000-000000000005";
+    const {manager,source}=dataSource();
+    manager.query.mockResolvedValueOnce(undefined).mockResolvedValueOnce([{event_type:EXTRA_LOGISTICS_EVENT,payload:{abnormalExpenseTestRouting:true},status:"PENDING",test_mode:true,actual_recipient_user_id:"00000000-0000-7000-8000-000000000004",display_name:"刘丽秋",wechat_user_id:"changed",enabled:true,identity_matches:false}])
+      .mockResolvedValueOnce(undefined).mockResolvedValueOnce([]).mockResolvedValueOnce([{id:outboxId}]);
+    try{
+      await expect(new NotificationService(source as never).authorizeDelivery(tenantId,outboxId,"worker-1",deliveryId)).resolves.toEqual({authorized:false,reason:"TEST_RECIPIENT_NOT_AUTHORIZED"});
+    }finally{
+      if(previousEnabled===undefined)delete process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED;else process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED=previousEnabled;
+      if(previousIds===undefined)delete process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS;else process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS=previousIds;
+    }
+  });
 
   it("blocks runtime alerts from reaching a non-allowlisted employee while test mode is enabled",async()=>{
     const previousEnabled=process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED,previousIds=process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS;

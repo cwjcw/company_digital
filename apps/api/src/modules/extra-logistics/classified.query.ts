@@ -53,9 +53,11 @@ export class ClassifiedQuery {
   }
   async export(actor:Actor){
     const workbook=new ExcelJS.Workbook(),sheet=workbook.addWorksheet('异常费用申请表');
-    sheet.addRow(['异常单号','发起日期','发起人','图号','损失金额（元）','事故级别','状态']);
+    const testColumn=actor.abnormalExpenseTestMode===true;
+    sheet.addRow(['异常单号','发起日期','发起人','图号','损失金额（元）','事故级别','状态',...(testColumn?['测试批次']:[])]);
     for(const row of await this.list(actor,true))sheet.addRow([row.document_no,row.day,row.initiator,
-      row.items.map((i:string)=>i===virtualExpense.items?virtualLabels.items:i).join('|'),row.loss,row.severity,({ARCHIVED:'已归档',VOID:'已作废',WITHDRAWN:'已撤销',RETURNED:'待重新提交',ACTIVE:'处理中'} as Row)[row.status]]);
+      row.items.map((i:string)=>i===virtualExpense.items?virtualLabels.items:i).join('|'),row.loss,row.severity,({ARCHIVED:'已归档',VOID:'已作废',WITHDRAWN:'已撤销',RETURNED:'待重新提交',ACTIVE:'处理中'} as Row)[row.status],
+      ...(testColumn?[row.test_batch_id?(row.batch_code??'测试'):'正式']:[])]);
     return workbook.xlsx.writeBuffer();
   }
   detail(id:string,actor:Actor){return classifiedDetail(this.service.basics,id,actor);}

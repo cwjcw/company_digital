@@ -235,7 +235,7 @@ export class NotificationService {
         }
         if (deliveryRecipients.length && (rule || testRoutingUsers)) {
           const rendered=rule?this.renderContent(rule,eventDefinition,payload):this.renderTemplate(eventDefinition.defaultTemplate,payload);
-          const content=testRoutingUsers?`【KDOS异常费用测试】\n${rendered}\n原定业务接收人：${String(payload.testOriginalRecipient??"未指定")}\n当前流程节点：${String(payload.testStage??payload.stage??payload.kind??"异常费用流程")}\n测试批次/单据：${String(payload.testBatchLabel??"未生成批次")} / ${String(payload.documentNo??"待生成")}\n本消息为系统测试通知，不作为正式责任认定或经济处罚依据。`:rendered;
+          const content=testRoutingUsers?`【KDOS异常费用测试】本消息为测试阶段发送的消息。\n${rendered}\n原定业务接收人：${String(payload.testOriginalRecipient??"未指定")}\n当前流程节点：${String(payload.testStage??payload.stage??payload.kind??"异常费用流程")}\n测试批次/单据：${String(payload.testBatchLabel??"未生成批次")} / ${String(payload.documentNo??"待生成")}\n本消息为系统测试通知，不作为正式责任认定或经济处罚依据。`:rendered;
           claims.push({notificationId:String(outbox.id),messageType:"text",content,recipients:deliveryRecipients});
         }
         claims.push(...groupClaims);
@@ -299,6 +299,7 @@ export class NotificationService {
     this.requireJobIdentity(tenantId,outboxId,workerId);this.requireText(deliveryId,"deliveryId",64);
     return this.withManager(tenantId,undefined,async manager=>{
       const [row]=await manager.query(`SELECT o.event_type,o.payload,d.status,d.test_mode,d.actual_recipient_user_id,
+          (d.actual_wechat_user_id=u.wechat_user_id AND d.wechat_user_id=u.wechat_user_id) AS identity_matches,
           u.display_name,u.wechat_user_id,u.enabled
         FROM notification_outbox o JOIN notification_delivery_logs d
           ON d.tenant_id=o.tenant_id AND d.notification_outbox_id=o.id
@@ -323,7 +324,7 @@ export class NotificationService {
       if(enabled){
         const expected=(process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS??"").split(",").map(x=>x.trim()).filter(Boolean);
         const valid=expected.length===2&&new Set(expected).size===2&&expected.includes(String(row.actual_recipient_user_id??""))
-          && row.test_mode===true&&row.enabled===true&&["刘丽秋","崔玮杰"].includes(String(row.display_name??""))&&String(row.wechat_user_id??"").trim()!=="";
+          && row.test_mode===true&&row.identity_matches===true&&row.enabled===true&&["刘丽秋","崔玮杰"].includes(String(row.display_name??""))&&String(row.wechat_user_id??"").trim()!=="";
         if(!valid)return deny("TEST_RECIPIENT_NOT_AUTHORIZED");
       }else if(row.test_mode===true)return deny("TEST_MODE_CLOSED");
       return {authorized:true};
@@ -344,7 +345,7 @@ export class NotificationService {
     const names=new Set(users.map(user=>String(user.displayName??"")));
     const wechatIds=users.map(user=>String(user.wechatUserId??"").trim());
     if(users.length!==2||users.some(user=>user.enabled!==true)||!names.has("刘丽秋")||!names.has("崔玮杰")
-      ||new Set(wechatIds).size!==2||wechatIds.some(id=>!id)){
+      ||new Set(wechatIds).size!==2||wechatIds.some(id=>!id||id.includes('|')||id==='@all')){
       await this.quarantine(manager,tenantId,outbox,workerId,"ABNORMAL_TEST_RECIPIENTS_INVALID","测试通知白名单人员或企业微信标识未通过精确校验");return null;
     }
     const businessRecipient=String(payload.recipientId??businessUsers[0]?.userId??"");
