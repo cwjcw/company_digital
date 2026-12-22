@@ -128,21 +128,33 @@ export async function classifiedDetail(basics:ClassifiedApplication['basics'],id
         const payload={...t.payload};
         if(!full&&!owned)delete payload.approver;
         if(t.kind==='APPEAL'&&!full&&!owned)delete payload.amendment;
-        let humanReview;
-        if(action==='DECIDE'&&payload.role==='ZHU_YONGYUAN'){
-          const final=tasks.find(f=>f.id===t.parent_id);
-          const personal=tasks.find(p=>p.id===final?.parent_id);
-          if(personal)humanReview={version:personal.version,amount:personal.amount,company:personal.payload.company,
-            nature:final?.payload.nature,posts:personal.payload.posts.filter((p:Row)=>p.active).map((p:Row)=>({id:p.id,label:p.label})),
+        let humanReview,appealCheck;
+        if(action==='DECIDE'){
+          const original=tasks.find(f=>f.id===t.parent_id);
+          const department=tasks.find(p=>p.id===original?.parent_id);
+          if(department){
+            const findings:Row[]=department.payload.analysis?.findings??[];
+            const sources=shares.filter(s=>s.personal_id===department.id);
+            const references=sources.map(s=>{
+              const clause=tasks.find(d=>d.id===s.department_id)?.payload.rule?.policy_clause;
+              return {role:s.role,clause,matched:!!clause&&findings.some(f=>f.role===s.role&&f.clause===clause)};
+            });
+            appealCheck={references,secondPass:!!department.payload.analysis?.assessment?.second,
+              highRisk:original?.payload.nature==='A',hasDepartmentFact:!!department.payload.departmentFact};
+          }
+          const personal=department;
+          if(personal&&payload.role==='ZHU_YONGYUAN')humanReview={version:personal.version,amount:personal.amount,company:personal.payload.company,
+            nature:original?.payload.nature,posts:personal.payload.posts.filter((p:Row)=>p.active).map((p:Row)=>({id:p.id,label:p.label})),
             finals:tasks.filter(f=>f.kind==='FINAL'&&f.parent_id===personal.id&&f.status!=='SUPERSEDED').map(f=>({
               id:f.id,label:f.payload.label,role:f.payload.role,recipient:f.recipient,amount:f.amount,ratio:f.payload.ratio,
             }))};
         }
         if(t.kind==='PERSONAL'&&!full&&!owned){
-          delete payload.sopFiles;delete payload.supplement;
+          delete payload.sopFiles;delete payload.supplement;delete payload.departmentFact;
           delete payload.members;delete payload.posts;delete payload.analysis;delete payload.humanDecision;
         }
-        return {...t,payload,action,humanReview};
+        const requiresDepartmentFact=t.kind==='PERSONAL'&&tasks.some(other=>other.kind==='PERSONAL'&&other.unit_id!==t.unit_id);
+        return {...t,payload,action,humanReview,appealCheck,requiresDepartmentFact};
       });
       const admin=expenseAdmin(actor);
       const canRevise=root.status==='RETURNED'&&root.initiator_id===actor.userId&&logisticsCan(actor,'create')&&root.readable;

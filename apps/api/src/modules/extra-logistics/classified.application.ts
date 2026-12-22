@@ -82,7 +82,7 @@ export class ClassifiedApplication {
       return {batch};
     });
   }
-  async notify(m:Manager,actor:Actor,root:Row,task:Row,kind='ASSIGNED',target=task.assignee_id){
+  async notify(m:Manager,actor:Actor,root:Row,task:Row,kind='ASSIGNED',target=task.assignee_id,mergedRecipients?:number){
     if(!target){
       const admins:Row[]=await m.query(`SELECT DISTINCT u.id FROM users u JOIN administrator_grants g ON g.tenant_id=u.tenant_id AND g.user_id=u.id
         WHERE u.enabled AND u.tenant_id=$1 AND (g.system_admin OR g.module_codes ? 'abnormal-expense')`,[actor.tenantId]);
@@ -96,7 +96,7 @@ export class ClassifiedApplication {
     await this.notices.enqueueEvent(actor.tenantId,{eventType:EXTRA_LOGISTICS_EVENT,channel:'WECHAT_WORK',createdBy:actor.userId,
       dedupKey:['v62',root.id,root.version,task.id,task.version,kind,target].join(':'),payload:{classified:true,expenseId:root.id,taskId:task.id,taskVersion:task.version,
         contentVersion:root.revision,kind,recipientId:target,documentNo:root.document_no,title,message,stage:label[task.kind],dueAt:'见详情',link,
-        ...(root.test_batch_id?{testBatchId:root.test_batch_id}: {})}},m);
+        ...(root.test_batch_id?{testBatchId:root.test_batch_id,...(mergedRecipients?{mergedRecipients}: {})}: {})}},m);
   }
   async issue(m:Manager,actor:Actor,root:Row,input:Row){
     let testOwner:string|null=null;
@@ -387,12 +387,16 @@ export class ClassifiedApplication {
         }
         await this.change(m,actor,task,'DONE',{mapping:data});await this.personal(m,actor,root);
       }else if(task.kind==='PERSONAL'&&body.action==='PERSONAL'){
-        only(data,['people','confirmed']);
+        only(data,['people','confirmed','departmentFact']);
+        const departmentFact=expenseText(data.departmentFact,'本部门职责与事实',2000);
+        if(departmentFact&&departmentFact.length<4)throw new BadRequestException('请具体说明本部门职责和偏差');
+        if(!departmentFact&&(await m.query("SELECT 1 FROM classified_tasks WHERE tenant_id=$1 AND root_id=$2 AND revision=$3 AND kind='PERSONAL' AND unit_id<>$4 LIMIT 1",[tenant,id,root.revision,task.unit_id])).length)
+          throw new BadRequestException('涉及多个部门，请分别填写本部门职责与实际行为');
         const rules=await m.query('SELECT * FROM abnormal_personnel_responsibility_rules WHERE tenant_id=$1 AND is_enabled AND deleted_at IS NULL FOR SHARE',[tenant]);
         const posts=positions(root.loss,rules,data.people,data.confirmed===true),ids=posts.flatMap(p=>p.users);
         const members=await m.query('SELECT id,display_name,position FROM users WHERE tenant_id=$1 AND enabled AND id=ANY($2::uuid[]) FOR SHARE',[tenant,ids]);
         if(members.length!==ids.length)throw new BadRequestException('存在已停用或非本租户人员');
-        await this.change(m,actor,task,'AI_PENDING',{posts,members});
+        await this.change(m,actor,task,'AI_PENDING',{posts,members,departmentFact});
       }else if(task.kind==='APPEAL'&&body.action==='DECIDE'){
         await this.decideAppeal(m,actor,root,task,data);
       }else if(task.kind==='REVIEW'&&body.action==='APPROVE'){
@@ -411,7 +415,10 @@ export class ClassifiedApplication {
           const next=await this.change(m,actor,task,'DONE',sign);
           await this.archive(m,actor,root,tasks,next);
           const recipients=new Set([root.initiator_id,...tasks.map((t:Row)=>t.assignee_id).filter(Boolean)]);
-          for(const recipient of recipients)await this.notify(m,actor,root,next,'COMPLETED',recipient);
+          // Each test event is fanned out to the same two verified accounts.
+          // Consolidate before enqueue; never coalesce named FINAL delivery clocks.
+          if(root.test_batch_id)await this.notify(m,actor,root,next,'COMPLETED',root.initiator_id,recipients.size);
+          else for(const recipient of recipients)await this.notify(m,actor,root,next,'COMPLETED',recipient);
         }
       }else throw new ForbiddenException('不允许该业务操作');
       return {id};

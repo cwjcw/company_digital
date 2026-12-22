@@ -1,3 +1,4 @@
+import { approvedCases } from './classified.casebook';
 import { SystemFilterSourceProvider } from '../../common/filtering/system-filter-sources';
 import { expenseProductionEvidence } from '../master-plan-system/expense-production.query';
 import { AdminApplicationService } from '../admin/admin-application.service';
@@ -1256,14 +1257,18 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     const peer=mode==='ANALYSIS'?randomUUID():null;
     if(peer)await db.query("INSERT INTO users(id,tenant_id,username,display_name,enabled,wechat_user_id) VALUES($1,$2,$3,'合成同岗影响人员',true,'TEST_PEER')",
       [peer,tenant,'impact_'+peer]);
+    await expect(service.act(a.id,{action:'PERSONAL',taskId:personal[0]!.id,expectedVersion:personal[0]!.version,
+      data:{people:{DIRECT:[user]},confirmed:true}},randomUUID(),actor)).rejects.toMatchObject({status:400});
     for(const t of personal)await service.act(a.id,{action:'PERSONAL',taskId:t.id,expectedVersion:t.version,
-      data:{people:{DIRECT:[user],...(peer&&t.unit_id===primary?{TEAM_LEAD:[peer]}:{})},confirmed:true}},randomUUID(),actor);
+      data:{departmentFact:t.unit_id===primary?'合成生产首件检查遗漏':'合成生管未及时改约',people:{DIRECT:[user],...(peer&&t.unit_id===primary?{TEAM_LEAD:[peer]}:{})},confirmed:true}},randomUUID(),actor);
     expect((await tasks()).filter(t=>t.status==='AI_PENDING')).toHaveLength(2);
     const adminReader=aiReadActor(actor);
     const ai=new ClassifiedAiJobs(db,new ClassifiedAiQuery(new ResponsibilityHistoryQuery(db),service),service,{
       complete:async(_alias:string,_system:string,evidence:ExpenseRow)=>({content:{
-        nature:'B',review:false,skill:'YES',special:'NONE',sop:'合成规则',basis:'合成操作偏差',facts:'合成事实',unknown:'无',history:'未知',skillReason:'合成培训',evidence:['APPLICATION'],
-        posts:evidence.posts.map((post:ExpenseRow)=>({id:post.id,ratio:post.ratio}))
+        nature:'B',review:false,skill:'YES',special:'NONE',sop:'合成规则',basis:'合成操作偏差',facts:'合成事实',unknown:'无',history:'未知',skillReason:'合成培训',natureClause:'5',repeat:false,
+        evidence:evidence.sources.map((s:ExpenseRow)=>s.id),
+        findings:evidence.sources.map((s:ExpenseRow)=>({id:s.id,role:s.role,clause:s.rule.policy_clause,quote:s.localFact.slice(0,6),cause:'本岗偏差所致'})),
+        posts:evidence.posts.map((post:ExpenseRow)=>({id:post.id,ratio:post.ratio,reason:'合成依据',fact:'本岗偏差',clause:'8',evidence:[evidence.sources[0].id]}))
       }})
     } as never);
     await withScheduled(async()=>{
@@ -1271,6 +1276,10 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     });
     const results=(await tasks()).filter(t=>t.kind==='FINAL');
     expect((await tasks()).filter(t=>t.kind==='PERSONAL').map(t=>t.payload.analysis.error)).toEqual([undefined,undefined]);
+    for(const t of (await tasks()).filter(t=>t.kind==='PERSONAL')){
+      expect(t.payload.analysis.assessment).toMatchObject({calls:2,first:'B',second:'B',retried:false});
+      expect(t.payload.analysis.assessment.reasons).toContain('多部门');
+    }
     expect(results).toHaveLength(10);
     const final=results.find(t=>t.assignee_id===user&&t.unit_id===primary)!;
     expect(final.delivered_at).toBeNull();
@@ -1321,6 +1330,9 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
         const assigned=(await tasks()).find(t=>t.kind==='APPEAL')!.assignee_id;
         const reviewer=(await view.detail(a.id,{...actor,userId:assigned})).tasks.find((t:ExpenseRow)=>t.kind==='APPEAL');
         expect(reviewer.humanReview.version).toBe(person.version);
+        expect(reviewer.appealCheck).toMatchObject({secondPass:true,highRisk:false,hasDepartmentFact:true});
+        expect(reviewer.appealCheck.references).toHaveLength(2);
+        expect(reviewer.appealCheck.references.every((r:ExpenseRow)=>r.matched)).toBe(true);
         const decision={approve:true,opinion:'合成人工确认依据',scope:mode,personalVersion:person.version,
           allocation:mode==='ANALYSIS'?{mode:'RATIO',nature:'A',ratios:{DIRECT:'25',TEAM_LEAD:'20',SUPERVISOR:'25',MANAGER:'20',DIRECTOR:'10'}}:{mode:'KEEP'}};
         await expect(decide('APPEAL','DECIDE',{...decision,personalVersion:person.version-1})).rejects.toMatchObject({status:409});
@@ -1375,10 +1387,21 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     expect(counts.subjects).toHaveLength(2);
     const [facts]=await db.query('SELECT count(*)::int n,count(distinct document_id)::int roots FROM abnormal_responsibility_facts WHERE document_id=$1',[a.id]);
     expect(facts).toEqual({n:peer?5:4,roots:1});
+    const archivedMessages=await db.query("SELECT payload->>'recipientId' AS recipient FROM notification_outbox WHERE payload->>'expenseId'=$1 AND payload->>'kind'='COMPLETED'",[a.id]);
+    expect(archivedMessages.length).toBeGreaterThan(0);
+    expect(new Set(archivedMessages.map((event:ExpenseRow)=>event.recipient)).size).toBe(archivedMessages.length);
+    const history=await db.transaction(m=>new ResponsibilityHistoryQuery(db).captureIn(m,{categoryCode:'EXTRA_LOGISTICS',subjects:[{type:'PRIMARY_DEPARTMENT',id:primary}]},adminReader));
+    const sample:ExpenseRow={...personal.find(t=>t.unit_id===primary)!,root_id:randomUUID()};
+    const lookup=()=>db.transaction(async m=>approvedCases(m,tenant,sample,history,await m.query(
+      'SELECT s.role,d.payload FROM classified_shares s JOIN classified_tasks d ON d.id=s.department_id WHERE s.personal_id=$1',[sample.id])));
+    if(mode==='ANALYSIS'){
+      expect(await lookup()).toEqual(expect.arrayContaining([expect.objectContaining({original:'B',revised:'A',count:1})]));
+    }else expect(await lookup()).toEqual([]);
     const current=await view.detail(a.id,actor);
     const command={expectedVersion:current.version,reason:'合成试验',action:mode==='UPSTREAM'?'WITHDRAW':'REJUDGE'};
     await expect(service.lifecycle(a.id,command,randomUUID(),{...actor,isSystemAdmin:false,permissions:[]})).rejects.toMatchObject({status:403});
     const changed=await service.lifecycle(a.id,command,randomUUID(),actor);
+    expect(await lookup()).toEqual([]);
     expect((await db.query("SELECT status FROM abnormal_responsibility_documents WHERE id=$1",[a.id]))[0].status).toBe(mode==='UPSTREAM'?'WITHDRAWN':'PENDING_REVIEW');
     if(mode==='REJECT'||mode==='ANALYSIS'){
       const key=randomUUID(),revision={id:a.id,version:changed.version};
@@ -1541,12 +1564,14 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     expect(formal.worksheets[0]!.getSheetValues().flat()).not.toContain(a.number);
     const act=async(action:string,data:ExpenseRow)=>{const t=(await detail()).tasks.find((t:ExpenseRow)=>t.action===action)!;await service.act(a.id,{action,taskId:t.id,expectedVersion:t.version,data},randomUUID(),operator);};
     await act('DEPARTMENT',{ruleId:rule.id,shares:[{role:'PRODUCTION',unitId:primary,ratio:'100'}]});
-    await act('PERSONAL',{people:{DIRECT:[testIds[0]]},confirmed:true});
+    await act('PERSONAL',{departmentFact:'合成首件检查遗漏',people:{DIRECT:[testIds[0]]},confirmed:true});
     let round=0;
     const ai=new ClassifiedAiJobs(db,new ClassifiedAiQuery(new ResponsibilityHistoryQuery(db),service),service,{
       complete:async(_alias:string,_system:string,evidence:ExpenseRow)=>({content:round++===0?{review:true,reason:'需补充验证'}:{
-        nature:'B',review:false,skill:'YES',special:'NONE',sop:'合成规则',basis:'合成操作偏差',facts:'合成事实',unknown:'无',history:'未知',skillReason:'合成培训',evidence:['APPLICATION'],
-        posts:evidence.posts.map((post:ExpenseRow)=>({id:post.id,ratio:post.ratio}))
+        nature:'B',review:false,skill:'YES',special:'NONE',sop:'合成规则',basis:'合成操作偏差',facts:'合成事实',unknown:'无',history:'未知',skillReason:'合成培训',natureClause:'5',repeat:false,
+        evidence:evidence.sources.map((s:ExpenseRow)=>s.id),
+        findings:evidence.sources.map((s:ExpenseRow)=>({id:s.id,role:s.role,clause:s.rule.policy_clause,quote:s.localFact.slice(0,6),cause:'本岗偏差所致'})),
+        posts:evidence.posts.map((post:ExpenseRow)=>({id:post.id,ratio:post.ratio,reason:'合成依据',fact:'本岗偏差',clause:'8',evidence:[evidence.sources[0].id]}))
       }})
     } as never);
     const run=()=>withScheduled(async()=>{expect(await ai.process(tenant,async()=>aiReadActor(actor))).toBe(true);});
@@ -1575,6 +1600,12 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     const review=(await detail()).tasks.find((t:ExpenseRow)=>t.kind==='REVIEW');
     expect(review.payload).toMatchObject({company:'3500.00',assigned:'450.00',unassigned:'1050.00'});
     await act('APPROVE',{checked:true,limitsChecked:true,vacantChecked:true,opinion:'合成金额核验'});
+    const completed=await db.query("SELECT id FROM notification_outbox WHERE payload->>'expenseId'=$1 AND payload->>'kind'='COMPLETED'",[a.id]);
+    expect(completed).toHaveLength(1);
+    const merged=(await notices.claimForDispatcher(tenant,worker,100)).find(c=>c.notificationId===completed[0].id)!;
+    expect(merged.recipients).toHaveLength(2);
+    expect(merged.content).toMatch(/^【KDOS异常费用测试】本消息为测试阶段发送的消息。/);
+    expect(merged.content).toContain('整单归档合并通知');
     expect((await detail()).status).toBe('ARCHIVED');
     expect(final.filter((f:ExpenseRow)=>f.assignee_id)).toHaveLength(1);expect(claims).toHaveLength(1);
     expect(Number(review.payload.unassigned)).toBeGreaterThan(0);

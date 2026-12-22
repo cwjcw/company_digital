@@ -359,7 +359,8 @@ export class NotificationService {
       if(root?.test_batch_id)batchCode=String(root.batch_code??batchCode);
       if(root?.test_batch_id&&!enabled){await this.quarantine(manager,tenantId,outbox,workerId,"ABNORMAL_TEST_MODE_CLOSED","测试通知模式已关闭，测试消息不会回退到业务接收人");return null;}
     }
-    const routedPayload={...payload,abnormalExpenseTestRouting:true,testOriginalRecipient:businessName,
+    const routedPayload={...payload,abnormalExpenseTestRouting:true,testOriginalRecipient:payload.classified===true&&payload.kind==='COMPLETED'&&payload.testBatchId&&Number.isSafeInteger(payload.mergedRecipients)
+        ?`整单归档合并通知（原业务接收人共${payload.mergedRecipients}人）`:businessName,
       testStage:String(payload.stage??payload.kind??"异常费用流程"),testBatchLabel:batchCode||String(payload.documentNo??"未生成批次")};
     await manager.query(`UPDATE notification_outbox SET payload=payload||'{"abnormalExpenseTestRouting":true}'::jsonb,
       updated_at=now(),version=version+1 WHERE tenant_id=$1 AND id=$2::uuid AND status='PROCESSING' AND locked_by=$3`,[tenantId,outbox.id,workerId]);

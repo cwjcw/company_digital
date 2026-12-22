@@ -1,0 +1,143 @@
+import { abnormalNatureRules,abnormalPersonnelReferences } from '@kdos/contracts';
+import { AiCallError } from '../../integrations/ai/ai-model.client';
+import { positions } from './classified.domain';
+import { assessFlash,reviewReasons } from './classified.judgment';
+import { approvedCases,historyProjection } from './classified.casebook';
+import type { ExpenseRow as Row } from './abnormal-expense.policy';
+
+function sample(){
+  const rules=abnormalPersonnelReferences.map(r=>({role_code:r.code,general_ratio:r.general,serious_ratio:r.serious,major_ratio:r.major,catastrophic_ratio:r.catastrophic}));
+  const posts=positions('12000',rules,{DIRECT:['018f0000-0000-7000-8000-000000000001']},true);
+  const task={number:'YCWL202612170010201',amount:'480.00',payload:{posts}};
+  const evidence:Row={departmentCount:1,refs:['APPLICATION','SOURCE_0'],categories:['交期事故'],severity:'严重事故',posts,
+    sources:[{id:'SOURCE_0',role:'PMC',rule:{policy_clause:'7.2.3'},localFact:'签收后延误改约，产生等待费',sopStatus:'有明确规则，执行存在偏差',sop:'收到信息后立即通知承运商'}],
+    rules:{'abnormal-cost-bearing-rules':abnormalNatureRules.map(n=>({rule_code:n.code,policy_clause:n.clause,company_bearing_ratio:n.companyRatio,responsible_unit_ratio:n.responsibleUnitRatio}))}};
+  const answer:Row={review:false,nature:'B',natureClause:'5',special:'NONE',repeat:false,basis:'本部门日常流程执行偏差',facts:'延误改约',sop:'已签收',skill:'YES',skillReason:'接受过相关培训',
+    unknown:'无',history:'未知',evidence:['SOURCE_0'],findings:[{id:'SOURCE_0',role:'PMC',clause:'7.2.3',quote:'延误改约',cause:'延误导致等待'}],
+    posts:posts.map(p=>({id:p.id,ratio:p.ratio,fact:'签收后延误改约',reason:'采用参考比例',clause:'8',evidence:['SOURCE_0']}))};
+  const severe={...answer,nature:'A',severityProof:{source:'SOURCE_0',quote:'签收后延误改约',preventable:'已具备改约条件',bExcluded:'曾接收多次现场指令仍明确拒绝'}};
+  const run=async(responses:Row[],validate=async()=>{})=>{
+    const sent:Row[]=[];
+    const result=await assessFlash(task,evidence,{complete:async(alias:string,system:string,input:Row)=>{
+      sent.push({alias,system,input:structuredClone(input)});
+      const content=responses.shift();
+      if(content instanceof Error)throw content;
+      return {content,modelId:'deepseek-flash',provider:'deepseek',inputTokens:11,outputTokens:7};
+    }} as never,validate);
+    return {...result,sent};
+  };
+  return {task,evidence,answer,severe,run};
+}
+describe('classified expense Flash review',()=>{
+  it('uses one pass for routine work and calculates the current department amount on the server',async()=>{
+    const {answer,run}=sample();
+    const r=await run([answer]);
+    expect(r).toMatchObject({state:'DONE',allocation:{company:'336.00'},usage:{input:11,output:7}});
+    expect(r.output.basis).toContain('GL-ZJ-02 第5条 B类，来源 PMC 7.2.3');
+    expect(r.sent).toHaveLength(1);
+  });
+  it('requires an independent same-model pass on A with identical evidence, never the first verdict',async()=>{
+    const {severe,run}=sample();
+    const r=await run([severe,severe]);
+    expect(r.state).toBe('DONE');expect(r.usage.input).toBe(22);
+    expect(r.output.assessment.reasons).toEqual(['A 类责任']);
+    expect(r.sent.map(s=>s.alias)).toEqual(['kdos-abnormal-judge','kdos-abnormal-judge']);
+    expect(r.sent[0]!.input).toEqual(r.sent[1]!.input);
+    expect(r.sent[0]!.system).not.toEqual(r.sent[1]!.system);
+    expect(JSON.stringify(r.sent[1])).not.toContain(severe.severityProof.bExcluded);
+  });
+  it('flags each risk factor before any proposed result',()=>{
+    const {answer,evidence}=sample();
+    Object.assign(evidence,{departmentCount:2,categories:['品质','交期'],severity:'重大事故',casebook:[{}],supplement:'补充'});
+    Object.assign(evidence.sources[0],{sopStatus:'未确认',adjustment:'管理偏差'});
+    expect(reviewReasons(evidence,answer)).toEqual(['多部门','多来源','重大事故','制度依据待复核','调整分摊比例','有同类申诉改判','人工补证']);
+  });
+  it.each(['nature','skill','ratios'])('withholds allocation for disagreement on %s',async(field)=>{
+    const {answer,evidence,run}=sample();
+    evidence.departmentCount=2;
+    const other=structuredClone(answer);
+    if(field==='nature')other.nature='C';
+    if(field==='skill')other.skill='NO';
+    if(field==='ratios'){
+      for(const p of other.posts)if(['DIRECT','TEAM_LEAD'].includes(p.id)){
+        p.ratio=String(Number(p.ratio)+(p.id==='DIRECT'?1:-1));p.clause='8.1';
+      }
+    }
+    const r=await run([answer,other]);
+    expect(r.state).toBe('MANUAL');expect(r.allocation).toBeUndefined();
+    expect(r.output.assessment.differences.length).toBeGreaterThan(0);
+    expect(r.output.nature).toBeUndefined();
+  });
+  it.each(['wrongRole','wrongClause','otherFact','fakeEvidence','missingSource','duplicate','extraAmount','wrongNatureClause','changedPost'])('rejects %s and caps malformed responses',async(type)=>{
+    const {answer,run}=sample();
+    if(type==='wrongRole')answer.findings[0].role='PRODUCTION';
+    if(type==='wrongClause')answer.findings[0].clause='7.2.2';
+    if(type==='otherFact')answer.findings[0].quote='首件检查遗漏';
+    if(type==='fakeEvidence')answer.posts[0].evidence=['SOURCE_8'];
+    if(type==='missingSource')answer.evidence=['APPLICATION'];
+    if(type==='duplicate')answer.posts[0]=answer.posts[1];
+    if(type==='extraAmount')answer.amount='480';
+    if(type==='wrongNatureClause')answer.natureClause='5.2';
+    if(type==='changedPost')answer.posts[0].ratio='10';
+    const r=await run([answer,answer]);
+    expect(r).toMatchObject({state:'FAILED',output:{error:'AI_INVALID_OUTPUT',assessment:{calls:2,retried:true}}});
+    expect(r.allocation).toBeUndefined();
+  });
+  it('shares the single technical retry across both stages',async()=>{
+    const {severe,run}=sample();
+    const r=await run([{},severe,{}]);
+    expect(r).toMatchObject({state:'FAILED',output:{assessment:{calls:3,retried:true}}});
+    expect(r.usage.calls.map((c:Row)=>c.stage)).toEqual(['INITIAL','INITIAL','REVIEW']);
+    expect((await run([{},severe,severe])).state).toBe('DONE');
+  });
+  it('stops after authority changes and never creates results',async()=>{
+    const {run,severe}=sample();let checks=0;
+    const r=await run([severe,severe],async()=>{if(++checks===3)throw new AiCallError('AI_AUTHORIZATION_CHANGED');});
+    expect(r).toMatchObject({state:'FAILED',output:{error:'AI_AUTHORIZATION_CHANGED'}});
+    expect(r.sent).toHaveLength(1);expect(r.allocation).toBeUndefined();
+  });
+  it('requires a human for repeat, special, disputed, unsupported A and uncertain skill',async()=>{
+    const {answer,evidence,run}=sample();
+    evidence.sources[0].sopStatus='尚未确认';
+    for(const change of [{repeat:true},{special:'CAP'},{nature:'A'},{skill:'NOT_APPLICABLE'}]){
+      const r=await run([{...answer,...change}]);
+      expect(r.state).toBe('MANUAL');expect(r.sent).toHaveLength(1);expect(r.allocation).toBeUndefined();
+    }
+    expect((await run([{review:true,reason:'有异议，需提交证据'}])).state).toBe('MANUAL');
+  });
+  it('withholds supplier and unsubstantiated cases locally',async()=>{
+    const {run,evidence}=sample();
+    for(const change of [{supplier:true},{supplier:false,localFact:''}]){
+      Object.assign(evidence.sources[0],change);
+      const r=await run([]);expect(r.state).toBe('MANUAL');expect(r.sent).toHaveLength(0);
+    }
+  });
+  it('does not turn configuration drift into an alternate payout',async()=>{
+    const {evidence,answer,run}=sample();
+    evidence.rules['abnormal-cost-bearing-rules'][1].responsible_unit_ratio='60';
+    expect(await run([answer])).toMatchObject({state:'FAILED',output:{error:'AI_CONFIG_INVALID',assessment:{calls:1}}});
+  });
+  it('only flags matched persons and posts as possible repeats and does not expose past descriptions',()=>{
+    const {evidence,answer}=sample();
+    const reason='已经签收异常但没有按时改约';
+    const subject={type:'PERSONNEL',id:'synthetic'};
+    const history={detailPermission:'ALLOWED',summary:{readableMetrics:{category:true},coverage:{status:'COMPLETE'},subjects:[subject]},
+      records:[{id:'r',values:{category_code:'EXTRA_LOGISTICS',reason}}],
+      facts:[{documentId:'r',subject,values:{position_snapshot:'直接岗',corrective_action:'合成内部记录'}}]};
+    const check=(label:string)=>historyProjection(history as never,[subject],[{users:['synthetic'],label}],reason);
+    const projected=check('直接岗');
+    expect(projected.possibleRepeat).toBe(true);
+    expect(check('管理岗').possibleRepeat).toBe(false);
+    expect(JSON.stringify(projected)).not.toContain('签收');
+    expect(JSON.stringify(projected)).not.toContain('合成内部记录');
+    expect(reviewReasons({...evidence,history:projected},answer)).toContain('同人同岗出现相同原因描述，需核实');
+  });
+  it('preserves unknown coverage and hides unauthorized historical details',async()=>{
+    const history={detailPermission:'DENIED',summary:{coverage:{status:'UNKNOWN'},subjects:[
+      {type:'PERSONNEL',id:'opaque',totalResponsibilityCount:null,categoryResponsibilityCount:null,verifiedTotalCount:7,verifiedCategoryCount:2}]}};
+    const h=historyProjection(history as never,[{id:'opaque'}]);
+    expect(h.subjects).toEqual([{person:1,total:null,category:null,verifiedTotal:7,verifiedCategory:2}]);
+    expect(h.checks).toEqual([]);expect(JSON.stringify(h)).not.toContain('opaque');
+    expect(await approvedCases({} as never,'tenant',{},history as never,[])).toEqual([]);
+  });
+});

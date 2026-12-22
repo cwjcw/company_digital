@@ -117,7 +117,12 @@ function DecisionFields({task:t,root,options:o}:{task:Row;root:Row;options:Row})
     const selected=(key:string):string[]=>[v.people?.[key]??[]].flat();
     const people=(ids:string[])=>ids.map(id=>({type:'PERSONNEL' as const,id}));
     const all=Object.keys(expensePosts).flatMap(selected);
-    return <ResponsibilityHistoryProvider input={{subjects:people(all),categoryCode:'EXTRA_LOGISTICS'}} identityKey={t.id}><div className="classified-scroll">
+    return <ResponsibilityHistoryProvider input={{subjects:people(all),categoryCode:'EXTRA_LOGISTICS'}} identityKey={t.id}>
+      <Form.Item label="本部门职责与事实" name="departmentFact" extra="只填写本部门应做的动作、实际执行情况、时间和损失因果。不要将其他部门的失误归入本岗。"
+        rules={[{required:!!t.requiresDepartmentFact,whitespace:true,message:'涉及多个部门，请填写本部门职责与事实'},{min:4,max:2000,message:'请填写 4 至 2,000 字的事实说明'}]}>
+        <Input.TextArea autoSize={{minRows:2,maxRows:6}} maxLength={2000} showCount/>
+      </Form.Item>
+      <div className="classified-scroll">
       <table><thead><tr>{['岗位','责任人员','历史总次数','该类次数','参考 %','承担金额'].map(s=><th key={s}>{s}</th>)}</tr></thead>
         <tbody>{Object.entries(expensePosts).map(([key,name])=>{
           const ratio=postRatio(o,key,root.application.severity);
@@ -142,6 +147,20 @@ function ReadonlyApplication({root}:{root:Row}){
     '产品图片':<Files value={a.product_files} root={root.id}/>,'证据':<Files value={a.evidence_files} root={root.id}/>};
   return <Collapse defaultActiveKey={['root']} items={[{key:'root',label:'异常费用申请表 · '+root.document_no,children:<Descriptions column={{xs:1,sm:2,md:2,lg:3,xl:4,xxl:4}} items={Object.entries(values).map(([label,value])=>({label,key:label,children:value??'—'}))}/>}]}/>;
 }
+export function JudgmentReview({analysis}:{analysis:Row}){
+  const a=analysis.assessment;
+  const summary=a.second?'初判 '+a.first+' 类，复核 '+a.second+' 类':a.first?'初判 '+a.first+' 类':'尚无有效建议';
+  return <div>
+    <p>DeepSeek Flash · {summary} · 共调用 {a.calls} 次{a.retried?'（含自动重试）':''}</p>
+    {a.reasons?.length>0&&<p>独立复核依据 · {a.reasons.join('、')}</p>}
+    {a.stages?.some((c:Row)=>c.stage==='REVIEW'&&c.status==='MANUAL')&&<p>复核要求补证，初判建议尚未采用。</p>}
+    {a.differences?.length>0&&<p>待核对 · {a.differences.join('、')}。未生成拟判定，请先核实并补充依据。</p>}
+    {analysis.severityProof&&<p>A 类复核 · “{analysis.severityProof.quote}” · {analysis.severityProof.preventable} · {analysis.severityProof.bExcluded}</p>}
+    {a.cases>0&&<p>匹配到 {a.cases} 组已归档的申诉改判，仅供参考，不作为本次定责依据。</p>}
+    {analysis.findings?.map((f:Row)=><p key={f.id}>{roleName(f.role)} · 制度 {f.clause} · “{f.quote}” · {f.cause}</p>)}
+    {analysis.error&&<p>技术故障，未生成判定。请人工检查服务、权限及证据后再重试。</p>}
+  </div>;
+}
 function TaskDetails({root,task:t}:{root:Row;task:Row}){
   const p=t.payload;
   return <>
@@ -157,6 +176,8 @@ function TaskDetails({root,task:t}:{root:Row;task:Row}){
         const source=root.tasks.find((d:Row)=>d.id===s.department_id);
         return <tr key={s.id}><td>{source?.number}</td><td>{source?.payload.category}</td><td>{source?.amount}</td><td>{roleName(s.role)}</td><td>{s.ratio}%</td><td>{s.amount}</td></tr>;
       })}</tbody></table></div>}
+    {p.departmentFact&&<p>本部门职责与事实 · {p.departmentFact}</p>}
+    {p.analysis?.assessment&&<JudgmentReview analysis={p.analysis}/>}
     {p.posts?.map((post:Row)=>post.active&&<p key={post.id}>{post.label} · {post.users.map((id:string)=>p.members.find((m:Row)=>m.id===id)?.display_name).join('、')||'无'} · 参考 {post.ratio}% · 建议 {p.analysis?.posts?.find((r:Row)=>r.id===post.id)?.ratio??'待计算'} · {p.analysis?.posts?.find((r:Row)=>r.id===post.id)?.reason}</p>)}
     {p.analysis&&<Alert type={p.analysis.nature?'info':'warning'} message={p.analysis.nature?'AI建议 · '+p.analysis.nature+'类'+(p.humanDecision?'':'，公司承担 '+p.company+' 元'):p.analysis.reason??p.analysis.error} description={[p.analysis.basis,p.analysis.facts,p.analysis.sop,p.analysis.skillReason,p.analysis.history,p.analysis.unknown].filter(Boolean).join(' · ')}/>}
     {t.kind==='PERSONAL'&&p.humanDecision&&<p>人工确认 · {p.humanDecision.after.nature}类 · 公司承担 {p.company} 元 · {local(p.humanDecision.at)} · {p.humanDecision.opinion}</p>}
@@ -176,6 +197,13 @@ function appealIsOpen(task:Row,testBatchId?:string|null){
     (!!testBatchId||(now>=Date.parse(task.delivered_at)&&now<=Date.parse(task.deadline)));
 }
 
+export function AppealEvidence({check}:{check:Row}){
+  return <div>
+    <p>申诉核对 · {check.secondPass?'原建议已独立复核':'原建议无独立复核记录'} · {check.hasDepartmentFact?'已填写部门事实':'请核实本部门事实'}</p>
+    {check.references.map((r:Row,i:number)=><p key={i}>{roleName(r.role)} · {r.clause??'条款待核实'} · {r.matched?'原判引用一致':'原判缺少对应引用，请核对'}</p>)}
+    {check.highRisk&&<p>请先核实 A 类的可预防性和本岗职责。涉及重复时，请核对同因、整改告知及再次偏差。</p>}
+  </div>;
+}
 function HumanDecisionFields({review}:{review:Row}){
   const form=Form.useFormInstance();
   const approve=Form.useWatch('approve',form);
@@ -324,6 +352,7 @@ export function ClassifiedPage(){
           {task.action==='REASSESS'&&<><Form.Item name="confirmed" valuePropName="checked" rules={isChecked}><Checkbox>已复核原业务事实、部门金额和责任人员，仍然适用</Checkbox></Form.Item><Form.Item label="补充依据" name="opinion" rules={required}><Input.TextArea/></Form.Item><Form.Item label="补充附件" name="sopFiles"><Files purpose="SOP" task={task.id}/></Form.Item></>}
           {task.action==='VERIFY_SOURCE'&&<><Form.Item name="confirmed" label="原部门责任" rules={required}><Radio.Group options={[{value:true,label:'原判定仍适用'},{value:false,label:'需更正，暂停审核'}]}/></Form.Item><Form.Item name="opinion" label="复核意见" rules={required}><Input.TextArea/></Form.Item></>}
           {task.action==='APPEAL'&&<><Form.Item label="申诉理由" name="reason" rules={required}><Input.TextArea rows={4}/></Form.Item><Form.Item label="补充证据" name="files"><Files task={task.id} purpose="EVIDENCE"/></Form.Item></>}
+          {task.action==='DECIDE'&&task.appealCheck&&<AppealEvidence check={task.appealCheck}/>}
           {task.action==='DECIDE'&&<Form.Item label="申诉审批" name="approve" rules={required}><Radio.Group options={[{value:true,label:'通过'},{value:false,label:'驳回'}]}/></Form.Item>}
           {task.action==='DECIDE'&&task.humanReview&&<HumanDecisionFields review={task.humanReview}/>}
           {task.action==='APPROVE'&&Object.entries({checked:'已核实整单责任、证据及各项金额',limitsChecked:'已核验个人标准工资上限、分期和特殊制度约束',vacantChecked:'已单独核实无人岗位金额，不转嫁其他人员'}).map(([keyName,text])=><Form.Item key={keyName} name={keyName} valuePropName="checked" rules={isChecked}><Checkbox>{text}</Checkbox></Form.Item>)}
