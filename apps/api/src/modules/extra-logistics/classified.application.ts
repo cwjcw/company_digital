@@ -30,6 +30,22 @@ export async function configured(m:Manager,tenant:string,role:string){
     WHERE r.tenant_id=$1 AND r.role_code=$2 AND r.deleted_at IS NULL AND r.is_enabled`,[tenant,role]);
   return binding as Row|undefined;
 }
+// A preview conveys no authority to assign. Re-read and lock the binding in the command.
+export async function assignmentTarget(m:Manager,tenant:string,task:Row,lock=false){
+  const departmental=['DEPARTMENT','PERSONAL'].includes(task.kind);
+  const [binding]=task.kind==='PERSONAL'?[]:await m.query(`SELECT r.department_id,r.version,r.user_ids FROM abnormal_workflow_roles r
+    WHERE r.tenant_id=$1 AND r.role_code=$2 AND r.is_enabled AND r.deleted_at IS NULL ${lock?'FOR SHARE OF r':''}`,[tenant,task.payload.role]);
+  const unit=task.kind==='DEPARTMENT'?binding?.department_id:task.kind==='PERSONAL'?task.unit_id:null;
+  const [department]=unit?await m.query('SELECT name FROM organization_units WHERE id=$1 AND enabled',[unit]):[];
+  const approver=department?await resolveDepartmentApprover(m,tenant,unit):null;
+  const id=departmental?approver?.id:binding?.user_ids?.length===1?binding.user_ids[0]:null;
+  const [recipient]=id?await m.query(`SELECT id,display_name FROM users WHERE tenant_id=$1 AND id::text=$2 AND enabled ${lock?'FOR SHARE':''}`,[tenant,id]):[];
+  return {approver,preview:{
+    department:department?.name??null,unitId:department?unit:null,departmental,
+    recipient:recipient?.display_name??null,recipientId:recipient?.id??null,
+    roleVersion:binding?.version??null,departmentVersion:approver?.department_version??null
+  }};
+}
 const label:Record<string,string>={DEPARTMENT:'部门责任判定',PERSONAL:'个人费用判定',FINAL:'拟判定结果',APPEAL:'申诉审批',REVIEW:'整单责任汇总审批'};
 @Injectable()
 export class ClassifiedApplication {
@@ -249,12 +265,12 @@ export class ClassifiedApplication {
       return {id,status,version:root.version+1};
     }));
   }
-  async change(m:Manager,actor:Actor,task:Row,status:string,data:Row,recipient=task.assignee_id){
+  async change(m:Manager,actor:Actor,task:Row,status:string,data:Row,recipient=task.assignee_id,assignmentUnit?:string){
     const [root]=actor.abnormalExpenseTestMode?await m.query("SELECT test_batch_id FROM classified_expenses WHERE tenant_id=$1 AND id=$2::uuid",[actor.tenantId,task.root_id]):[];
     const recordedData=root?.test_batch_id?{...data,testExecution:{actualActorId:actor.userId,representedRole:task.payload?.role??task.kind,testBatchId:root.test_batch_id}}:data;
-    const [updated]=await m.query(`WITH changed AS (UPDATE classified_tasks SET status=$3,payload=payload||$4::jsonb,assignee_id=$5,
+    const [updated]=await m.query(`WITH changed AS (UPDATE classified_tasks SET status=$3,payload=payload||$4::jsonb,assignee_id=$5,unit_id=COALESCE($8::uuid,unit_id),
       version=version+1,updated_at=now(),updated_by=$6 WHERE tenant_id=$1 AND id=$2 AND version=$7 RETURNING *) SELECT * FROM changed`,
-      [actor.tenantId,task.id,status,JSON.stringify(recordedData),recipient,actor.userId,task.version]);
+      [actor.tenantId,task.id,status,JSON.stringify(recordedData),recipient,actor.userId,task.version,assignmentUnit??null]);
     if(!updated)throw new ConflictException('任务已更新，请刷新');
     await this.basics.auditIn(m,actor,resource,task.id,'classified.'+task.kind.toLowerCase(),task,updated);
     return updated as Row;
@@ -316,13 +332,14 @@ export class ClassifiedApplication {
         return {id};
       }
       if(resolveMissing){
-        only(data,[]);
-        const binding=await configured(m,tenant,task.payload.role);
-        const unit=task.kind==='DEPARTMENT'?binding?.department_id:task.unit_id;
-        const approver=await resolveDepartmentApprover(m,tenant,unit);
-        const recipient=['DEPARTMENT','PERSONAL'].includes(task.kind)?approver?.id:binding?.id;
-        if(!recipient)throw new ConflictException('权限审批人仍待配置');
-        const next=await this.change(m,actor,task,'PENDING',{approver},recipient);
+        only(data,['recipientId','unitId','roleVersion','departmentVersion']);
+        const {approver,preview}=await assignmentTarget(m,tenant,task,true);
+        if(!preview.recipientId)throw new ConflictException('尚无有效审批人，请先完成配置后刷新');
+        if(data.recipientId!==preview.recipientId||data.unitId!==preview.unitId||
+          data.roleVersion!==preview.roleVersion||data.departmentVersion!==preview.departmentVersion)
+          throw new ConflictException('审批人或配置已更新，请刷新后重新确认');
+        const next=await this.change(m,actor,task,'PENDING',{approver,assignment:preview},preview.recipientId,
+          task.kind==='DEPARTMENT'?preview.unitId:undefined);
         await this.notify(m,actor,root,next);
         return {id};
       }

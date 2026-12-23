@@ -1,7 +1,7 @@
 import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { buildDataScopeClause } from '../../common/filtering/data-scope';
 import { expenseAdmin,type ExpenseActor as Actor,type ExpenseRow as Row } from './abnormal-expense.policy';
-import { ClassifiedApplication,taskAccess } from './classified.application';
+import { assignmentTarget,ClassifiedApplication,taskAccess } from './classified.application';
 import { logisticsCan,logisticsField,LOGISTICS } from './extra-logistics.policy';
 import { appealAlreadyFiled,canAppeal,references } from './classified.domain';
 import { expenseUuid } from './abnormal-expense-basics.domain';
@@ -116,10 +116,16 @@ export async function classifiedDetail(basics:ClassifiedApplication['basics'],id
       const canWrite=mayTask(actor,true)&&root.status==='ACTIVE',testNow=await testClockIn(m,actor.tenantId,root.test_batch_id);
       const testCanActOnRoot=Boolean(actor.abnormalExpenseTestMode&&root.test_batch_id&&
         (await m.query("SELECT id FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND id=$2::uuid AND status='OPEN'",[actor.tenantId,root.test_batch_id])).length);
+      const assignments=new Map<string,Row>();
+      if(canWrite&&expenseAdmin(actor)&&!root.test_batch_id){
+        for(const task of selected.filter(t=>t.status==='CONFIG'&&t.assignee_id==null)){
+          assignments.set(task.id,(await assignmentTarget(m,actor.tenantId,task)).preview);
+        }
+      }
       const result=selected.map(t=>{
         const owned=t.assignee_id===actor.userId;
         const testCanAct=testCanActOnRoot;
-        const action=!canWrite?null:t.status==='CONFIG'&&expenseAdmin(actor)?'ASSIGN':!owned&&!testCanAct?null:
+        const action=!canWrite?null:t.status==='CONFIG'?(assignments.has(t.id)||testCanAct&&expenseAdmin(actor)?'ASSIGN':null):!owned&&!testCanAct?null:
           t.kind==='PERSONAL'&&t.status==='MANUAL'&&!t.payload.humanDecision?'REASSESS':
           t.kind==='DEPARTMENT'&&t.status==='VERIFY_SOURCE'?'VERIFY_SOURCE':
           t.kind==='FINAL'?canAppeal(t,testCanAct&&t.assignee_id?t.assignee_id:actor.userId!,testNow)?'APPEAL':null:
@@ -154,7 +160,7 @@ export async function classifiedDetail(basics:ClassifiedApplication['basics'],id
           delete payload.members;delete payload.posts;delete payload.analysis;delete payload.humanDecision;
         }
         const requiresDepartmentFact=t.kind==='PERSONAL'&&tasks.some(other=>other.kind==='PERSONAL'&&other.unit_id!==t.unit_id);
-        return {...t,payload,action,humanReview,appealCheck,requiresDepartmentFact};
+        return {...t,payload,action,assignment:assignments.get(t.id),humanReview,appealCheck,requiresDepartmentFact};
       });
       const admin=expenseAdmin(actor);
       const canRevise=root.status==='RETURNED'&&root.initiator_id===actor.userId&&logisticsCan(actor,'create')&&root.readable;

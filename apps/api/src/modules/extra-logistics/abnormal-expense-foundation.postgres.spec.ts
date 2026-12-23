@@ -1534,11 +1534,24 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     await expect(service.act(a.id,missing,randomUUID(),actor)).rejects.toMatchObject({status:409});
     await db.query('UPDATE organization_units SET approval_user_id=$2 WHERE id=$1',[primary,user]);
     expect(t.status).toBe('CONFIG');expect(t.action).toBe('ASSIGN');
-    const command=missing;
+    expect(t.assignment).toMatchObject({unitId:primary,recipientId:null,departmental:true});
+    const preview=async()=>{
+      const {recipientId,unitId,roleVersion,departmentVersion}=(await view.detail(a.id,actor)).tasks[0].assignment;
+      return {recipientId,unitId,roleVersion,departmentVersion};
+    };
+    const first=await preview();
+    expect(first.recipientId).toBe(user);
+    await expect(service.act(a.id,{...missing,data:{...first,recipientId:randomUUID()}},randomUUID(),actor)).rejects.toMatchObject({status:409});
+    await db.query('UPDATE organization_units SET version=version+1 WHERE id=$1',[primary]);
+    await expect(service.act(a.id,{...missing,data:first},randomUUID(),actor)).rejects.toMatchObject({status:409});
+    const command={...missing,data:await preview()};
     await expect(service.act(a.id,command,randomUUID(),{...actor,isSystemAdmin:false,permissions:[]})).rejects.toMatchObject({status:403});
     await service.act(a.id,command,randomUUID(),actor);
     const next=(await view.detail(a.id,actor)).tasks[0];
     expect(next.status).toBe('PENDING');expect(next.assignee_id).toBe(user);
+    expect(next.assignment).toBeUndefined();
+    expect(next.payload.assignment.recipientId).toBe(user);
+    expect(await db.query("SELECT id FROM notification_outbox WHERE tenant_id=$1 AND payload->>'taskId'=$2 AND payload->>'kind'='ASSIGNED'",[tenant,t.id])).toHaveLength(1);
     await expect(service.act(a.id,command,randomUUID(),actor)).rejects.toMatchObject({status:409});
   });
   it('V6.2 test batch - one named person plus vacant posts, dual receipt, five days, 5000 exactly',async()=>{

@@ -10,13 +10,14 @@ import { LogisticsSalesSelect } from './LogisticsSalesSelect';
 import { ExtraLogisticsConfiguration } from './ExtraLogisticsConfiguration';
 import { LegacyAbnormalHistory } from '../abnormal-cost/AbnormalCostPage';
 import { ResponsibilityHistoryNumber, ResponsibilityHistoryProvider } from './ResponsibilityHistory';
+import {ApprovalAssignment} from './ApprovalAssignment';
 import './classified.css';
 
 type Row=Record<string,any>;
 const base='/abnormal-expense/classified',filesUrl='/abnormal-expense/extra-logistics/files';
 const labels:Record<string,string>={DEPARTMENT:'部门责任判定表',PERSONAL:'个人费用判定表',FINAL:'最终判定表',APPEAL:'申诉单',REVIEW:'整单责任汇总审批'};
 const status:Record<string,string>={RETURNED:'待重新提交',WITHDRAWN:'已撤销',VOID:'已作废',SUPERSEDED:'历史版本',VERIFY_SOURCE:'原部门待复核',CORRECTION_REQUIRED:'原判定需更正',ACTIVE:'处理中',ARCHIVED:'已归档',CONFIG:'待配置',PENDING:'待处理',PROPOSED:'拟判定',DONE:'已完成',MAPPING:'待匹配部门',AI_PENDING:'待分析',RUNNING:'分析中',MANUAL:'待人工核验',FAILED:'分析失败',APPEALING:'申诉中',REJUDGE:'待重新判定',REJECTED:'申诉驳回',EFFECTIVE:'已生效',RESOLVED:'已处理'};
-const actions:Record<string,string>={VERIFY_SOURCE:'复核原部门责任',REASSESS:'补充证据重新判定',ASSIGN:'重新解析审批人',DEPARTMENT:'提交部门判定',MAP:'确认部门匹配',PERSONAL:'提交 AI 判定',APPEAL:'发起申诉流程',DECIDE:'提交审批意见',APPROVE:'整单审核通过',RETRY:'重试 AI 判定'};
+const actions:Record<string,string>={VERIFY_SOURCE:'复核原部门责任',REASSESS:'补充证据重新判定',ASSIGN:'设置审批人',DEPARTMENT:'提交部门判定',MAP:'确认部门匹配',PERSONAL:'提交 AI 判定',APPEAL:'发起申诉流程',DECIDE:'提交审批意见',APPROVE:'整单审核通过',RETRY:'重试 AI 判定'};
 const roleName=(id:string)=>abnormalDepartmentRoleOptions.find(r=>r.value===id)?.label??id;
 const choices=(rows:Row[])=>rows.map(u=>({value:u.id,label:u.pathLabel}));
 const required=[{required:true,message:'请填写此项'}];
@@ -164,7 +165,7 @@ export function JudgmentReview({analysis}:{analysis:Row}){
 function TaskDetails({root,task:t}:{root:Row;task:Row}){
   const p=t.payload;
   return <>
-    <p>{[t.number,t.recipient??(t.kind==='FINAL'?'无':'待配置'),p.category,p.category?t.ratio+'%':null,p.unit,p.label,t.amount+' 元',status[t.status]].filter(Boolean).join(' · ')}</p>
+    <p>{[t.number,t.recipient??(t.kind==='FINAL'?'无':t.status==='CONFIG'?null:'待配置'),p.category,p.category?t.ratio+'%':null,p.unit,p.label,t.amount+' 元',status[t.status]].filter(Boolean).join(' · ')}</p>
     {p.role&&['APPEAL','REVIEW'].includes(t.kind)&&<p>审批环节 · {({LIU_LIQIU:'刘丽秋',ZHU_YONGYUAN:'朱永远',GENERAL_MANAGER:'总经理'} as Row)[p.role]}</p>}
     {p.reviewReason&&<p>复核原因 · {p.reviewReason}</p>}
     {p.supplement&&<><p>补充依据 · {p.supplement.opinion}</p><Files value={p.sopFiles} root={root.id}/></>}
@@ -300,7 +301,7 @@ export function ClassifiedPage(){
     try{
       const body=revision?{expectedVersion:revision.version,values:data}:creating?data:{taskId:task?.id,action:task?.action,expectedVersion:task?.version,data};
       await api(base+(revision?'/'+id+'/resubmit':creating?'':'/'+id+'/actions'),{method:'POST',headers:{'Idempotency-Key':key.current},body:JSON.stringify(body)});
-      message.success('已提交');close();await rows.refetch();if(id)await detail.refetch();
+      message.success(task?.action==='ASSIGN'?'已分派审批任务':'已提交');close();await rows.refetch();if(id)await detail.refetch();
     }catch(e){setError((e as Error).message);}finally{setBusy(false);}
   };
   const taskOptions=['PERSONAL','DEPARTMENT','MAP'].includes(task?.action);
@@ -338,13 +339,15 @@ export function ClassifiedPage(){
           </div>)}</section>;
         })}</>:'正在读取…'}
     </Modal>
-    <Modal open={creating||!!task} maskClosable={false} destroyOnHidden centered width={1240} className="classified-modal"
+    {task?.action==='ASSIGN'&&id&&<ApprovalAssignment key={task.id} rootId={id} task={task} busy={busy} error={error}
+      onCancel={close} onConfirm={data=>void submit(data)} clearError={()=>setError('')}/>}
+    <Modal open={creating||!!task&&task.action!=='ASSIGN'} maskClosable={false} destroyOnHidden centered width={1240} className="classified-modal"
       title={revision?'修订异常费用申请':creating?'新增异常费用申请':actions[task?.action]} okText="确认提交" cancelText="取消" onCancel={close}
       confirmLoading={busy} okButtonProps={{disabled:!ready}} onOk={()=>form.submit()}>
       {error&&<Alert type="error" message={error}/>}
       {(creating||taskOptions)&&options.error&&<Alert type="error" message={options.error.message}/>}
       {ready&&<Form layout="vertical" form={form} clearOnDestroy onFinish={values=>void submit(values)} initialValues={revision?{...revision.application,selected:revision.application.categories.map((c:Row)=>c.id),ratios:Object.fromEntries(revision.application.categories.map((c:Row)=>[c.id,c.ratio]))}:creating?{quantity:0,departmentId:o!.own.length===1?o!.own[0].id:undefined}:{}}>
-        {creating?<ApplicationFields options={o!} original={revision} testClock={batch?.test_clock_at}/>:task&&root&&<>
+        {creating?<ApplicationFields options={o!} original={revision} testClock={batch?.test_clock_at}/>:task&&task.action!=='ASSIGN'&&root&&<>
           <ReadonlyApplication root={root}/>
           {['REVIEW','APPEAL'].includes(task.kind)&&<Collapse items={[{key:'related',label:task.kind==='REVIEW'?'查看部门、人员、最终判定和全部申诉明细':'原判定及责任依据',children:root.tasks.filter((other:Row)=>task.kind==='REVIEW'?other.kind!=='REVIEW':other.id===task.parent_id).map((other:Row)=><div className="classified-task" key={other.id}><b>{labels[other.kind]}</b><TaskDetails task={other} root={root}/></div>)}]}/>}
           <TaskDetails root={root} task={task}/>
