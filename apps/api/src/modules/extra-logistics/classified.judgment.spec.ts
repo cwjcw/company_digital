@@ -1,7 +1,8 @@
 import { abnormalNatureRules,abnormalPersonnelReferences } from '@kdos/contracts';
 import { AiCallError } from '../../integrations/ai/ai-model.client';
 import { positions } from './classified.domain';
-import { assessFlash,reviewReasons } from './classified.judgment';
+import { decodeClassified } from './classified.validation';
+import { assessFlash,checkJudgment,reviewReasons } from './classified.judgment';
 import { approvedCases,historyProjection } from './classified.casebook';
 import type { ExpenseRow as Row } from './abnormal-expense.policy';
 
@@ -139,5 +140,89 @@ describe('classified expense Flash review',()=>{
     expect(h.subjects).toEqual([{person:1,total:null,category:null,verifiedTotal:7,verifiedCategory:2}]);
     expect(h.checks).toEqual([]);expect(JSON.stringify(h)).not.toContain('opaque');
     expect(await approvedCases({} as never,'tenant',{},history as never,[])).toEqual([]);
+  });
+});
+
+describe('v6.4 validation and parallel execution',()=>{
+  it('normalizes only exact JSON integer tokens before existing checks',()=>{
+    const {task,evidence,answer}=sample();
+    const canonical={...answer,posts:answer.posts.map((p:Row)=>({...p,ratio:String(Number(p.ratio))}))};
+    const raw=JSON.stringify({...answer,natureClause:5,posts:answer.posts.map((p:Row)=>({...p,ratio:Number(p.ratio)}))});
+    const norm=decodeClassified(raw);
+    expect(norm.normalizedFields).toHaveLength(7);
+    expect(checkJudgment(norm.content,evidence,task).allocation).toEqual(checkJudgment(canonical,evidence,task).allocation);
+    expect(decodeClassified('{"review":false,"natureClause":5.00000000000000001}').normalizedFields).toEqual([]);
+    for(const token of ['-0','2e1','20.00000000000000001','-5','101','20.5']){
+      const bad=decodeClassified(raw.replace('"ratio":20','"ratio":'+token));
+      expect(bad.normalizedFields).not.toContain('posts[0].ratio');
+      expect(()=>checkJudgment(bad.content,evidence,task)).toThrow('AI_INVALID_OUTPUT');
+    }
+  });
+  it('does not turn a missing reference into a citation or copy an untrusted field into a retry prompt',async()=>{
+    const {answer,run}=sample();
+    const bad=structuredClone(answer);bad.posts[0].evidence=['never_send_this_again'];
+    const r=await run([bad,answer]);
+    expect(r.state).toBe('DONE');
+    expect(r.usage.calls[0].validation).toEqual({path:'posts[0].evidence',code:'SOURCE_REQUIRED',expected:'array',actual:'array'});
+    expect(r.sent[1]!.system).toContain('posts[0].evidence');
+    expect(JSON.stringify(r.usage)).not.toContain('never_send_this_again');
+    expect(JSON.stringify(r.sent)).not.toContain('never_send_this_again');
+    expect(r.sent[0]!.input.outputSlots.posts).toHaveLength(6);
+    expect(r.sent[0]!.input.outputSlots.findings).toEqual([{id:'SOURCE_0',role:'PMC',clause:'7.2.3'}]);
+  });
+  it('waits for both independent calls even when the review completes first',async()=>{
+    const {task,evidence,answer}=sample();evidence.departmentCount=2;
+    let release!:()=>void;const block=new Promise<void>(done=>{release=done;});
+    let n=0;
+    const result=await assessFlash(task,evidence,{complete:async(_a:string,sys:string,input:Row)=>{
+      const i=++n;
+      if(i===1){input.sources[0].localFact='mutated';await block;}
+      else{expect(sys).toContain('独立执行复核');expect(input.sources[0].localFact).not.toBe('mutated');release();}
+      return {content:answer,inputTokens:i,outputTokens:7,finishedAt:i===1?'2026-01-01T00:01:02Z':'2026-01-01T00:01:01Z'};
+    }} as never,async()=>{});
+    expect(n).toBe(2);
+    expect(result.usage).toMatchObject({parallel:true,input:3,finishedAt:'2026-01-01T00:01:02Z'});
+    expect(result.state).toBe('DONE');
+  });
+  it('respects the single shared retry without retrying a paired manual decision or returning a partial allocation',async()=>{
+    const {evidence,answer,run}=sample();evidence.departmentCount=2;
+    const both=await run([{},{}]);
+    expect(both.state).toBe('FAILED');expect(both.sent).toHaveLength(2);
+    const stop=await run([{review:true,reason:'请核实'},{}]);
+    expect(stop.state).toBe('MANUAL');expect(stop.sent).toHaveLength(2);
+    const failed=await run([answer,{},{}]);
+    expect(failed.state).toBe('FAILED');expect(failed.sent).toHaveLength(3);
+    expect(failed.allocation).toBeUndefined();
+    for(const responses of [[answer,{},answer],[{},answer,answer]]){
+      const ok=await run(responses);
+      expect(ok.state).toBe('DONE');expect(ok.usage.calls).toHaveLength(3);
+      expect(ok.usage.parallel).toBe(true);
+    }
+  });
+  it('rechecks authority at the join and blocks results after permission or revision changes',async()=>{
+    const {evidence,answer,run}=sample();evidence.departmentCount=2;let checks=0;
+    const r=await run([answer,answer],async()=>{if(++checks===5)throw new AiCallError('AI_AUTHORIZATION_CHANGED');});
+    expect(r.output.error).toBe('AI_AUTHORIZATION_CHANGED');expect(r.state).toBe('FAILED');expect(r.allocation).toBeUndefined();
+  });
+  it('does not retry a manual or denied parallel result',async()=>{
+    const {evidence,answer,run}=sample();evidence.supplement='new evidence';
+    const r=await run([answer,new AiCallError('AI_AUTHORIZATION_CHANGED')]);
+    expect(r.output.error).toBe('AI_AUTHORIZATION_CHANGED');
+    expect(r.sent).toHaveLength(2);expect(r.allocation).toBeUndefined();
+  });
+
+  it('records only safe type details and preserves provider usage for a truncated completion',async()=>{
+    const {answer,run}=sample();
+    const bad=structuredClone(answer);bad.posts[2].ratio=10.251;
+    const a=await run([bad,answer]);
+    expect(a.usage.calls[0].validation).toEqual({path:'posts[2].ratio',code:'DECIMAL_STRING',expected:'string',actual:'number'});
+    const b=await run([new AiCallError('AI_INVALID_OUTPUT',false,'TRUNCATED',{input:17,output:8192}),answer]);
+    expect(b.usage).toMatchObject({input:28,output:8199});
+    expect(b.usage.calls[0]).toMatchObject({elapsedMs:expect.any(Number),validation:{path:'response',code:'TRUNCATED'}});
+  });
+  it('keeps an SOP-only escalation sequential when the first result already requests evidence',async()=>{
+    const {run,evidence}=sample();evidence.sources[0].sopStatus='待查';evidence.sources[0].sop='';
+    const r=await run([{review:true,reason:'需核培训记录'}]);
+    expect(r.usage.parallel).toBe(false);expect(r.sent).toHaveLength(1);expect(r.state).toBe('MANUAL');
   });
 });

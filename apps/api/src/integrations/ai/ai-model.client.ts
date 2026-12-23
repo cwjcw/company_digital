@@ -6,10 +6,10 @@ import { parseDocument } from 'yaml';
 
 export type AiFailureCode='AI_CONFIG_UNAVAILABLE'|'AI_CONFIG_INVALID'|'AI_KEY_NOT_CONFIGURED'|'AI_KEY_PERMISSIONS'|'AI_PROVIDER_UNAVAILABLE'|'AI_MODEL_UNAVAILABLE'|'AI_RATE_LIMITED'|'AI_UNAUTHORIZED'|'AI_INVALID_OUTPUT'|'AI_TIMEOUT'|'AI_EVIDENCE_UNAVAILABLE'|'AI_INSTRUCTIONS_UNAVAILABLE'|'AI_WORKFLOW_UNAVAILABLE'|'AI_AUTHORIZATION_CHANGED';
 export class AiCallError extends Error {
-  constructor(readonly code:AiFailureCode,readonly retryable=false){super(code);this.name='AiCallError';}
+  constructor(readonly code:AiFailureCode,readonly retryable=false,readonly formatFailure?:'ENVELOPE'|'TRUNCATED'|'NO_CONTENT'|'JSON'|'SIZE',readonly tokenUsage?:{input:number|null;output:number|null}){super(code);this.name='AiCallError';}
 }
 export type ModelConfiguration={provider:string;modelId:string;displayName:string;baseUrl:string;keyRefs:string[];activeKeyRef:string};
-export type AiCompletion={modelId:string;provider:string;content:unknown;inputTokens:number|null;outputTokens:number|null;startedAt:string;finishedAt:string;providerRequestId:string|null};
+export type AiCompletion={normalizedFields?:string[];modelId:string;provider:string;content:unknown;inputTokens:number|null;outputTokens:number|null;startedAt:string;finishedAt:string;providerRequestId:string|null};
 
 /** Only the server integration adapter reads the secret. No model/tool receives it. */
 export async function restrictedFile(filename:string,missing:AiFailureCode):Promise<string>{
@@ -62,9 +62,12 @@ export async function loadAiModel(root:string,alias:string):Promise<{model:Model
   if(!key||key.length<16||key.length>512)throw new AiCallError('AI_KEY_NOT_CONFIGURED');
   return {model,key};
 }
+// Optional decoder sees only the bounded completion, never the response envelope or headers.
+export type CompletionDecoder=(json:string)=>{content:unknown;normalizedFields?:string[]};
+
 @Injectable()
 export class AiModelClient {
-  async complete(alias:string,systemInstructions:string,evidence:unknown):Promise<AiCompletion>{
+  async complete(alias:string,systemInstructions:string,evidence:unknown,decode?:CompletionDecoder):Promise<AiCompletion>{
     const {model,key}=await loadAiModel(process.env.KDOS_AI_KEY_ROOT??'/data/work/APIKEY/AI_KEY',alias);
     const serialized=JSON.stringify(evidence);
     if(Buffer.byteLength(serialized)>500000||systemInstructions.length>50000)throw new AiCallError('AI_CONFIG_INVALID');
@@ -80,15 +83,25 @@ export class AiModelClient {
       throw new AiCallError('AI_PROVIDER_UNAVAILABLE',response.status>=500);
     }
     // Bounded streaming read; never log provider error bodies or business inputs.
-    const reader=response.body?.getReader();if(!reader)throw new AiCallError('AI_INVALID_OUTPUT');
+    const reader=response.body?.getReader();if(!reader)throw new AiCallError('AI_INVALID_OUTPUT',false,'NO_CONTENT');
     const chunks:Uint8Array[]=[];let length=0;
-    try{while(true){const {done,value}=await reader.read();if(done)break;length+=value.byteLength;if(length>1000000)throw new AiCallError('AI_INVALID_OUTPUT');chunks.push(value);}}
-    finally{await reader.cancel();}
+    try{while(true){const {done,value}=await reader.read();if(done)break;length+=value.byteLength;if(length>1000000)throw new AiCallError('AI_INVALID_OUTPUT',false,'SIZE');chunks.push(value);}}
+    catch(err){
+      if(err instanceof AiCallError)throw err;
+      if(['TimeoutError','AbortError'].includes((err as Error)?.name))throw new AiCallError('AI_TIMEOUT',true);
+      throw new AiCallError('AI_PROVIDER_UNAVAILABLE',true);
+    }finally{await reader.cancel().catch(()=>undefined);}
     let result:{choices?:Array<{finish_reason?:string;message?:{content?:string}}> ;usage?:{prompt_tokens?:number;completion_tokens?:number}};
-    try{result=JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{throw new AiCallError('AI_INVALID_OUTPUT');}
-    const choice=result?.choices?.[0];if(choice?.finish_reason!=='stop'||typeof choice.message?.content!=='string')throw new AiCallError('AI_INVALID_OUTPUT');
-    let content:unknown;try{content=JSON.parse(choice.message.content);}catch{throw new AiCallError('AI_INVALID_OUTPUT');}
+    try{result=JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{throw new AiCallError('AI_INVALID_OUTPUT',false,'ENVELOPE');}
     const tokens=(n:unknown)=>typeof n==='number'&&Number.isSafeInteger(n)&&n>=0?n:null;
-    return {modelId:model.modelId,provider:model.provider,content,inputTokens:tokens(result.usage?.prompt_tokens),outputTokens:tokens(result.usage?.completion_tokens),startedAt,finishedAt:new Date().toISOString(),providerRequestId:response.headers.get('x-request-id')?.slice(0,200)??null};
+    const usage={input:tokens(result?.usage?.prompt_tokens),output:tokens(result?.usage?.completion_tokens)};
+    const choice=result?.choices?.[0];
+    if(choice?.finish_reason!=='stop'||typeof choice.message?.content!=='string')
+      throw new AiCallError('AI_INVALID_OUTPUT',false,choice?.finish_reason==='length'?'TRUNCATED':'NO_CONTENT',usage);
+    let parsed:ReturnType<CompletionDecoder>;
+    try{
+      parsed=decode?decode(choice.message.content):{content:JSON.parse(choice.message.content)};
+    }catch{throw new AiCallError('AI_INVALID_OUTPUT',false,'JSON',usage);}
+    return {modelId:model.modelId,provider:model.provider,...parsed,inputTokens:tokens(result.usage?.prompt_tokens),outputTokens:tokens(result.usage?.completion_tokens),startedAt,finishedAt:new Date().toISOString(),providerRequestId:response.headers.get('x-request-id')?.slice(0,200)??null};
   }
 }
