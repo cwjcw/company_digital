@@ -631,7 +631,8 @@ export class MasterPlanSpreadsheetService {
   private pendingImportFields(actor: MasterPlanActor) {
     const canRead = hasMasterPlanPermission(actor, "mps-process-reports", "read");
     const canCreate = hasMasterPlanPermission(actor, "mps-process-reports", "create");
-    return processReportPendingFields().filter((field) => field.input ? canCreate : canRead);
+    // Derived display state is not part of the editable import contract.
+    return processReportPendingFields().filter((field) => field.key !== "e10CloseStatus" && (field.input ? canCreate : canRead));
   }
 
   /**

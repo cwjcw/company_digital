@@ -78,6 +78,10 @@ function FieldInput({ field, resource, organizations = [], users = [], weeklyPla
 }
 
 function display(value: unknown, field: TablePermissionFieldDefinition, row: any) {
+  if (field.key === "e10CloseStatus") {
+    if (value === "指定结束" || value === "部分指定结束") return <Tag color={value === "指定结束" ? "red" : "orange"}>{value}</Tag>;
+    return <span>{String(value ?? "待核实")}</span>;
+  }
   if (field.key === "weeklyPlanState") return <Tag color={({ "待完善": "default", "已具备条件，等待自动同步": "processing", "同步失败": "warning", "生成受阻": "error", "已进入周计划": "success" } as Record<string, string>)[String(value)]}>{value ? String(value) : "—"}</Tag>;
   if (field.key === "weeklyPlanMissingFields") return value ? `缺少：${String(value)}` : "—";
   if (field.key === "weeklyPlanGenerationIssue") return value ? <Tag color="error">同步提示：{String(value)}</Tag> : "—";
@@ -281,6 +285,7 @@ function masterPlanColumnWidth(field: TablePermissionFieldDefinition, density: "
   const normalWidth = Math.max(105, Math.min(240, field.label.length * 18 + 54));
   if (density !== "compact") return normalWidth;
   if (field.key === "orderNumber") return 132;
+  if (field.key === "e10CloseStatus") return 148;
   if (field.key === "itemCode") return 120;
   if (field.key === "itemName") return 150;
   if (["remark", "processingRemark"].includes(field.key)) return 180;

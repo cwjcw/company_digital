@@ -27,10 +27,10 @@ const task = {
 describe("KN-PR-001 pending process reporting view", () => {
   it("defines the pending view fields once, in the approved order, with the reporting inputs", () => {
     expect(PROCESS_REPORT_PENDING_FIELDS.map((field) => field.label)).toEqual([
-      "事业部", "订单编号", "品项编码", "品项名称", "工序", "计划数量", "累计报工", "剩余数量", "本次报工数量", "生产日期", "异常"
+      "事业部", "订单编号", "品项编码", "E10结束状态", "品项名称", "工序", "计划数量", "累计报工", "剩余数量", "本次报工数量", "生产日期", "异常"
     ]);
     expect(PROCESS_REPORT_PENDING_FIELDS.map((field) => field.key)).toEqual([
-      "divisionId", "orderNumber", "itemCode", "itemName", "processCode", "plannedQuantity",
+      "divisionId", "orderNumber", "itemCode", "e10CloseStatus", "itemName", "processCode", "plannedQuantity",
       "cumulativeReportedQuantity", "remainingQuantity", "productionQuantity", "productionDate", "exceptionText"
     ]);
     const fields = processReportPendingFields();
@@ -48,7 +48,7 @@ describe("KN-PR-001 pending process reporting view", () => {
 
   it("projects pending tasks from weekly process tasks and sums actual reports for cumulative and remaining", async () => {
     const query = jest.fn(async (...args: [string, unknown[]?]) => args[0].includes("count(*)") ? [{ count: 1 }] : [{ ...task, canUpdate: false, canDelete: false, pendingTask: true }]);
-    const result = await new MasterPlanQueryService({ query } as never, directory as never).list("mps-process-reports", { view: "PENDING" }, admin);
+    const result = await new MasterPlanQueryService(readDatabase(query) as never, directory as never).list("mps-process-reports", { view: "PENDING" }, admin);
     const sql = query.mock.calls.map(([statement]) => String(statement)).join(" ");
     const dataSql = query.mock.calls.map(([statement]) => String(statement)).find((statement) => statement.startsWith("WITH record AS") && statement.includes("pendingTask")) ?? "";
 
@@ -74,7 +74,7 @@ describe("KN-PR-001 pending process reporting view", () => {
       { ...task, id: "task-a", divisionId: "div-a" }, { ...task, id: "task-b", divisionId: "div-b" },
       { ...task, id: "task-disabled", divisionId: "div-disabled", divisionName: "事业部停用" }
     ]);
-    const result = await new MasterPlanQueryService({ query } as never, directory as never).list("mps-process-reports", { view: "PENDING", search: "事业部乙" }, admin);
+    const result = await new MasterPlanQueryService(readDatabase(query) as never, directory as never).list("mps-process-reports", { view: "PENDING", search: "事业部乙" }, admin);
     expect(result.visibleFields[0]).toBe("divisionId");
     expect(result.rows.map((row: Record<string, unknown>) => [row.divisionId, row.divisionName])).toEqual([
       ["div-a", "集团 / 事业部甲"], ["div-b", "集团 / 事业部乙"], ["div-disabled", "事业部停用"]
@@ -91,7 +91,7 @@ describe("KN-PR-001 pending process reporting view", () => {
       rules: [{ fieldKey: "divisionId", operator: "EQ", value: divisionId }]
     }]);
     const query = jest.fn(async (...args: [string, unknown[]?]) => args[0].includes("count(*)") ? [{ count: 1 }] : [{ ...task, canUpdate: false, canDelete: false, pendingTask: true }]);
-    const result = await new MasterPlanQueryService({ query } as never, directory as never).list("mps-process-reports", { view: "PENDING" }, scopedReader);
+    const result = await new MasterPlanQueryService(readDatabase(query) as never, directory as never).list("mps-process-reports", { view: "PENDING" }, scopedReader);
     const statements = query.mock.calls.map(([statement]) => String(statement)).join(" ");
 
     expect(result.visibleFields).toEqual(expect.arrayContaining(["cumulativeReportedQuantity", "remainingQuantity"]));
@@ -104,14 +104,14 @@ describe("KN-PR-001 pending process reporting view", () => {
   it("denies pending task queries when the actor lacks resource read permission", async () => {
     const query = jest.fn();
     const noRead = actor(["mps-process-reports:remainingQuantity:read"]);
-    await expect(new MasterPlanQueryService({ query } as never, directory as never).list("mps-process-reports", { view: "PENDING" }, noRead))
+    await expect(new MasterPlanQueryService(readDatabase(query) as never, directory as never).list("mps-process-reports", { view: "PENDING" }, noRead))
       .rejects.toThrow("当前权限组没有该表查看权限");
     expect(query).not.toHaveBeenCalled();
   });
 
   it("keeps pending tasks read-only except the two reporting inputs and never exposes an action column", async () => {
     const query = jest.fn(async (...args: [string, unknown[]?]) => args[0].includes("count(*)") ? [{ count: 1 }] : [{ ...task, canUpdate: false, canDelete: false, pendingTask: true }]);
-    const result = await new MasterPlanQueryService({ query } as never, directory as never).list("mps-process-reports", { view: "PENDING" }, admin);
+    const result = await new MasterPlanQueryService(readDatabase(query) as never, directory as never).list("mps-process-reports", { view: "PENDING" }, admin);
 
     expect(result.rows[0]).toMatchObject({ canUpdate: false, canDelete: false, pendingTask: true });
     expect(result.visibleFields).not.toContain("__rowActions");
@@ -284,3 +284,8 @@ describe("KN-PR-001 actual process reports", () => {
     /* 周计划来源及标准工序名称由服务端写入必需的报工身份字段，不信任前端提供。 */
   });
 });
+
+function readDatabase(query: jest.Mock) {
+  return {query,transaction:async (_level:string,work:(manager:unknown)=>unknown) =>
+    work({query:(sql:string,params:unknown[])=>sql.startsWith("SET TRANSACTION")||sql.startsWith("SELECT set_config")?Promise.resolve([]):query(sql,params)})};
+}

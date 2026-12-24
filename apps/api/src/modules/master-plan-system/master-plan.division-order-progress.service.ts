@@ -1,3 +1,4 @@
+import { e10CloseSql } from "./e10-close-status";
 import { BadRequestException, ForbiddenException, Injectable, ServiceUnavailableException } from "@nestjs/common";
 import { DataSource } from "typeorm";
 import { buildDataScopeClause } from "../../common/filtering/data-scope";
@@ -18,14 +19,14 @@ export type MpsDivisionReportCode = keyof typeof MPS_DIVISION_ORDER_PROGRESS_CON
 export const mpsDivisionOrderProgressMaxExportRows = 50000;
 const processColumns = { welding: "welding_quantity", blank: "blank_quantity", surfaceTreatment: "surface_treatment_quantity", packaging: "packaging_quantity" } as const;
 const sortable: Record<string,string> = {
-  customerCode:"customer_code", orderNumber:"order_number", itemCode:"item_code", itemName:"item_name", orderDate:"order_date",
+  e10CloseStatus:"e10_close_status", customerCode:"customer_code", orderNumber:"order_number", itemCode:"item_code", itemName:"item_name", orderDate:"order_date",
   expectedShippingDate:"expected_shipping_date", orderQuantity:"order_quantity", reviewDueDate:"review_due_date",
   weldingQuantity:"welding_quantity", blankQuantity:"blank_quantity",
   surfaceTreatmentQuantity:"surface_treatment_quantity", packagingQuantity:"packaging_quantity", inboundQuantity:"inbound_quantity",
   productionStatus:"production_status"
 };
 const filterExpressions: Record<string,string> = {
-  customerCode:"customer_code", orderNumber:"order_number", itemCode:"item_code", itemName:"item_name",
+  e10CloseStatus:"e10_close_status", customerCode:"customer_code", orderNumber:"order_number", itemCode:"item_code", itemName:"item_name",
   orderDate:"order_date", expectedShippingDate:"expected_shipping_date", orderQuantity:"order_quantity", reviewDueDate:"review_due_date",
   weldingQuantity:"welding_quantity", blankQuantity:"blank_quantity", surfaceTreatmentQuantity:"surface_treatment_quantity", packagingQuantity:"packaging_quantity",
   inboundQuantity:"CASE WHEN inbound_source_count=0 THEN 0::numeric WHEN inbound_verified THEN COALESCE(inbound_quantity,0) ELSE NULL END",
@@ -57,6 +58,7 @@ export class MasterPlanDivisionOrderProgressService {
   canReadFilterField(actor: TableFilterActor, field:string){
     const principal:MasterPlanActor={tenantId:actor.tenantId,userId:actor.userId,username:actor.username??"",permissions:actor.permissions,
       isSystemAdmin:actor.isSystemAdmin,moduleAdminCodes:actor.moduleAdminCodes,tableDataScopes:actor.tableDataScopes??[],requestId:"",source:"system"};
+    if(field==="e10CloseStatus")return hasMasterPlanFieldPermission(principal,mpsDivisionOrderProgressResource,"orderNumber","read");
     if(field==="productionStatus")return hasMasterPlanFieldPermission(principal,mpsDivisionOrderProgressResource,"orderQuantity","read")
       &&hasMasterPlanFieldPermission(principal,mpsDivisionOrderProgressResource,"inboundQuantity","read");
     return hasMasterPlanFieldPermission(principal,mpsDivisionOrderProgressResource,field,"read");
@@ -213,7 +215,7 @@ export class MasterPlanDivisionOrderProgressService {
         GROUP BY a.id
       ),
       fact_rows AS MATERIALIZED (
-        SELECT a.*,bi.base_plan_count,br.unfinished_base_count,br.review_due_date,br.review_due_tooltip,pr.welding_quantity,pr.blank_quantity,pr.surface_treatment_quantity,pr.packaging_quantity,
+        SELECT a.*,${e10CloseSql("a")} e10_close_status,bi.base_plan_count,br.unfinished_base_count,br.review_due_date,br.review_due_tooltip,pr.welding_quantity,pr.blank_quantity,pr.surface_treatment_quantity,pr.packaging_quantity,
           ir.row_count inbound_source_count,ir.trusted inbound_verified,ir.quantity inbound_quantity,
           CASE WHEN a.order_quantity>0 AND (COALESCE(ir.row_count,0)=0 OR ir.trusted IS TRUE)
             AND COALESCE(ir.quantity,0)>=a.order_quantity THEN '已完成' ELSE '未完成' END production_status
@@ -240,12 +242,12 @@ export class MasterPlanDivisionOrderProgressService {
     const config=MPS_DIVISION_ORDER_PROGRESS_CONFIGS[report as MpsDivisionReportCode],q=this.normalize(input);
     const readableFields=mpsDivisionOrderProgressFieldKeys.filter(key=>key==="productionStatus"
       ? hasMasterPlanFieldPermission(actor,mpsDivisionOrderProgressResource,"orderQuantity","read")&&hasMasterPlanFieldPermission(actor,mpsDivisionOrderProgressResource,"inboundQuantity","read")
-      : hasMasterPlanFieldPermission(actor,mpsDivisionOrderProgressResource,key,"read"));
+      : hasMasterPlanFieldPermission(actor,mpsDivisionOrderProgressResource,key==="e10CloseStatus"?"orderNumber":key,"read"));
     if(readableFields.length!==mpsDivisionOrderProgressFieldKeys.length)throw new ForbiddenException("没有报表所需的字段查看权限");
     const params:unknown[]=[actor.tenantId],source=this.sourceCtes(actor,config.divisionId,params,action);
     const businessWhere=this.filters(q,source.bind);
     const compiler=new SqlFilterCompiler(tablePermissionFieldsFor(mpsDivisionOrderProgressResource),filterExpressions,
-      key=>hasMasterPlanFieldPermission(actor,mpsDivisionOrderProgressResource,key,"read"));
+      key=>hasMasterPlanFieldPermission(actor,mpsDivisionOrderProgressResource,key==="e10CloseStatus"?"orderNumber":key,"read"));
     const advancedWhere=compiler.compile(q.filterGroup,params);
     const selectedWhere=q.ids?.length?`id=ANY(${source.bind(q.ids)}::uuid[])`:"true";
     const clauses=[businessWhere.replace(/^WHERE\s+/i,""),advancedWhere,selectedWhere].filter(part=>part&&part!=="true");
@@ -256,7 +258,7 @@ export class MasterPlanDivisionOrderProgressService {
       diagnostic AS (SELECT count(*) FILTER(WHERE base_plan_count IS NULL)::int base_unlinked,
         count(*) FILTER(WHERE unfinished_base_count>0 AND review_due_date IS NULL)::int base_due_date_missing,
         count(*) FILTER(WHERE inbound_source_count>0 AND inbound_verified IS DISTINCT FROM true)::int inbound_unverified FROM filtered),
-      rows AS (SELECT id::text id,customer_code "customerCode",order_number "orderNumber",item_code "itemCode",item_name "itemName",
+      rows AS (SELECT id::text id,e10_close_status "e10CloseStatus",customer_code "customerCode",order_number "orderNumber",item_code "itemCode",item_name "itemName",
         order_date::text "orderDate",expected_shipping_date::text "expectedShippingDate",
         order_quantity::text "orderQuantity",review_due_date::text "reviewDueDate",
         review_due_tooltip "reviewDueTooltip",welding_quantity::text "weldingQuantity",blank_quantity::text "blankQuantity",
@@ -283,7 +285,7 @@ export class MasterPlanDivisionOrderProgressService {
       const status=bom.statuses.get(String(row.itemCode))??"NO_BOM";
       const drawing=status==="HAS_BOM"?"Y":"N";
       const val=(key:string)=>row[key]==null?null:String(row[key]);
-      return {id:String(row.id),customerCode:val("customerCode"),orderNumber:val("orderNumber"),itemCode:val("itemCode"),itemName:val("itemName"),
+      return {id:String(row.id),e10CloseStatus:val("e10CloseStatus"),customerCode:val("customerCode"),orderNumber:val("orderNumber"),itemCode:val("itemCode"),itemName:val("itemName"),
         orderDate:val("orderDate"),expectedShippingDate:val("expectedShippingDate"),orderQuantity:val("orderQuantity"),reviewDueDate:val("reviewDueDate"),
         drawing,materialReady:"N",cutting:"N",weldingQuantity:val("weldingQuantity")??"0",blankQuantity:val("blankQuantity")??"0",
         surfaceTreatmentQuantity:val("surfaceTreatmentQuantity")??"0",packagingQuantity:val("packagingQuantity")??"0",inboundQuantity:val("inboundQuantity"),

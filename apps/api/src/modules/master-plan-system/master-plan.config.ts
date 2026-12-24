@@ -1,3 +1,4 @@
+import { closeColumn } from "./e10-close-status";
 import { weeklyLifecycleExecutableSql } from "./master-plan.lifecycle-sql";
 import { mpsPlanLifecycleOptions, tablePermissionFieldsFor, tableSupportFieldsFor, type TablePermissionFieldDefinition, type TableResourceCode } from "@kdos/contracts";
 import { modelAgeOptions, productAttributeOptions, standardProcesses, surfaceNatureOptions } from "@tracker/shared";
@@ -240,6 +241,7 @@ export function columnsFor(resource: MasterPlanResource, baseExport = false): Re
     /* KN-MPS-UI-001：辅助计算字段只用于行投影（例如生产进度 Tooltip 的累计报工），不是业务列。 */
     ...Object.fromEntries(tableSupportFieldsFor(resource.code).map((field) => [field.key, camelToSnake(field.key)])),
     ...virtualColumns(resource, baseExport),
+    ...(tablePermissionFieldsFor(resource.code).some(field=>field.key==="e10CloseStatus") ? {e10CloseStatus:closeColumn(resource.code)} : {}),
     ...(resource.extraColumns ?? {})
   };
 }
@@ -258,6 +260,7 @@ export const PROCESS_REPORT_PENDING_FIELDS = [
   { key: "divisionId", label: "事业部" },
   { key: "orderNumber", label: "订单编号" },
   { key: "itemCode", label: "品项编码" },
+  { key: "e10CloseStatus", label: "E10结束状态" },
   { key: "itemName", label: "品项名称" },
   { key: "processCode", label: "工序" },
   { key: "plannedQuantity", label: "计划数量" },
@@ -273,7 +276,7 @@ export const PROCESS_REPORT_PENDING_FIELDS = [
 export function processReportPendingColumns(): Record<string, string> {
   return {
     divisionId: "division_id",
-    orderNumber: "order_number", itemCode: "item_code", itemName: "item_name", processCode: "process_code",
+    orderNumber: "order_number", itemCode: "item_code", e10CloseStatus: closeColumn("mps-process-reports"), itemName: "item_name", processCode: "process_code",
     plannedQuantity: "planned_quantity", cumulativeReportedQuantity: "cumulative_reported_quantity",
     remainingQuantity: "remaining_quantity", productionQuantity: "production_quantity", productionDate: "production_date",
     exceptionText: "exception_text"

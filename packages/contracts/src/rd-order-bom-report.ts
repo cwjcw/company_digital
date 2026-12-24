@@ -7,14 +7,14 @@ export const rdOrderBomViews = ["detail", "orders", "divisions"] as const;
 export type RdOrderBomView = typeof rdOrderBomViews[number];
 
 export const rdOrderBomDetailColumns = [
-  ["divisionId", "承接事业部"], ["orderNumber", "订单号"], ["itemCode", "品号"], ["itemName", "品名"],
+  ["divisionId", "承接事业部"], ["orderNumber", "订单号"], ["itemCode", "品号"], ["itemName", "品名"], ["e10CloseStatus", "E10结束状态"],
   ["orderDate", "下单日期"], ["pmcRequiredDate", "生管要求日期"], ["rdExpectedDate", "研发预计日期"], ["allocationDate", "分配日期"], ["customerDueDate", "客户交期"],
   ["initialBomStatus", "下单时BOM状态"], ["bomStatus", "BOM状态"], ["bomSources", "BOM来源系统"],
   ["bomApprovalDate", "BOM审核日期"], ["bomWaitingDays", "BOM等待天数"]
 ] as const;
 
 export const rdOrderBomOrderColumns = [
-  ["divisionId", "承接事业部"], ["orderNumber", "订单号"], ["orderDate", "下单日期"],
+  ["divisionId", "承接事业部"], ["orderNumber", "订单号"], ["e10CloseStatus", "E10结束状态"], ["orderDate", "下单日期"],
   ["itemCount", "品号总数"], ["existingBomItemCount", "有BOM品号数"],
   ["missingBomItemCount", "无BOM品号数"], ["unmatchedBomItemCount", "未核验品号数"],
   ["completionRate", "BOM完成率"], ["initialBomCompletionRate", "下单时BOM完成率"],
@@ -32,6 +32,7 @@ export const rdOrderBomReportFields: TablePermissionFieldDefinition[] = [
   { key: "orderNumber", label: "订单号", type: "text", editable: false },
   { key: "itemCode", label: "品号", type: "text", editable: false },
   { key: "itemName", label: "品名", type: "text", editable: false },
+  { key: "e10CloseStatus", label: "E10结束状态", type:"text", editable:false },
   { key: "orderDate", label: "下单日期", type: "date", editable: false },
   { key: "pmcRequiredDate", label: "生管要求日期", type: "date", editable: true },
   { key: "rdExpectedDate", label: "研发预计日期", type: "date", editable: true },

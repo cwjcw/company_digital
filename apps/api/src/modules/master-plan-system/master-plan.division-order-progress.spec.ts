@@ -25,11 +25,11 @@ describe("事业部订单生产进度报表",()=>{
     bomResolver={resolveBomStatuses:jest.fn(async(codes:string[])=>({statuses:new Map(codes.map(code=>[code,code==="0000456"?"HAS_BOM":null])),warning:null}))};
     service=new MasterPlanDivisionOrderProgressService(database as never,bomResolver as never);
   });
-  it("registers the exact 17-column read-only report under PMC with filterable production status",()=>{
+  it("registers the exact 18-column read-only report under PMC with filterable production status",()=>{
     expect(tableResourceRegistry.find(r=>r.code===mpsDivisionOrderProgressResource)).toMatchObject({label:"事业部订单生产进度报表",moduleCode:"planning"});
     expect(tableFilterResourceCapabilities[mpsDivisionOrderProgressResource]).toEqual({status:"REGISTERED_AND_FILTERABLE"});
-    expect(mpsDivisionOrderProgressColumns.map(([,label])=>label)).toEqual(["客户代码","订单单号","品号","品名","下单日期","预计发货日期","订单数量","生管评审交期","图纸","物料齐套","下料","焊接","毛坯","表面处理","包装","入库","生产状态"]);
-    expect(tablePermissionFieldsFor(mpsDivisionOrderProgressResource)).toHaveLength(17);
+    expect(mpsDivisionOrderProgressColumns.map(([,label])=>label)).toEqual(["客户代码","订单单号","品号","品名","下单日期","预计发货日期","订单数量","生管评审交期","图纸","物料齐套","下料","焊接","毛坯","表面处理","包装","入库","生产状态","E10结束状态"]);
+    expect(tablePermissionFieldsFor(mpsDivisionOrderProgressResource)).toHaveLength(18);
     expect(tablePermissionFieldsFor(mpsDivisionOrderProgressResource).find(field=>field.key==="productionStatus")).toMatchObject({type:"dictionary",options:[{value:"已完成",label:"已完成"},{value:"未完成",label:"未完成"}]});
   });
   it("authorizes production status through its two source fields without changing existing grants",()=>{

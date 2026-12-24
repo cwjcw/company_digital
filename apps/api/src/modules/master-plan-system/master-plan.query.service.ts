@@ -69,7 +69,7 @@ export class MasterPlanQueryService {
       if (!this.reviewDue || trustedScope) throw new ForbiddenException('评审交期查询必须使用独立授权范围');
       return this.reviewDue.list(input,actor);
     }
-    if(!trustedScope && code === "mps-external-process-mappings") return this.dataSource.transaction("REPEATABLE READ",async manager=>{
+    if(!trustedScope && (code === "mps-external-process-mappings" || (fieldsFor(this.resource(code)).some(f=>f.key==="e10CloseStatus") && this.visible(actor,code,"e10CloseStatus")))) return this.dataSource.transaction("REPEATABLE READ",async manager=>{
       await manager.query("SET TRANSACTION READ ONLY");
       await manager.query("SELECT set_config('app.tenant_id',$1,true)",[actor.tenantId]);
       return this.listRows(code,input,actor,undefined,manager);
@@ -432,6 +432,7 @@ export class MasterPlanQueryService {
   private expression(column: string) { return column.startsWith("(") ? column : `record.${column}`; }
 
   private visible(actor: MasterPlanActor, resource: string, field: string) {
+    if (field === "e10CloseStatus") return hasMasterPlanFieldPermission(actor,resource,field,"read");
     if (resource === "mps-base-plans" && basePlanDerivedFields.has(field)) return hasMasterPlanPermission(actor, resource, "read");
     if (resource === "mps-process-reports" && processReportDerivedFields.has(field)) return hasMasterPlanPermission(actor, resource, "read");
     return hasMasterPlanFieldPermission(actor, resource, field, "read") || hasMasterPlanFieldPermission(actor, resource, field, "update");

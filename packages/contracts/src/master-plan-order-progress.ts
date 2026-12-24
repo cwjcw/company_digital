@@ -10,12 +10,12 @@ export type MpsOrderProgressFilters = MpsDashboardFilters & { onlyUnfinishedOrde
 export type MpsProgressRow = Record<string, string | number | null> & { id: string };
 export type MpsProgressPage = { rows: MpsProgressRow[]; total: number; page: number; pageSize: number; visibleFields: string[] };
 export const mpsOrderProgressOrderColumns = [
-  ["divisionId", "主责事业部"], ["customerCode", "客户"], ["orderNumber", "订单号"], ["orderDate", "订单日期"], ["deliveryDate", "交付日期"],
+  ["divisionId", "主责事业部"], ["customerCode", "客户"], ["orderNumber", "订单号"], ["e10CloseStatus", "E10结束状态"], ["orderDate", "订单日期"], ["deliveryDate", "交付日期"],
   ["orderRequiredQuantity", "订单需求数量"], ["orderCompletedQuantity", "订单完成数量"], ["orderPendingQuantity", "订单待完成数量"],
   ["orderProductionProgress", "综合生产进度"], ["orderCompletionRate", "订单入库完成率"], ["unfinishedItemCount", "未完成品项数"], ["coverageStatus", "计划覆盖"], ["exceptionSummary", "人工异常"]
 ] as const;
 export const mpsOrderProgressItemColumns = [
-  ["divisionId", "承接事业部"], ["orderNumber", "订单号"], ["itemCode", "品号"], ["itemName", "品名"], ["sourceKind", "需求来源"],
+  ["divisionId", "承接事业部"], ["orderNumber", "订单号"], ["itemCode", "品号"], ["itemName", "品名"], ["e10CloseStatus", "E10结束状态"], ["sourceKind", "需求来源"],
   ["customerCode", "客户"], ["orderDate", "订单日期"], ["deliveryDate", "交付日期"], ["planStatus", "计划状态"],
   ["sourceQuantity", "来源行数量"], ["requiredQuantity", "月计划需求"], ["dispatchedWeeklyQuantity", "已下达周计划"],
   ["itemProductionProgress", "综合生产进度"], ["itemProgressBasis", "有效工序及口径"], ["cumulativeInboundQuantity", "累计入库"], ["pendingQuantity", "欠数"], ["itemCompletionRate", "入库完成率"],

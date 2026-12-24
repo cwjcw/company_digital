@@ -18,7 +18,7 @@ const mount=()=>{const client=new QueryClient({defaultOptions:{queries:{retry:fa
 beforeEach(()=>{cleanup();vi.clearAllMocks();localStorage.setItem("sessionUser",JSON.stringify({permissions:[`${mpsDivisionOrderProgressResource}:*:read`,`${mpsDivisionOrderProgressResource}:*:export`]}));apiMock.mockImplementation(async(url:string)=>url.endsWith("/meta")?{columns:mpsDivisionOrderProgressColumns,canExport:true}:{rows:[row],total:1,page:1,pageSize:100,diagnostics:{basePlanUnlinked:0,baseDueDateMissing:0,processUnlinked:0,inboundUnverified:0}})});
 
 describe("MasterPlanDivisionOrderProgress",()=>{
-  it("renders all 17 fields, fixed textual business identifiers and source-aware status colors",async()=>{
+  it("renders all 18 fields, fixed textual business identifiers and source-aware status colors",async()=>{
     mount();
     for(const [,label] of mpsDivisionOrderProgressColumns)await screen.findByText(label,{selector:"th"});
     expect([...document.querySelectorAll(`th[data-fixed="left"]`)].map(cell=>cell.textContent?.trim())).toEqual(["客户代码","订单单号","品号"]);
@@ -36,7 +36,7 @@ describe("MasterPlanDivisionOrderProgress",()=>{
     expect(screen.getByText("Y")).toHaveClass("ant-tag-green");expect(screen.getAllByText("N").length).toBeGreaterThanOrEqual(2);
     for(const welding of screen.getAllByText("1,200.0"))expect(welding).not.toHaveClass("is-complete");
     expect(screen.getByText("1,250.0")).toHaveClass("is-complete");
-    expect(mpsDivisionOrderProgressFieldKeys).toHaveLength(17);
+    expect(mpsDivisionOrderProgressFieldKeys).toHaveLength(18);
     expect(screen.queryByText("事业四部订单生产进度")).not.toBeInTheDocument();
   });
   it("does not call the report API without the new read permission",()=>{

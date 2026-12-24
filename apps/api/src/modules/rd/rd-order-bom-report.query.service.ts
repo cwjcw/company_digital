@@ -14,7 +14,8 @@ import { RdOrderBomReader } from '../../integrations/e10/rd-order-bom.reader';
 import { UnifiedBomQueryService } from './unified-bom.query.service';
 import { createBomMatcher, orderBomStatus, waitingDays, type E10BomBundle, type LocalBomHead } from './rd-order-bom-report.calculator';
 
-type Allocation = { id: string; tenantId: string; divisionId: string | null; divisionName: string | null; orderNumber: string; itemCode: string; itemName: string | null; orderDate: string | null; expectedShippingDate: string | null; rdExpectedDate?:string|null; rdExpectedDateVersion?:number; pmcRequiredDate?:string|null; pmcRequiredDateVersion?:number; canEditExpectedDate?:boolean; canEditPmcRequiredDate?:boolean; allocationDate?:string|null; initialBomStatus?:string|null; trackedBomStatus?:'Y'|'N'|null; lockedWaitingDays?:number|null };
+import { e10CloseSql, summarizeClose } from '../master-plan-system/e10-close-status';
+type Allocation = { e10CloseStatus?:string; id: string; tenantId: string; divisionId: string | null; divisionName: string | null; orderNumber: string; itemCode: string; itemName: string | null; orderDate: string | null; expectedShippingDate: string | null; rdExpectedDate?:string|null; rdExpectedDateVersion?:number; pmcRequiredDate?:string|null; pmcRequiredDateVersion?:number; canEditExpectedDate?:boolean; canEditPmcRequiredDate?:boolean; allocationDate?:string|null; initialBomStatus?:string|null; trackedBomStatus?:'Y'|'N'|null; lockedWaitingDays?:number|null };
 type ReportRow = Record<string, unknown> & { id: string; tenantId?: string; divisionId: string | null; orderNumber?: string; itemCode?: string; bomStatus?: string | null; bomVerified?: boolean; bomWaitingDays?: number | null; currentWaitingDays?: number | null };
 const viewColumns = { detail: rdOrderBomDetailColumns, orders: rdOrderBomOrderColumns, divisions: rdOrderBomDivisionColumns } as const;
 const allocationColumns = { id: 'id', createdBy: 'created_by', divisionId: 'division_id', orderNumber: 'order_number', itemCode: 'item_code', itemName: 'item_name', orderDate: 'order_date', pmcRequiredDate: 'pmc_required_date', rdExpectedDate: 'rd_expected_date', customerDueDate: 'expected_shipping_date' };
@@ -653,6 +654,7 @@ export class RdOrderBomReportQueryService {
     const allocations = await this.dataSource.transaction(async manager => {
       await manager.query("SELECT set_config('app.tenant_id',$1,true)", [query.actor.tenantId]);
       return manager.query(`SELECT record.id::text id,record.tenant_id "tenantId",record.division_id::text "divisionId",unit.name "divisionName",
+        ${e10CloseSql('record','allocation')} "e10CloseStatus",
         record.order_number "orderNumber",record.item_code "itemCode",record.item_name "itemName",
         record.order_date::text "orderDate",record.expected_shipping_date::text "expectedShippingDate",
         tracking.pmc_required_date::text "pmcRequiredDate",tracking.pmc_required_date_version "pmcRequiredDateVersion",
@@ -773,7 +775,7 @@ export class RdOrderBomReportQueryService {
       const orderDay = row.orderDate?.slice(0,10) ?? null;
       const inboundCompleted=inboundCompletion.get(JSON.stringify([row.orderNumber,row.itemCode]))===true;
       return { id: row.id, divisionId: row.divisionId, divisionName: row.divisionName ?? '待匹配', orderNumber: row.orderNumber, canEditExpectedDate:row.canEditExpectedDate, canEditPmcRequiredDate:row.canEditPmcRequiredDate,
-        itemCode: row.itemCode, itemName: row.itemName, allocationDate:row.allocationDate??null,initialBomStatus:row.initialBomStatus??null,orderDate: textDateTime(orderDay), pmcRequiredDate:row.pmcRequiredDate??null, pmcRequiredDateVersion:Number(row.pmcRequiredDateVersion??1), rdExpectedDate: row.rdExpectedDate ?? null, rdExpectedDateVersion:Number(row.rdExpectedDateVersion??1), customerDueDate: textDateTime(row.expectedShippingDate?.slice(0,10) ?? null),
+        e10CloseStatus: row.e10CloseStatus, itemCode: row.itemCode, itemName: row.itemName, allocationDate:row.allocationDate??null,initialBomStatus:row.initialBomStatus??null,orderDate: textDateTime(orderDay), pmcRequiredDate:row.pmcRequiredDate??null, pmcRequiredDateVersion:Number(row.pmcRequiredDateVersion??1), rdExpectedDate: row.rdExpectedDate ?? null, rdExpectedDateVersion:Number(row.rdExpectedDateVersion??1), customerDueDate: textDateTime(row.expectedShippingDate?.slice(0,10) ?? null),
         inboundCompleted,
         ...(unified.enabled ? { ...matched, sourceSyncStatus:unified.syncText } : {}),
         bomStatus: row.trackedBomStatus ?? (unified.enabled ? (matched.status==='HAS_BOM'?'Y':'N') : matched.status), bomApprovalDate: matched.approvalDate, bomWaitingDays: allocationBomWaiting({current_bom_status:row.trackedBomStatus??null,allocation_date:row.allocationDate??null,locked_waiting_days:row.lockedWaitingDays??null},today),
@@ -823,6 +825,7 @@ export class RdOrderBomReportQueryService {
       const states = items.map(row => ({ bomStatus: row.bomStatus ?? null }));
       const orderDates = [...new Set(entries.map(row => row.orderDate).filter((value): value is string => typeof value === 'string'))];
       return { id: stableId(`${entries[0].tenantId}\u001f${key}`), divisionId: entries[0].divisionId, divisionName: entries[0].divisionName, orderNumber: entries[0].orderNumber,
+        e10CloseStatus:summarizeClose(entries.map(row=>row.e10CloseStatus)),
         sourceSyncStatus:entries[0].sourceSyncStatus, orderDate: orderDates.length === 1 ? orderDates[0] : null, itemCount: items.length, existingBomItemCount: existing, missingBomItemCount: noBom, unmatchedBomItemCount: unmatched,
         completionRate: existing + noBom ? Number((existing / (existing + noBom) * 100).toFixed(2)) : null,
         initialBomCompletionRate: initiallyExisting + initiallyNoBom ? Number((initiallyExisting / (initiallyExisting + initiallyNoBom) * 100).toFixed(2)) : null,

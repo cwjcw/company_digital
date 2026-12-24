@@ -44,7 +44,7 @@ export type MpsDashboardGapKey = typeof mpsDashboardGaps[number]["key"];
 export const mpsDashboardGapKeys = mpsDashboardGaps.map(g => g.key);
 export const mpsDashboardTableKeys = ["division-summary", "plan-readiness", "process-execution", "risk-exception", "process-summary", ...mpsDashboardGapKeys] as const;
 export type MpsDashboardTableKey = typeof mpsDashboardTableKeys[number];
-const identityColumns = [["divisionId", "事业部"], ["customerCode", "客户"], ["orderNumber", "订单号"], ["itemCode", "品号"], ["itemName", "品名"], ["orderDate", "订单日期"], ["deliveryDate", "交付日期"]] as const;
+const identityColumns = [["divisionId", "事业部"], ["customerCode", "客户"], ["orderNumber", "订单号"], ["itemCode", "品号"], ["itemName", "品名"], ["e10CloseStatus", "E10结束状态"], ["orderDate", "订单日期"], ["deliveryDate", "交付日期"]] as const;
 export const mpsDashboardReadinessColumns = [...identityColumns, ["deliveryNumber", "交期编码"], ["plannedQuantity", "计划数量"], ["weeklyPlanState", "周计划状态"], ["weeklyPlanMissingFields", "周计划缺少项"], ["weeklyPlanGenerationIssue", "周计划生成提示"]] as const;
 export const mpsDashboardExecutionColumns = [...identityColumns, ["processName", "工序"], ["requiredQuantity", "需求数量"], ["reportedQuantity", "累计实际报工"], ["productionProgress", "生产进度"], ["status", "状态"], ["productionDate", "最近报工日期"]] as const;
 export function mpsDashboardGapColumns(key: MpsDashboardGapKey): ReadonlyArray<readonly [string, string]> {
@@ -80,7 +80,7 @@ export const mpsDashboardPlanMetrics = [
   ["overdueCount", "延期月计划条数"], ["exceptionCount", "生产异常月计划条数"]
 ] as const;
 export const mpsDashboardRiskColumns = [
-  ["divisionId", "事业部"], ["customerCode", "客户"], ["orderNumber", "订单号"], ["itemCode", "品号"], ["itemName", "品名"], ["orderDate", "订单日期"], ["deliveryDate", "交付日期"],
+  ["divisionId", "事业部"], ["customerCode", "客户"], ["orderNumber", "订单号"], ["itemCode", "品号"], ["itemName", "品名"], ["e10CloseStatus", "E10结束状态"], ["orderDate", "订单日期"], ["deliveryDate", "交付日期"],
   ["requiredQuantity", "需求数量"], ["dispatchedWeeklyQuantity", "已下达周计划数量"],
   ["cumulativeInboundQuantity", "累计入库"], ["pendingQuantity", "欠数"], ["riskType", "风险类型"],
   ["exceptionSummary", "异常"]

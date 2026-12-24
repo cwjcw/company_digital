@@ -71,7 +71,7 @@ describe("MasterPlanQueryService metadata", () => {
   it("uses deterministic aggregates so duplicate historical children cannot crash weekly list", async () => {
     const query = jest.fn(async (sql: string) => sql.includes("count(*)::integer count") ? [{ count: 1 }] : [{ id: "weekly-1", version: 1 }]);
     const weeklyActor = { ...actor(["*"]), isSystemAdmin: true };
-    const result = await new MasterPlanQueryService({ query } as never, directory as never).list("mps-weekly-plans", {}, weeklyActor);
+    const result = await new MasterPlanQueryService(readDatabase(query) as never, directory as never).list("mps-weekly-plans", {}, weeklyActor);
     const dataSql = query.mock.calls.map(([sql]) => sql).find((sql) => sql.startsWith("SELECT record.id")) ?? "";
     expect(result.total).toBe(1);
     expect(dataSql).toContain("string_agg(DISTINCT report.exception_text");
@@ -115,7 +115,7 @@ describe("MasterPlanQueryService base plan weekly feedback", () => {
 
   it("derives the base-plan state, missing items and failure hint from base_plan_id and the shared admission rule", async () => {
     const query = jest.fn(async (sql: string) => sql.includes("count(*)::integer count") ? [{ count: 1 }] : [{ id: basePlanId, version: 1 }]);
-    const result = await new MasterPlanQueryService({ query } as never, directory as never).list("mps-base-plans", {}, basePlanActor);
+    const result = await new MasterPlanQueryService(readDatabase(query) as never, directory as never).list("mps-base-plans", {}, basePlanActor);
     const dataSql = query.mock.calls.map(([sql]) => String(sql)).find((sql) => sql.startsWith("SELECT record.id")) ?? "";
 
     expect(result.visibleFields).toEqual(expect.arrayContaining(["weeklyPlanState", "weeklyPlanMissingFields", "weeklyPlanGenerationIssue"]));
@@ -132,7 +132,7 @@ describe("MasterPlanQueryService base plan weekly feedback", () => {
 
   it("locates exactly one weekly plan by validated base_plan_id and rejects anything else", async () => {
     const query = jest.fn(async (...args: [string, unknown[]?]) => args[0].includes("count(*)") ? [{ count: 0 }] : []);
-    const service = new MasterPlanQueryService({ query } as never, directory as never);
+    const service = new MasterPlanQueryService(readDatabase(query) as never, directory as never);
     const weeklyActor = actor(["mps-weekly-plans:*:read", "mps-weekly-plans:orderNumber:read"]);
 
     await service.list("mps-weekly-plans", { basePlanId }, weeklyActor);
@@ -144,7 +144,7 @@ describe("MasterPlanQueryService base plan weekly feedback", () => {
     await expect(service.list("mps-weekly-plans", { basePlanId: "abc" }, weeklyActor)).rejects.toBeInstanceOf(BadRequestException);
 
     const beforeUnrelated = query.mock.calls.length;
-    const unrelated = new MasterPlanQueryService({ query } as never, directory as never);
+    const unrelated = new MasterPlanQueryService(readDatabase(query) as never, directory as never);
     await unrelated.list("mps-base-plans", { basePlanId }, basePlanActor);
     expect(query.mock.calls.slice(beforeUnrelated).map(([sql]) => String(sql)).some((sql) => sql.includes("record.base_plan_id="))).toBe(false);
   });
@@ -157,7 +157,7 @@ describe("MasterPlanQueryService dictionary filters", () => {
 
   const runList = async (code: string, input: Record<string, unknown>, serviceActor: MasterPlanActor = fullActor) => {
     const query = jest.fn(async (...args: [string, unknown[]?]) => args[0].includes("count(*)") ? [{ count: 1 }] : [processRow]);
-    const result = await new MasterPlanQueryService({ query } as never, directory as never).list(code, input, serviceActor);
+    const result = await new MasterPlanQueryService(readDatabase(query) as never, directory as never).list(code, input, serviceActor);
     return { result, calls: query.mock.calls.map(([sql, params]) => ({ sql: String(sql), params: (params ?? []) as unknown[] })) };
   };
   const valueParam = (params: unknown[], expected: unknown) => params.some((entry) => Array.isArray(entry) ? entry.includes(expected) : entry === expected);
@@ -264,7 +264,7 @@ describe("MasterPlanQueryService report divisions", () => {
   it("builds pending process rows from eligible tasks without inserting fake process reports", async () => {
     const query = jest.fn(async (...args: [string, unknown[]?]) => args[0].includes("count(*)") ? [{ count: 0 }] : []);
     const resource = "mps-process-reports";
-    const service = new MasterPlanQueryService({ query } as never, { listEnabled: jest.fn().mockResolvedValue([]) } as never);
+    const service = new MasterPlanQueryService(readDatabase(query) as never, { listEnabled: jest.fn().mockResolvedValue([]) } as never);
     const result = await service.list(resource, { view: "PENDING" }, actor([`${resource}:*:read`, `${resource}:divisionId:read`]));
     const sql = query.mock.calls.map(([statement]) => String(statement)).join(" ");
     expect(result.rows).toEqual([]);
@@ -272,3 +272,8 @@ describe("MasterPlanQueryService report divisions", () => {
     expect(sql).not.toContain("INSERT INTO mps_process_reports");
   });
 });
+
+function readDatabase(query: jest.Mock) {
+  return {query,transaction:async (_level:string,work:(manager:unknown)=>unknown) =>
+    work({query:(sql:string,params:unknown[])=>sql.startsWith("SET TRANSACTION")||sql.startsWith("SELECT set_config")?Promise.resolve([]):query(sql,params)})};
+}

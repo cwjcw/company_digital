@@ -548,6 +548,7 @@ export const tablePermissionFieldRegistry: Partial<Record<TableResourceCode, Tab
     ...mpsOrderProgressProcessFields.map(([key,label,type])=>[key,label,type,false] as [string,string,"number"|"text"|"date",boolean])
   ]).filter(field=>!auditPermissionFields.some(a=>a.key===field.key)).map(field=>/Rate$|ProductionProgress$/.test(field.key)?{...field,format:"percentage" as const,percentageScale:"ratio" as const}:field),
   "mps-overview-dashboard": fields([
+    ["e10CloseStatus","E10结束状态","text",false],
     ["divisionId", "事业部", "department", false], ["customerCode", "客户编码", "text", false],
     ["orderNumber", "订单号", "text", false], ["itemCode", "品号", "text", false], ["itemName", "品名", "text", false],
     ["orderDate", "订单日期", "date", false], ["deliveryDate", "交付日期", "date", false], ["plannedQuantity", "计划数量", "number", false],
@@ -765,6 +766,20 @@ for (const resource of mpsLifecycleResources) tablePermissionFieldRegistry[resou
   ...(tablePermissionFieldRegistry[resource] ?? []),
   {key:'lifecycleStatus',label:'计划生命周期',type:'dictionary',editable:false,options:mpsPlanLifecycleOptions}
 ];
+
+export const e10CloseResources = [
+  "mps-order-allocations","mps-group-plans","mps-monthly-plans","mps-shipping-plans",
+  "mps-base-plans","mps-weekly-plans","mps-three-day-work-orders","mps-weekly-process-plans",
+  "mps-technical-reports","mps-material-reports","mps-outsourcing-reports","mps-process-reports"
+] as const;
+export const e10CloseOptions = ["指定结束","部分指定结束","未指定结束","待核实"].map(value=>({value,label:value}));
+for (const code of e10CloseResources) {
+  const list = tablePermissionFieldRegistry[code]!;
+  const anchor = code==="mps-group-plans"?"orderNumber":code==="mps-weekly-process-plans"?"weeklyPlanId":"itemCode";
+  list.splice(list.findIndex(f=>f.key===anchor)+1,0,{
+    key:"e10CloseStatus",label:"E10结束状态",type:"dictionary",editable:false,options:e10CloseOptions
+  });
+}
 
 export const tablePermissionFieldsFor = (resource: TableResourceCode) => tablePermissionFieldRegistry[resource] ?? auditPermissionFields;
 

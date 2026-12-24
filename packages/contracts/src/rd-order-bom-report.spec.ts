@@ -15,10 +15,10 @@ describe('R&D order BOM report contract', () => {
     expect(presetTableActionAllowed('mps-process-reports', 'VIEW_ALL', 'export')).toBe(false);
   });
   it('keeps the independent business dates after order date and separate summary contracts', () => {
-    expect(rdOrderBomDetailColumns.map(column => column[0])).toEqual(['divisionId','orderNumber','itemCode','itemName','orderDate','pmcRequiredDate','rdExpectedDate','allocationDate','customerDueDate','initialBomStatus','bomStatus','bomSources','bomApprovalDate','bomWaitingDays']);
+    expect(rdOrderBomDetailColumns.map(column => column[0])).toEqual(['divisionId','orderNumber','itemCode','itemName','e10CloseStatus','orderDate','pmcRequiredDate','rdExpectedDate','allocationDate','customerDueDate','initialBomStatus','bomStatus','bomSources','bomApprovalDate','bomWaitingDays']);
     const detailKeys=rdOrderBomDetailColumns.map(([key])=>key);
     expect(tablePermissionFieldsFor(rdOrderBomReportResource).filter(field=>detailKeys.includes(field.key as typeof detailKeys[number])).map(field=>field.key)).toEqual(detailKeys);
-    expect(rdOrderBomOrderColumns.map(column => column[0])).toHaveLength(11);
+    expect(rdOrderBomOrderColumns.map(column => column[0])).toHaveLength(12);
     expect(rdOrderBomDivisionColumns.map(column => column[0])).toHaveLength(9);
     expect(tablePermissionFieldsFor('mps-order-allocations').map(field => field.key)).not.toContain('customerDueDate');
     expect(tablePermissionFieldsFor(rdOrderBomReportResource).map(field => field.key)).toContain('customerDueDate');

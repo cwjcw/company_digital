@@ -58,7 +58,7 @@ describe("KN-PROC-001 unified process registry", () => {
 
   it("filters 毛坯 to the stable value blank on process reports", async () => {
     const query = jest.fn(async (sql: string) => sql.includes("count(*)") ? [{ count: 0 }] : []);
-    const service = new MasterPlanQueryService({ query } as never, directory as never);
+    const service = new MasterPlanQueryService({ query, transaction: async (_level:string, run:(db:unknown)=>unknown)=>run({query}) } as never, directory as never);
     await service.list("mps-process-reports", { filters: JSON.stringify({ processCode: "毛坯" }) }, actor);
     const dataSql = String(query.mock.calls.find(([sql]) => String(sql).startsWith("SELECT record.id"))?.[0] ?? "");
     const params = (query.mock.calls as unknown[][]).map((call) => call[1]);

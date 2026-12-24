@@ -16,7 +16,7 @@ integration("Order progress actual PostgreSQL, temporary fixture tables only",()
   beforeAll(async()=>{
     const options=original.options;if(options.type!=="postgres")throw new Error("Requires PostgreSQL");
     db=new DataSource({...options,entities:[],migrations:[],subscribers:[],poolSize:1});await db.initialize();runner=db.createQueryRunner();await runner.connect();await runner.startTransaction();
-    for(const t of ["mps_group_plans","mps_monthly_plans","mps_order_allocations","mps_erp_order_lines","mps_shipping_plans","mps_base_plans","mps_weekly_plans","mps_weekly_process_plans","mps_process_reports","mps_technical_reports","mps_material_reports","mps_outsourcing_reports","organization_units"])await runner.query(`CREATE TEMP TABLE ${t} AS SELECT * FROM public.${t} WITH NO DATA`);
+    for(const t of ["finance_e10_lines","mps_group_plans","mps_monthly_plans","mps_order_allocations","mps_erp_order_lines","mps_shipping_plans","mps_base_plans","mps_weekly_plans","mps_weekly_process_plans","mps_process_reports","mps_technical_reports","mps_material_reports","mps_outsourcing_reports","organization_units"])await runner.query(`CREATE TEMP TABLE ${t} AS SELECT * FROM public.${t} WITH NO DATA`);
     const insert=async(table:string,value:Record<string,unknown>)=>{const e=Object.entries({tenant_id:tenant,created_by:actor.userId,...value});await runner.query(`INSERT INTO ${table}(${e.map(([k])=>k).join(",")}) VALUES(${e.map((_,i)=>`$${i+1}`).join(",")})`,e.map(([,v])=>v))};
     await runner.query("INSERT INTO organization_units(id,name)VALUES($1,'事业甲'),($2,'事业乙')",[division,other]);
     for(const [n,order,pending,div]of [[10,"ORDER-A",800,division],[11,"COMPLETE",0,division],[12,"NO-MONTHLY",100,division],[13,"STALE-COVERAGE",0,division],[14,"OTHER",100,other],[15,"FOREIGN",100,division]]as const)await insert("mps_group_plans",{id:id(n),order_number:order,primary_division_id:div,customer_code:"C1",order_date:"2026-10-01",required_quantity:1000,completed_quantity:200,pending_quantity:pending,completion_rate:n===10?"0.1234":pending===0?1:0,...(n===15?{tenant_id:tenant+"-OTHER"}:{})});
@@ -50,6 +50,22 @@ integration("Order progress actual PostgreSQL, temporary fixture tables only",()
   afterAll(async()=>{if(runner?.isTransactionActive)await runner.rollbackTransaction();await runner?.release();if(db?.isInitialized)await db.destroy()});
   const page=(kind:"orders"|"items",q:OrderProgressQuery={},who=actor)=>service.page(q,who,kind);
   const add=async(table:string,value:Record<string,unknown>)=>{const e=Object.entries({tenant_id:tenant,created_by:actor.userId,...value});await runner.query(`INSERT INTO ${table}(${e.map(([k])=>k).join(",")}) VALUES(${e.map((_,i)=>`$${i+1}`).join(",")})`,e.map(([,v])=>v))};
+  it("separates specified close by item and tenant, then observes a reopened line without changing plan facts",async()=>{
+    const source={orderNo:"ORDER-A",headerCloseCode:"0",approved:"Y",customerCode:"C1"};
+    const line={source_database:"E10-TEST",source_order_id:id(101),source_missing:false};
+    await add("finance_e10_lines",{...line,source_line_id:id(102),payload:{...source,itemCode:"ITEM-A",sequence:1,closeCode:"1",hasSpecifiedCloseSchedule:true}});
+    await add("finance_e10_lines",{...line,source_line_id:id(103),payload:{...source,itemCode:"ITEM-B",sequence:2,closeCode:"2"}});
+    await add("finance_e10_lines",{...line,source_line_id:id(104),tenant_id:tenant+"-OTHER",payload:{...source,itemCode:"ITEM-A",sequence:1,closeCode:"0"}});
+    const items=async()=> (await page("items",{orderId:id(10),onlyUnfinishedItems:"false"})).rows;
+    const first=await items();
+    expect(first.find(x=>x.id===id(20))?.e10CloseStatus).toBe("指定结束");
+    expect(first.find(x=>x.id===id(21))?.e10CloseStatus).toBe("未指定结束");
+    expect((await page("orders")).rows.find(x=>x.id===id(10))?.e10CloseStatus).toBe("部分指定结束");
+    await runner.query(`UPDATE pg_temp.finance_e10_lines SET payload=payload||'{"closeCode":"0","hasSpecifiedCloseSchedule":false}'::jsonb WHERE source_line_id=$1`,[id(102)]);
+    const next=(await items()).find(x=>x.id===id(20));
+    expect(next?.e10CloseStatus).toBe("未指定结束");
+    expect(next?.requiredQuantity).toEqual(first.find(x=>x.id===id(20))?.requiredQuantity);
+  });
   it("defaults to unfinished orders, preserves missing monthly and stale coverage without inventing completion",async()=>{
     const r=await page("orders");expect(r.rows.map(r=>r.id)).toEqual(expect.arrayContaining([id(10),id(12),id(13)]));expect(r.rows.map(r=>r.id)).not.toContain(id(11));expect(r.rows.map(r=>r.id)).not.toContain(id(15));
     expect(r.rows.find(r=>r.id===id(10))).toMatchObject({orderCompletionRate:"0.1234",orderCompletedQuantity:"200.0000",orderPendingQuantity:"800.0000"});
