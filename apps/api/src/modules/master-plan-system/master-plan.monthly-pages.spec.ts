@@ -7,13 +7,14 @@ import { frozen } from "./master-plan.historical-register";
 jest.mock("./master-plan.monthly-base", () => ({ reconcileMonthlyBasePlans: jest.fn() }));
 const reconcile = jest.mocked(reconcileMonthlyBasePlans);
 const page = (db: EntityManager) => monthlySyncPage(db, "TEST", "actor", "operator", undefined);
-function fixture(progress: unknown, keys: number) {
+function fixture(progress: unknown, keys: number, legacy=false, beforeCheckpoint=true) {
   const keysOnPage = Array.from({length: keys}, (_,i)=>({
     order_number:"ORDER",item_code:String(i).padStart(4,"0"),ids:[String(i)]
   }));
   if (keysOnPage.length) keysOnPage[0]!.ids.push("same-key");
   const query = jest.fn(async (sql:string, params:unknown[]) => {
-    if (sql.includes("AS progress")) return [{progress}];
+    if (sql.includes("AS progress")) return [{progress,legacy}];
+    if (sql.includes("AS before_checkpoint")) return [{before_checkpoint:beforeCheckpoint}];
     if (sql.includes("pg_advisory_xact_lock")) return [];
     if (sql.includes("ORDER BY m.order_number DESC")) return [{order_number:"ORDER",item_code:"0999"}];
     if (sql.includes("array_agg")) {
@@ -31,6 +32,20 @@ function fixture(progress: unknown, keys: number) {
 describe("monthly reconciliation pages",()=>{
   beforeEach(()=>{
     reconcile.mockReset().mockResolvedValue({count: 1, metrics:{base_created:1}} as Awaited<ReturnType<typeof reconcileMonthlyBasePlans>>);
+  });
+  it("allows a complete single transaction on 121 without a cursor, preserving all keys", async()=>{
+    const {manager,query}=fixture(null,250,true);
+    expect((await page(manager)).more).toBe(false);
+    expect(reconcile.mock.calls[0]![4]).toHaveLength(251);
+    expect(query.mock.calls.some(([sql])=>sql.includes("UPDATE mps_sync_configs"))).toBe(false);
+  });
+  it("fails before writes if a legacy pass would require a cursor", async()=>{
+    await expect(page(fixture(null,251,true).manager)).rejects.toThrow("多页同步");
+    expect(reconcile).not.toHaveBeenCalled();
+  });
+  it("rejects missing checkpoint storage on a migrated schema", async()=>{
+    await expect(page(fixture(null,1,true,false).manager)).rejects.toThrow("迁移台账");
+    expect(reconcile).not.toHaveBeenCalled();
   });
   it("does not split the same order/item key across pages and bounds the window",async()=>{
     const {manager,query}=fixture(null,251);

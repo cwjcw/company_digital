@@ -1,6 +1,12 @@
 import type { QueryRunner } from 'typeorm';
 import { RdAllocationBomTracking1722920138000 } from './1722920138000-RdAllocationBomTracking';
 import { MpsFirstLinkBom1798096200000 } from './1798096200000-MpsFirstLinkBom';
+import * as discovered from './1798096200000-MpsFirstLinkBom';
+
+it('exposes only the constructible migration to TypeORM directory discovery', () => {
+  expect(Object.values(discovered)).toEqual([MpsFirstLinkBom1798096200000]);
+  expect(new discovered.MpsFirstLinkBom1798096200000().name).toBe('MpsFirstLinkBom1798096200000');
+});
 
 async function fixture() {
   let original = '';

@@ -14,8 +14,18 @@ const valid = (b:Boundary) => typeof b?.order_number==="string" && typeof b?.ite
 // never in advance. New/changed keys behind the cursor are seen on the next pass.
 export async function monthlySyncPage(manager:EntityManager,tenant:string,actor:string,name:string,
   notify: Parameters<typeof reconcileMonthlyBasePlans>[9]): Promise<{more:boolean; outcome:SyncOutcome}> {
-  const [row] = await manager.query(`SELECT maintenance_state->'monthlyBaseV1' AS progress
-    FROM mps_sync_configs WHERE tenant_id=$1 AND sync_key='shipping-to-base' FOR UPDATE`,[tenant]);
+  // Migration 121 supports single-transaction sync before optional cursor migration 123.
+  // Access through JSON so PostgreSQL can parse the query on both schema versions.
+  const [row] = await manager.query(`SELECT to_jsonb(c)->'maintenance_state'->'monthlyBaseV1' AS progress,
+      NOT (to_jsonb(c) ? 'maintenance_state') AS legacy
+    FROM mps_sync_configs c WHERE tenant_id=$1 AND sync_key='shipping-to-base' AND status='RUNNING' FOR UPDATE`,[tenant]);
+  if (!row) throw new Error("月度转基础计划任务租约无效");
+  if (row.legacy) {
+    const [ledger] = await manager.query(`SELECT
+      EXISTS(SELECT 1 FROM migrations WHERE name='MpsDemandLinks1722920121000') AND
+      NOT EXISTS(SELECT 1 FROM migrations WHERE timestamp=1722920123000) AS before_checkpoint`);
+    if (!ledger?.before_checkpoint) throw new Error("同步进度与迁移台账不匹配");
+  }
   const previous:State|null = row.progress;
   if (previous !== null && (!valid(previous.after) || !valid(previous.through) ||
       !Number.isSafeInteger(previous.count) || previous.count < 0 || !previous.metrics ||
@@ -34,6 +44,7 @@ export async function monthlySyncPage(manager:EntityManager,tenant:string,actor:
       AND (m.order_number,m.item_code)<=($4::text,$5::text)
       GROUP BY m.order_number,m.item_code ORDER BY m.order_number,m.item_code LIMIT ${size+1}`,
     [tenant,previous?.after.order_number??null,previous?.after.item_code??null,through.order_number,through.item_code]) : [];
+  if (row.legacy && groups.length>size) throw new Error("多页同步必须先完成进度迁移");
   const batch=groups.slice(0,size);
   const byId = new Map(batch.flatMap(g=>g.ids.map(id=>[id,key(g)] as const)));
   const part = byId.size ? await reconcileMonthlyBasePlans(manager,tenant,actor,name,[...byId.keys()],[],true,true,undefined,notify,byId) : null;
@@ -42,6 +53,7 @@ export async function monthlySyncPage(manager:EntityManager,tenant:string,actor:
   for(const [k,n] of Object.entries(part?.metrics??{})) metrics[k]=(metrics[k]??0)+Number(n);
   metrics.committed_pages=(metrics.committed_pages??0)+1;
   const next = through && groups.length>size ? {after:key(batch[size-1]!),through,count,metrics} : null;
+  if (row.legacy) return {more:false,outcome:{count,metrics}};
   const written=await manager.query(`UPDATE mps_sync_configs SET maintenance_state=
       CASE WHEN $2::jsonb IS NULL THEN maintenance_state-'monthlyBaseV1'
            ELSE jsonb_set(maintenance_state,'{monthlyBaseV1}',$2::jsonb) END

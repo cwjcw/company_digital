@@ -1,12 +1,13 @@
 import { DataSource } from 'typeorm';
 import type { PostgresConnectionOptions } from 'typeorm/driver/postgres/PostgresConnectionOptions';
-import { MpsFirstLinkBom1798096200000 as Patch, verifyFirstLinkBom } from './migrations/1798096200000-MpsFirstLinkBom';
+import { MpsFirstLinkBom1798096200000 as Patch } from './migrations/1798096200000-MpsFirstLinkBom';
+import { verifyFirstLinkBom } from './migration-support/mps-first-link-bom';
 
 const previous = 'E10CloseLookup1798079900000';
 /** Explicit one-migration entry. Never load the default pending migration set. */
 export async function migrateFirstLinkBom(base: PostgresConnectionOptions, direction: 'up' | 'down') {
   if (!['up','down'].includes(direction)) throw new Error('缺少明确迁移方向');
-  const db = new DataSource({...base, migrations:[Patch], migrationsRun:false, synchronize:false, dropSchema:false,
+  const db = new DataSource({...base, migrations:[Patch], installExtensions:false, migrationsRun:false, synchronize:false, dropSchema:false,
     extra:{...base.extra, connectionTimeoutMillis:5000, options:'-c lock_timeout=1500ms -c statement_timeout=8000ms'}});
   await db.initialize();
   try {
