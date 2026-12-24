@@ -1,0 +1,4 @@
+interface:
+  display_name: "KDOS 表格导出与回导"
+  short_description: "规范 KDOS 表格单入口、按筛选导出及原文件安全导入更新"
+  default_prompt: "使用 $kdos-table-export 设计或验证 KDOS 表格的筛选导出和回导更新。"

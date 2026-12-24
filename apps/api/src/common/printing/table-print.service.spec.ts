@@ -91,6 +91,33 @@ describe("平台打印服务（KN-PRINT-001）", () => {
     expect(calls[0]?.filterGroup).toEqual(appliedFilter);
   });
 
+  it("可回导文件按已选 ID 去重取数，超限、无效或集合变化均拒绝，不能退化成导出筛选结果", async () => {
+    const code = "mps-base-plans";
+    const ids = Array.from({ length: 5001 }, (_, i) => `11111111-1111-4111-8111-${String(i).padStart(12, "0")}`);
+    const principal = actor(["*"]);
+    const build = jest.fn(async () => Buffer.from("workbook"));
+    const registry = registryWith({ code, snapshotWorkbook: { limit: 5000, build },
+      printRows: async q => {
+        expect(q.action).toBe("export");
+        expect(q.search).toBe("");
+        expect(q.filterGroup).toBeUndefined();
+        const picked = q.ids ?? [];
+        return { total: picked.length, rows: picked.map(id => ({ id: id === ids[5000] ? ids[100] : id, orderNumber: id })) };
+      }
+    });
+    const service = new TablePrintService(registry, {} as never);
+    const run = (selectedIds: string[]) => service.exportXlsx(code, {
+      rangeType: "SELECTED", selectedIds, columnKeys: ["orderNumber"], search: "other", filterGroup: { logic: "AND", rules: [] }
+    }, principal);
+    await expect(run([])).rejects.toThrow("必须提供");
+    await expect(run(ids)).rejects.toThrow("5000");
+    await expect(run([ids[0]!, ids[5000]!])).rejects.toThrow("失效");
+    expect(build).not.toHaveBeenCalled();
+    await run([ids[0]!, ...ids.slice(0, 5000)]);
+    expect(build).toHaveBeenCalledWith(expect.any(Array), expect.arrayContaining([{ id: ids[4999], orderNumber: ids[4999] }]), expect.any(Function), principal);
+    expect(build).toHaveBeenCalledTimes(1);
+  });
+
   it("标准导出 SELECTED 只导出稳定 ID 集合，忽略搜索/筛选扩展但保留上下文、字段顺序和export范围", async () => {
     const selected = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"];
     const calls: Array<{ ids?: string[]; search: string; filterGroup?: unknown; context: Record<string, unknown>; action?: string }> = [];

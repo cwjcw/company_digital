@@ -1085,6 +1085,7 @@ describe("generic import preview", () => {
     });
     const { container } = renderPage("mps-base-plans");
     await screen.findByText("导入");
+    expect(screen.queryByText("下载导入模板")).not.toBeInTheDocument();
     fireEvent.change(container.querySelector('input[type="file"]')!, { target: { files: [new File(["fixture"], "base-plan.xlsx")] } });
     const dialog = await screen.findByRole("dialog", { name: "导入预览" });
     expect(within(dialog).getByText("共解析 2 条。确认后整批事务提交。")).toBeInTheDocument();

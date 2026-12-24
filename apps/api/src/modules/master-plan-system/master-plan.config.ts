@@ -123,7 +123,7 @@ function monthlyExceptionSummary() {
   return `(concat_ws('；',${parts.join(",")}))`;
 }
 
-export function virtualColumns(resource: MasterPlanResource) {
+export function virtualColumns(resource: MasterPlanResource, baseExport = false) {
   const output: Record<string, string> = {};
   for (const code of processes) {
     if (resource.code === "mps-weekly-plans") {
@@ -176,7 +176,7 @@ export function virtualColumns(resource: MasterPlanResource) {
   if (resource.code === "mps-base-plans") {
     const admission = weeklyAdmissionSql(resource, "record");
     const missing = weeklyAdmissionMissingSql(resource, "record");
-    const generationBlock = weeklyGenerationBlockReasonSql(resource, "record");
+    const generationBlock = weeklyGenerationBlockReasonSql(resource, "record", baseExport);
     const linkedWeekly = "EXISTS(SELECT 1 FROM mps_weekly_plans weekly WHERE weekly.tenant_id=record.tenant_id AND weekly.base_plan_id=record.id)";
     const latestFailure = `EXISTS(SELECT 1 FROM mps_reconciliation_outbox event
       WHERE event.tenant_id=record.tenant_id AND event.resource='mps-base-plans' AND event.record_id=record.id
@@ -234,12 +234,12 @@ export function fieldsFor(resource: MasterPlanResource): TablePermissionFieldDef
     return createOnly ? { ...resolved, editable: false, createOnly: true } as TablePermissionFieldDefinition : resolved;
   });
 }
-export function columnsFor(resource: MasterPlanResource): Record<string, string> {
+export function columnsFor(resource: MasterPlanResource, baseExport = false): Record<string, string> {
   return {
     ...Object.fromEntries(fieldsFor(resource).map((field) => [field.key, camelToSnake(field.key)])),
     /* KN-MPS-UI-001：辅助计算字段只用于行投影（例如生产进度 Tooltip 的累计报工），不是业务列。 */
     ...Object.fromEntries(tableSupportFieldsFor(resource.code).map((field) => [field.key, camelToSnake(field.key)])),
-    ...virtualColumns(resource),
+    ...virtualColumns(resource, baseExport),
     ...(resource.extraColumns ?? {})
   };
 }
@@ -333,18 +333,24 @@ export function weeklyAdmissionMissingFields(resource: MasterPlanResource, value
 }
 
 /** Business blockers after field completeness; source lineage and LEGACY_RETAINED are intentionally not blockers. */
-export function weeklyGenerationBlockReasonSql(resource: MasterPlanResource, tableAlias = "record") {
+export function weeklyGenerationBlockReasonSql(resource: MasterPlanResource, tableAlias = "record", baseExport = false) {
   if (resource.code !== "mps-base-plans") return "NULL::text";
   const lifecycle = `COALESCE(to_jsonb(${tableAlias})->>'lifecycle_status','LEGACY_RETAINED')`;
+  // 导出快照按租户一次取出暂停/取消的月计划，保留直接关联和业务键两种匹配。
   const monthlyId = `NULLIF(to_jsonb(${tableAlias})->>'monthly_plan_id','')`;
+  const blocked = baseExport
+    ? `(${monthlyId} IN (SELECT id::text FROM blocked_monthly) OR
+        (${tableAlias}.order_number,${tableAlias}.item_code,COALESCE(${tableAlias}.division_id::text,'')) IN
+        (SELECT order_number,item_code,COALESCE(division_id::text,'') FROM blocked_monthly))`
+    : `EXISTS(SELECT 1 FROM mps_monthly_plans source WHERE source.tenant_id=${tableAlias}.tenant_id
+      AND (source.id::text=${monthlyId} OR (source.order_number=${tableAlias}.order_number AND source.item_code=${tableAlias}.item_code
+        AND source.division_id IS NOT DISTINCT FROM ${tableAlias}.division_id))
+      AND COALESCE(to_jsonb(source)->>'lifecycle_status','LEGACY_RETAINED') IN ('ON_HOLD','CANCELLED'))`;
   return `(CASE
     WHEN ${lifecycle}='ON_HOLD' THEN '基础计划已暂停'
     WHEN ${lifecycle}='CANCELLED' THEN '基础计划已取消'
     WHEN ${lifecycle} NOT IN ('ACTIVE','LEGACY_RETAINED') THEN '基础计划生命周期状态无效'
-    WHEN EXISTS(SELECT 1 FROM mps_monthly_plans source WHERE source.tenant_id=${tableAlias}.tenant_id
-      AND (source.id::text=${monthlyId} OR (source.order_number=${tableAlias}.order_number AND source.item_code=${tableAlias}.item_code
-        AND source.division_id IS NOT DISTINCT FROM ${tableAlias}.division_id))
-      AND COALESCE(to_jsonb(source)->>'lifecycle_status','LEGACY_RETAINED') IN ('ON_HOLD','CANCELLED'))
+    WHEN ${blocked}
       THEN '对应业务需求已暂停或取消'
     WHEN ${tableAlias}.planned_quantity<0 THEN '计划数量不符合现行规则'
     WHEN ${tableAlias}.manufacturing_method IN ('自制','自制+外协') AND NOT EXISTS(
@@ -355,8 +361,8 @@ export function weeklyGenerationBlockReasonSql(resource: MasterPlanResource, tab
 }
 
 /** Read model only. Command column mappings must keep physical snapshot columns. */
-export function queryColumnsFor(resource: MasterPlanResource) {
-  const columns = columnsFor(resource);
+export function queryColumnsFor(resource: MasterPlanResource, baseExport = false) {
+  const columns = columnsFor(resource, baseExport);
   if (['mps-monthly-plans','mps-base-plans','mps-weekly-plans'].includes(resource.code)) return {...columns,lifecycleStatus:"(COALESCE(to_jsonb(record)->>'lifecycle_status','LEGACY_RETAINED'))"};
   if (resource.code !== "mps-process-reports") return columns;
   const live = (column: string) => `(SELECT weekly.${column} FROM mps_weekly_plans weekly

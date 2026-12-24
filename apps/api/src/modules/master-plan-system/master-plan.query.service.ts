@@ -1,3 +1,4 @@
+import { BASE_EXPORT_LIMIT } from "./base-plan-export";
 import { BadRequestException, ForbiddenException, Inject, Injectable, NotFoundException, Optional } from "@nestjs/common";
 import { DataSource, type EntityManager } from "typeorm";
 import { queryColumnsFor, columnsFor, fieldsFor, MASTER_PLAN_RESOURCE_MAP, processReportPendingColumns, processReportPendingFields, processReportPendingInputKeys, processReportPendingSourceSql, type MasterPlanResource } from "./master-plan.config";
@@ -63,7 +64,7 @@ export class MasterPlanQueryService {
     };
   }
 
-  async list(code: string, input: ListInput, actor: MasterPlanActor, trustedScope?: (params: unknown[]) => string) {
+  async list(code: string, input: ListInput, actor: MasterPlanActor, trustedScope?: (params: unknown[]) => string, exportKeys?: readonly string[]) {
     if (code === 'mps-review-due-dates') {
       if (!this.reviewDue || trustedScope) throw new ForbiddenException('评审交期查询必须使用独立授权范围');
       return this.reviewDue.list(input,actor);
@@ -77,18 +78,20 @@ export class MasterPlanQueryService {
     return this.dataSource.transaction("REPEATABLE READ",async manager=>{
       await manager.query("SET TRANSACTION READ ONLY");
       await manager.query("SELECT set_config('app.tenant_id',$1,true),set_config('TimeZone','Asia/Shanghai',true),set_config('statement_timeout','15000',true),set_config('jit','off',true)",[actor.tenantId]);
-      return this.listRows(code,input,actor,trustedScope,manager);
+      return this.listRows(code,input,actor,trustedScope,manager,exportKeys);
     });
   }
 
-  private async listRows(code: string, input: ListInput, actor: MasterPlanActor, trustedScope?: (params: unknown[]) => string, manager?: EntityManager) {
+  private async listRows(code: string, input: ListInput, actor: MasterPlanActor, trustedScope?: (params: unknown[]) => string, manager?: EntityManager, exportKeys?: readonly string[]) {
     const db=manager??this.dataSource;
     const resource = this.resource(code);
     if (!hasMasterPlanPermission(actor, code, "read")) throw new ForbiddenException("当前权限组没有该表查看权限");
     if (code === "mps-process-reports" && String(input.view ?? "").toUpperCase() === "PENDING") {
       return this.processReportTasks(input, actor, trustedScope, manager);
     }
-    const allColumns = queryColumnsFor(resource);
+    // 投影仅由服务端调用方提供，绝不从列表请求中解构分页上限或导出标记。
+    const baseExport = code === "mps-base-plans" && Boolean(manager && trustedScope && exportKeys);
+    const allColumns = queryColumnsFor(resource, baseExport);
     const visibleFields = fieldsFor(resource).map((field) => field.key).filter((field) => this.visible(actor, code, field));
     if (!visibleFields.length) throw new ForbiddenException("当前权限组没有该表可见字段");
     const page = Math.max(1, Math.floor(Number(input.page) || 1));
@@ -148,7 +151,15 @@ export class MasterPlanQueryService {
       if (view === "INCOMPLETE") clauses.push("record.completion_rate<1");
     }
     const where = clauses.join(" AND ");
-    const [{ count }] = await db.query(`SELECT count(*)::integer count FROM ${resource.table} record WHERE ${where}`, params);
+    const prefix = baseExport ? `WITH blocked_monthly AS MATERIALIZED (
+      SELECT id,order_number,item_code,division_id FROM mps_monthly_plans source
+      WHERE tenant_id=$1 AND to_jsonb(source)->>'lifecycle_status' IN ('ON_HOLD','CANCELLED')
+    ) ` : "";
+    const countSql = baseExport
+      ? `${prefix}SELECT count(*)::integer count FROM (SELECT 1 FROM ${resource.table} record WHERE ${where} LIMIT ${BASE_EXPORT_LIMIT + 1}) bounded`
+      : `SELECT count(*)::integer count FROM ${resource.table} record WHERE ${where}`;
+    const [{ count }] = await db.query(countSql, params);
+    if (baseExport && Number(count) > BASE_EXPORT_LIMIT) throw new BadRequestException(`导出最多 ${BASE_EXPORT_LIMIT} 条，请缩小筛选范围后重试`);
     const requestedSort = String(input.sortField ?? "");
     if (requestedSort && !allColumns[requestedSort]) throw new BadRequestException("排序字段无效");
     if (requestedSort && !visibleFields.includes(requestedSort)) throw new ForbiddenException("当前权限组不能按该字段排序");
@@ -158,6 +169,23 @@ export class MasterPlanQueryService {
     const updateAllowed = hasMasterPlanPermission(actor, code, "update")
       ? this.scopeClause(resource, actor, "update", columnsFor(resource), dataParams)
       : "false";
+    if (baseExport && exportKeys) {
+      const keys = visibleFields.filter(key => exportKeys.includes(key) && allColumns[key]);
+      if (!keys.length) throw new ForbiddenException("没有可导出字段");
+      const selected = keys.map(key => `${this.expression(allColumns[key]!)} AS "${key}"`);
+      const allowed = [updateAllowed, ...["import", "batch_update"].map(action => hasMasterPlanPermission(actor, code, action)
+        ? this.scopeClause(resource, actor, action, columnsFor(resource), dataParams) : "false")];
+      selected.push(`(${allowed.map(sql => `(${sql})`).join(" AND ")}) AS "canUpdate"`);
+      const rows: Record<string, unknown>[] = await db.query(
+        `${prefix}SELECT record.id,record.version,${selected.join(",")} FROM ${resource.table} record
+         WHERE ${where} ORDER BY ${orderBy},record.id LIMIT ${BASE_EXPORT_LIMIT + 1}`, dataParams);
+      if (rows.length !== Number(count)) throw new BadRequestException("导出记录数不一致，请刷新后重试");
+      if (keys.includes("divisionId")) {
+        const paths = new Map(organizationOptions.map(option => [option.id, option.pathLabel]));
+        for (const row of rows) row.divisionName = paths.get(String(row.divisionId));
+      }
+      return { rows, total: Number(count), page: 1, pageSize: BASE_EXPORT_LIMIT, visibleFields: keys };
+    }
     const deleteAllowed = resource.remove && hasMasterPlanPermission(actor, code, "delete")
       ? this.scopeClause(resource, actor, "delete", columnsFor(resource), dataParams)
       : "false";
@@ -205,6 +233,11 @@ export class MasterPlanQueryService {
   async exportRows(code: string, input: ListInput, actor: MasterPlanActor) {
     if(code==='mps-review-due-dates') throw new ForbiddenException('评审交期必须使用统一完整Excel导出');
     if (!hasMasterPlanPermission(actor, code, "export")) throw new ForbiddenException("当前权限组没有该表导出权限");
+    if (code === "mps-base-plans") {
+      const resource = this.resource(code);
+      const keys = fieldsFor(resource).filter(field => hasMasterPlanFieldPermission(actor, code, field.key, "read")).map(field => field.key);
+      return this.list(code, input, actor, params => this.scopeClause(resource, actor, "export", columnsFor(resource), params), keys);
+    }
     const mapping = ["mps-external-process-mappings", "mps-process-reports"].includes(code) ? this.resource(code) : null;
     const exportScope = mapping ? (params: unknown[]) => this.scopeClause(mapping,actor,"export",columnsFor(mapping),params) : undefined;
     const first = await this.list(code, { ...input, page: 1, pageSize: 200 }, actor, exportScope);

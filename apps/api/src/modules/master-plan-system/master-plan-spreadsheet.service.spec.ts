@@ -1,3 +1,5 @@
+import { basePlanExport } from "./base-plan-export";
+import { fieldsFor, MASTER_PLAN_RESOURCE_MAP } from "./master-plan.config";
 import { BadRequestException } from "@nestjs/common";
 import ExcelJS from "exceljs";
 import { ENCRYPTED_SPREADSHEET_MESSAGE } from "../../spreadsheet-upload";
@@ -18,6 +20,53 @@ describe("MasterPlanSpreadsheetService", () => {
   beforeEach(() => {
     jest.clearAllMocks(); application.importBlockedReason.mockResolvedValue(null);
     previewManager.query.mockImplementation((sql: string) => sql.startsWith("INSERT") ? [{ id: previewId }] : []);
+  });
+
+  describe("基础计划筛选导出回导", () => {
+    const code = "mps-base-plans";
+    const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    async function roundTrip(edit: (sheet: ExcelJS.Worksheet, workbook: ExcelJS.Workbook) => void, canUpdate = true) {
+      const all = fieldsFor(MASTER_PLAN_RESOURCE_MAP.get(code)!);
+      const fields = ["itemName", "orderNumber", "deliveryNumber", "plannedQuantity"].map(key => all.find(f => f.key === key)!);
+      const buffer = await basePlanExport.build(fields, [
+        { id, version: 5, canUpdate, orderNumber: "001", itemName: "A", deliveryNumber: "001", plannedQuantity: "5.0000" },
+        { id: previewId, version: 8, canUpdate: false, orderNumber: "002", itemName: "B", deliveryNumber: "002", plannedQuantity: "1.0000" }
+      ], (field, row) => String(row[field.key]), actor);
+      const workbook = new ExcelJS.Workbook();
+      await workbook.xlsx.load(buffer as never);
+      const sheet = workbook.worksheets[0]!;
+      expect(sheet.getColumn(5).hidden).toBe(true);
+      expect(sheet.getColumn(6).hidden).toBe(true);
+      expect(sheet.getColumn(7).hidden).toBe(true);
+      expect(sheet.getCell(3, 5).text).toBe("");
+      expect(sheet.getCell(2, 2).text).toBe("001");
+      expect(workbook.getWorksheet("_字段定义")!.state).toBe("veryHidden");
+      edit(sheet, workbook);
+      application.validateImportUpdates.mockResolvedValue([]);
+      return service.preview(code, { originalname: "base.xlsx", buffer: Buffer.from(await workbook.xlsx.writeBuffer()) } as Express.Multer.File, actor);
+    }
+
+    it("只提交改动，空白保留，零和清空标记有效，未改只读行不提交", async () => {
+      const result = await roundTrip(sheet => {
+        sheet.getCell(2, 1).value = "【清空】";
+        sheet.getCell(2, 2).value = "";
+        sheet.getCell(2, 4).value = 0;
+      });
+      expect(result.counts).toMatchObject({ created: 0, updated: 1 });
+      expect(application.validateImportUpdates).toHaveBeenCalledWith(code, [
+        { row: 2, id, expectedVersion: 5, values: { itemName: null, plannedQuantity: "0" } }
+      ], actor);
+    });
+    it("拒绝无变更、定位丢失、公式、只读修改、追加行和损坏的字段定义", async () => {
+      await expect(roundTrip(() => undefined)).rejects.toThrow("没有检测");
+      await expect(roundTrip(sheet => { sheet.getCell(2, 5).value = ""; })).rejects.toThrow("重新导出");
+      await expect(roundTrip(sheet => { sheet.getCell(2, 1).value = { formula: "1+1" }; })).rejects.toThrow("公式");
+      await expect(roundTrip(sheet => { sheet.getCell(2, 3).value = "003"; })).rejects.toThrow("不允许更新");
+      await expect(roundTrip(sheet => { sheet.getCell(2, 1).value = "新"; }, false)).rejects.toThrow("不允许更新");
+      await expect(roundTrip(sheet => { sheet.addRow(["新增"]); })).rejects.toThrow("重新导出");
+      await expect(roundTrip((_, book) => { book.removeWorksheet("_字段定义"); })).rejects.toThrow("重新导出");
+      expect(application.validateImportUpdates).not.toHaveBeenCalled();
+    });
   });
 
   async function workbookFile(headers: string[], rows: unknown[][]) {
@@ -212,7 +261,7 @@ describe("MasterPlanSpreadsheetService", () => {
       rows: [{ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", version: 7, orderNumber: "PO-1", itemCode: "ITEM-1", itemName: "测试品项", plannedQuantity: "12", canUpdate: true }]
     });
     const buffer = await service.template("mps-base-plans", actor, "ALL", "UPDATE", { search: "PO-1", sortField: "orderNumber", sortOrder: "asc" });
-    expect(queries.list).toHaveBeenCalledWith("mps-base-plans", expect.objectContaining({ page: 1, pageSize: 200, search: "PO-1", view: "ALL" }), actor);
+    expect(queries.list).toHaveBeenCalledWith("mps-base-plans", expect.objectContaining({ page: 1, pageSize: 200, search: "PO-1", view: "ALL" }), actor, expect.any(Function), expect.arrayContaining(["itemName"]));
     const workbook = new ExcelJS.Workbook(); await workbook.xlsx.load(buffer as never);
     const sheet = workbook.getWorksheet("mps-base-plans")!;
     const headers = sheet.getRow(1).values as unknown[];

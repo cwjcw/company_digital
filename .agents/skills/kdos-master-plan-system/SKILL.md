@@ -7,6 +7,8 @@ description: KDOS 主计划业务与实现规则。涉及订单分配、集团/�
 
 本 Skill 是主计划业务行为的项目级入口。实现或调查计划生成、同步、生命周期、工序及报工时，先读本文件和 [事业部基础计划业务规范](../../../docskill/主计划/订单执行/事业部基础计划.md)。生产基线 `5f90e589f845defe2c02591072f0d285a3981e73` 固化了本 Skill 的周计划准入规则。
 
+主计划表格导出和回导更新遵循 [KDOS 表格导出规范](../kdos-table-export/SKILL.md)。事业部基础计划表使用同一导出按钮，跨页勾选优先，未勾选按筛选结果导出，单次最多 5,000 条。使用原文件通过「导入」预览和确认，仅更新有权限且实际变更的字段。
+
 一般表格权限、租户、审计、API 和数据安全仍遵守 `.agents/skills/kdos-form-platform/SKILL.md`。涉及运行任务、outbox、调度或故障恢复时同时遵守 `.agents/skills/kdos-task-orchestration/SKILL.md` 和 `docs/operations/TASK_REGISTRY.md`。`docs/operations/MPS_UPSTREAM_DOWNSTREAM_LINKAGE_DESIGN.md` 含较早的调查和方案快照；遇到其中与本 Skill 冲突的 ACTIVE、来源确认或历史恢复门槛，以本 Skill 和现行 docskill 为准，不得从历史快照恢复旧准入规则。
 
 ## 计划层级与来源

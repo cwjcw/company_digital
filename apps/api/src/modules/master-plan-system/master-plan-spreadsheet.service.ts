@@ -1,3 +1,4 @@
+import { prepareBaseUpdates } from "./base-plan-export";
 import { loadReviewDueWorkbook } from './review-due-date-workbook';
 import { ReviewDueDateImportApplicationService, type ReviewDueImportRow } from './review-due-date-import.application.service';
 import { reviewDueImportCapabilities } from './review-due-date.query.service';
@@ -10,7 +11,8 @@ import ExcelJS from "exceljs";
 import Decimal from "decimal.js";
 import { DataSource } from "typeorm";
 import { assertSpreadsheetNotEncrypted } from "../../spreadsheet-upload";
-import { fieldsFor, MASTER_PLAN_RESOURCE_MAP, processReportPendingFields } from "./master-plan.config";
+import { buildDataScopeClause } from "../../common/filtering/data-scope";
+import { columnsFor, fieldsFor, MASTER_PLAN_RESOURCE_MAP, processReportPendingFields } from "./master-plan.config";
 import type { TablePermissionFieldDefinition } from "@kdos/contracts";
 import { MasterPlanApplicationService } from "./master-plan.application.service";
 import { MasterPlanQueryService } from "./master-plan.query.service";
@@ -93,10 +95,15 @@ export class MasterPlanSpreadsheetService {
         && hasMasterPlanFieldPermission(actor, code, field.key, "read")
         && hasMasterPlanFieldPermission(actor, code, field.key, "update"));
       if (!fields.length) throw new ForbiddenException("当前权限组没有可读取并修改的业务字段");
-      const first = await this.queries.list(code, { ...input, page: 1, pageSize: 200, view }, actor);
+      const request = { ...input, page: 1, pageSize: 200, view };
+      const first = code === "mps-base-plans"
+        ? await this.queries.list(code, request, actor, params => buildDataScopeClause({
+          resource: code, columns: columnsFor(resource), actor, params, action: "import"
+        }), fields.map(field => field.key))
+        : await this.queries.list(code, request, actor);
       if (first.total > 50_000) throw new BadRequestException("更新模板超过50000条安全限额，请进一步缩小当前筛选范围后重试");
       const editableRows = first.rows.filter((row: Record<string, unknown>) => row.canUpdate === true);
-      for (let page = 2; editableRows.length < first.total; page += 1) {
+      for (let page = 2; code !== "mps-base-plans" && editableRows.length < first.total; page += 1) {
         const next = await this.queries.list(code, { ...input, page, pageSize: 200, view }, actor);
         if (!next.rows.length) break;
         editableRows.push(...next.rows.filter((row: Record<string, unknown>) => row.canUpdate === true));
@@ -161,6 +168,7 @@ export class MasterPlanSpreadsheetService {
       const templateLabel = pending ? this.pendingTemplateLabel(code) : resource.code;
       if (schema.getCell("B1").text !== templateLabel) throw new BadRequestException("Excel 字段定义与当前表不一致，请下载当前表模板");
     }
+    const changedRows = code === "mps-base-plans" ? prepareBaseUpdates(sheet, schema, headers, fieldsFor(resource), actor) : undefined;
     /* Excel 删除/移动列不会更新隐藏字段定义的旧列号。始终用当前表头定位，
      * 禁止把业务列误读为记录ID/版本，也不能把删除身份列的文件静默当作新增。 */
     if (!headers.has("记录ID") || !headers.has("版本")) throw new BadRequestException("缺少记录ID或版本列，请使用系统下载的导入模板；新增时两列均保留并留空，更新时必须同时填写真实ID和版本");
@@ -196,7 +204,7 @@ export class MasterPlanSpreadsheetService {
     if (sheet.rowCount > 50_001) throw new BadRequestException("单次最多导入50000行");
     const rows: ImportRow[] = []; const parseErrors: Array<{ row: number; reason: string }> = [];
     sheet.eachRow((row, number) => {
-      if (number === 1) return;
+      if (number === 1 || (changedRows && !changedRows.has(number))) return;
       const idText = row.getCell(columnsByKey.get("id")!).text.trim();
       const versionText = row.getCell(columnsByKey.get("version")!).text.trim();
       if (!idText && !versionText && !includedFields.some((field) => row.getCell(columnsByKey.get(field.key)!).text.trim())) return;

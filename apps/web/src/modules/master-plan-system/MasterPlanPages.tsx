@@ -892,7 +892,7 @@ export function MasterPlanResourcePage({ resource }: { resource: string }) {
   };
   return <div>
     <PageHeader title={info.label} actions={<Space>
-      {metadata.data?.actions.import && <Dropdown trigger={["click"]} menu={{
+      {resource !== "mps-base-plans" && metadata.data?.actions.import && <Dropdown trigger={["click"]} menu={{
         items: [
           { key: "CREATE", label: "新增数据模板", disabled: !metadata.data?.actions.createTemplate },
           ...(resource === "mps-order-allocations" ? [] : [{ key: "UPDATE", label: "更新已有数据模板", disabled: !metadata.data?.actions.updateTemplate || isPendingView }])

@@ -1,3 +1,4 @@
+import { basePlanExport } from "./base-plan-export";
 import { Injectable, type OnModuleInit } from "@nestjs/common";
 import { formatProductionProgress } from "@tracker/shared";
 import { MASTER_PLAN_RESOURCES, columnsFor, fieldsFor, processReportPendingColumns, processReportPendingFields, processReportPendingInputKeys, processReportPendingSourceSql } from "./master-plan.config";
@@ -38,6 +39,7 @@ export class MasterPlanFilterSourceProvider implements OnModuleInit {
         columns,
         fields: fieldsFor(resource),
         exportVariant: presentationVariant,
+        snapshotWorkbook: resource.code === "mps-base-plans" ? basePlanExport : undefined,
         ...(resource.code === "mps-order-allocations" ? { recordExport: (summary, actor) => this.application.recordAllocationExport(summary, {
           tenantId: actor.tenantId, userId: actor.userId, username: actor.username ?? "", isSystemAdmin: actor.isSystemAdmin,
           moduleAdminCodes: actor.moduleAdminCodes ?? [], permissions: actor.permissions, tableDataScopes: actor.tableDataScopes ?? [],
@@ -63,6 +65,11 @@ export class MasterPlanFilterSourceProvider implements OnModuleInit {
           return hasMasterPlanFieldPermission(principal, resource.code, key, "read");
         },
         exportDisplayValue: (field, value, row) => {
+          if (resource.code === "mps-base-plans") {
+            if (field.type === "department" && row.divisionName) return String(row.divisionName);
+            if (field.key === "weeklyPlanMissingFields" && value) return `缺少：${value}`;
+            if (field.key === "weeklyPlanGenerationIssue" && value) return `同步提示：${value}`;
+          }
           if (row.pendingTask && processReportPendingInputKeys().includes(field.key)) return "";
           if (field.key.endsWith("ProductionProgress")) return formatProductionProgress(value);
           if (field.type === "attachment") {
@@ -95,14 +102,16 @@ export class MasterPlanFilterSourceProvider implements OnModuleInit {
       moduleAdminCodes: query.actor.moduleAdminCodes, permissions: query.actor.permissions,
       tableDataScopes: query.actor.tableDataScopes ?? [], requestId: "", source: "system" as const
     } satisfies MasterPlanActor;
+    const baseExport = code === "mps-base-plans" && query.action === "export";
     const result = await this.queries.list(code, {
+      ...(baseExport && !query.ids ? { filters: query.context.filters } : {}),
       page: query.page, pageSize: 200, search: query.search, filterGroup: query.filterGroup,
       sortField: query.sortField, sortOrder: query.sortOrder, view: query.context.view ?? "ACTUAL",
       ids: query.ids, basePlanId: query.context.basePlanId
     }, actor, query.action === "export" ? params => buildDataScopeClause({
       resource: code, actor, params, action: "export",
       columns: code === "mps-process-reports" && String(query.context.view ?? "").toUpperCase() === "PENDING" ? processReportPendingColumns() : columnsFor(MASTER_PLAN_RESOURCES.find(r => r.code === code)!)
-    }) : undefined);
+    }) : undefined, baseExport ? query.fieldKeys : undefined);
     const rows = result.rows as Array<Record<string, unknown>>;
     if (code === "mps-three-day-work-orders") for (const row of rows) {
       const start = row.productionStartDate ? String(row.productionStartDate).slice(0, 10) : "";

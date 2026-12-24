@@ -751,6 +751,58 @@ describe("KdosDataTable server pagination", () => {
     expect(request).not.toContain("selectedIds=");
   });
 
+  it("基础计划有勾选仅导出已选，无勾选按筛选导出，防重复点击且超时可重试", async () => {
+    localStorage.setItem("sessionUser", JSON.stringify({ sub: "exporter", permissions: ["*"] }));
+    const resource = "mps-base-plans";
+    let fail!: (error: Error) => void;
+    const requests: string[] = [];
+    vi.mocked(api).mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === "/table-exports/capabilities") return [{ code: resource, supported: true, allowed: true }] as never;
+      if (path.startsWith(`/table-exports/${resource}`)) {
+        requests.push(init?.method === "POST" ? String(init.body) : path);
+        if (requests.length === 1) return new Promise<never>((_, reject) => { fail = reject; });
+        return new Blob(["PKxlsx"]) as never;
+      }
+      return [] as never;
+    });
+    mockExportDownload();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = render(<AntApp><QueryClientProvider client={client}>
+      <KdosDataTable resource={resource} rowKey="id" searchValue="LAB"
+        columns={[{ title: "订单编号", dataIndex: "orderNumber" }]} serverData={{ total: 5257, onQueryChange: vi.fn() }}
+        dataSource={[{ id: "row1", orderNumber: "LAB-01" }]} />
+    </QueryClientProvider></AntApp>);
+    await screen.findByText("LAB-01");
+    const button = await screen.findByRole("button", { name: /导出/ });
+    expect(button).not.toHaveTextContent("已选");
+    fireEvent.click(button);
+    fireEvent.click(button);
+    expect(requests).toHaveLength(1);
+    expect(button).toHaveTextContent("正在导出");
+    const query = new URL(requests[0]!, "http://localhost").searchParams;
+    expect(query.get("rangeType")).toBe("FILTERED");
+    expect(query.get("search")).toBe("LAB");
+    expect(query.has("selectedIds")).toBe(false);
+    expect(query.get("columnKeys")).toContain("orderNumber");
+    fail(Object.assign(new Error("服务暂时异常"), { status: 504 }));
+    await screen.findByText("导出超时，请缩小筛选范围后重试");
+    fireEvent.click(button);
+    await waitFor(() => expect(HTMLAnchorElement.prototype.click).toHaveBeenCalledTimes(1));
+    expect(requests).toHaveLength(2);
+    fireEvent.click(view.container.querySelector('tr[data-row-key] input[type="checkbox"]')!);
+    expect(button).toHaveTextContent("导出已选（1）");
+    fireEvent.click(button);
+    const dialog = await screen.findByRole("dialog", { name: "确认导出已选记录" });
+    fireEvent.click(dialog.querySelector(".ant-modal-confirm-btns .ant-btn-primary")!);
+    await waitFor(() => expect(HTMLAnchorElement.prototype.click).toHaveBeenCalledTimes(2));
+    expect(requests).toHaveLength(3);
+    const picked = JSON.parse(requests[2]!);
+    expect(picked).toMatchObject({ rangeType: "SELECTED", selectedIds: ["row1"] });
+    expect(picked.search).toBeUndefined();
+    expect(picked.filterGroup).toBeUndefined();
+    expect(picked.context.filters).toBeUndefined();
+  });
+
   it("单一导出入口跨页保留所选ID，确认后只导出已选记录和当前可见列", async () => {
     localStorage.setItem("sessionUser", JSON.stringify({ sub: "exporter", permissions: ["*"] }));
     savedPreferences.set(prefKey("mps-group-plans", undefined, "DISPLAY"), {

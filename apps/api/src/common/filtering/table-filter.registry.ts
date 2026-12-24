@@ -80,6 +80,13 @@ export type TableFilterSource = {
   code: string;
   /** Explicit, bounded export limit for validated large record sources; default remains 80000. */
   exportMaxRows?: number;
+  /** Opt-in single-snapshot export. The provider must enforce the bound before materializing rows. */
+  snapshotWorkbook?: {
+    limit: number;
+    build: (fields: TablePermissionFieldDefinition[], rows: Record<string, unknown>[],
+      display: (field: TablePermissionFieldDefinition, row: Record<string, unknown>) => string,
+      actor: TableFilterActor) => Promise<Buffer>;
+  };
   /** Optional Application boundary for audit of resource-specific export identity columns. */
   recordExport?: (summary: TableExportAuditSummary, actor: TableFilterActor) => Promise<void>;
   /** Template exports may preserve source NULL as an empty cell. Default remains the platform placeholder. */

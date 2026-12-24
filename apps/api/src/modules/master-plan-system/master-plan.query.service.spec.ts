@@ -11,6 +11,40 @@ describe("MasterPlanQueryService metadata", () => {
   const directory = { listEnabled: jest.fn().mockResolvedValue([{ id: "org-1", name: "事业一部", pathLabel: "凯南 / 事业一部" }]) };
   const service = new MasterPlanQueryService({} as never, directory as never);
 
+  it("基础计划在同一只读快照内限制 5000 条，保留筛选排序并按授权列取数", async () => {
+    const principal = actor(["*"]);
+    let count = 5001;
+    const query = jest.fn(async (sql: string, bindings?: unknown[]) => {
+      if (sql.includes("mps_base_plans")) expect(bindings?.[0]).toBe(principal.tenantId);
+      if (sql.includes("count(*)::integer")) return [{ count }];
+      if (sql.includes("SELECT record.id")) return [{ id: principal.userId, version: 1, itemName: "A" }];
+      return [];
+    });
+    const transaction = jest.fn(async (_level, work) => work({ query }));
+    const subject = new MasterPlanQueryService({ transaction } as never, directory as never);
+    const run = () => subject.list("mps-base-plans", {
+      search: "LAB", sortField: "orderNumber", sortOrder: "desc",
+      filters: { customerCode: "002" }, filterGroup: { logic: "AND", rules: [{ field: "plannedQuantity", operator: "lte", value: 25 }] }
+    }, principal, params => { params.push(principal.userId); return `record.created_by=$${params.length}::uuid`; }, ["itemName"]);
+    await expect(run()).rejects.toThrow("5000");
+    expect(query.mock.calls.some(([sql]) => sql.includes("SELECT record.id"))).toBe(false);
+    query.mockClear();
+    count = 1;
+    const outbound = await run();
+    expect(outbound.visibleFields).toEqual(["itemName"]);
+    expect(transaction).toHaveBeenLastCalledWith("REPEATABLE READ", expect.any(Function));
+    expect(query.mock.calls[0]![0]).toBe("SET TRANSACTION READ ONLY");
+    expect(query.mock.calls.filter(([sql]) => sql.includes("count(*)::integer"))).toHaveLength(1);
+    const rows = query.mock.calls.filter(([sql]) => sql.includes("SELECT record.id"));
+    expect(rows).toHaveLength(1);
+    const [sql, params] = rows[0]!;
+    expect(sql).toContain('record.item_name AS "itemName"');
+    expect(sql).not.toContain("mps_reconciliation_outbox");
+    expect(sql).toContain("ORDER BY record.order_number DESC NULLS LAST,record.id LIMIT 5001");
+    expect(sql).toContain("record.created_by=");
+    expect(params).toEqual(expect.arrayContaining(["%LAB%", "%002%", principal.userId]));
+  });
+
   it("待报工导出额外范围与读取范围相交，排序使用同一任务列", async () => {
     const query = jest.fn(async (sql: string) => sql.includes("count(*)::integer count") ? [{ count: 1 }] : sql.includes("SELECT record.id") ? [{ id: "task" }] : []);
     const db = { query, transaction: jest.fn(async (_level, work) => work({ query })) };

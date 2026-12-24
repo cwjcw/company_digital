@@ -40,8 +40,10 @@ export async function exportTable(request: TableExportRequest) {
   if (rangeType === "SELECTED" && !request.selectedIds?.length) throw new Error("请先选择要导出的记录");
   if (rangeType !== "SELECTED" && request.selectedIds?.length) throw new Error("当前导出范围不能携带选中记录");
   const path = `/table-exports/${encodeURIComponent(request.resource)}`;
+  const timeout = request.resource === "mps-base-plans" && typeof AbortSignal.timeout === "function"
+    ? { signal: AbortSignal.timeout(60_000) } : undefined;
   const blob = rangeType === "SELECTED"
-    ? await api<Blob>(path, { method: "POST", body: JSON.stringify({
+    ? await api<Blob>(path, { ...timeout, method: "POST", body: JSON.stringify({
       rangeType, selectedIds: [...new Set(request.selectedIds!.map(String))], sortField: request.sortField,
       sortOrder: request.sortOrder, context: request.context ?? {}, columnKeys: request.columnKeys,
       includeDataId: request.includeDataId
@@ -55,10 +57,22 @@ export async function exportTable(request: TableExportRequest) {
       ...(request.context && Object.keys(request.context).length ? { context: JSON.stringify(request.context) } : {}),
       ...(request.columnKeys ? { columnKeys: request.columnKeys.join(",") } : {}),
       ...(request.includeDataId != null ? { includeDataId: String(request.includeDataId) } : {})
-    })}`);
+    })}`, timeout);
   if (!(blob instanceof Blob) || blob.size === 0) throw new Error("导出文件为空");
+  if (request.resource === "mps-base-plans" && !(await hasWorkbookHeader(blob))) {
+    throw new Error("未收到有效的 Excel 文件，请刷新后重新导出");
+  }
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a"); link.href = url; link.download = request.filename ?? `${request.resource}.xlsx`; link.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 0);
+  window.setTimeout(() => URL.revokeObjectURL(url), request.resource === "mps-base-plans" ? 30_000 : 0);
   return blob;
+}
+
+function hasWorkbookHeader(blob: Blob) {
+  return new Promise<boolean>(resolve => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result === "PK");
+    reader.onerror = () => resolve(false);
+    reader.readAsText(blob.slice(0, 2));
+  });
 }

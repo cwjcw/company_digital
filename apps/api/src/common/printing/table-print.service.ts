@@ -44,6 +44,7 @@ export type TablePrintQuery = {
 export class TablePrintService {
   exportFilenameFor(resource: string) { return this.registry.get(resource).exportFilename?.(); }
   private readonly logger = new Logger(TablePrintService.name);
+  private readonly activeSnapshots = new Map<string, number>();
 
   constructor(private readonly registry: TableFilterRegistry, private readonly dataSource: DataSource,
     private readonly auditActors: AuditActorIdentityResolver = new AuditActorIdentityResolver(dataSource)) {}
@@ -188,6 +189,40 @@ export class TablePrintService {
     const rows: Array<Record<string, unknown>> = [];
     let page = 1;
     let total = 0;
+    if (source.snapshotWorkbook) {
+      const { limit, build } = source.snapshotWorkbook;
+      if (rangeType === "ALL" || (rangeType === "FILTERED" && this.normalizeKeys(query.selectedIds).size)) {
+        throw new BadRequestException("导出范围无效，请刷新页面后重试");
+      }
+      if (selectedIds.length > limit) throw new BadRequestException(`一次最多导出 ${limit} 条，请减少勾选后重试`);
+      const active = this.activeSnapshots.get(resourceCode) ?? 0;
+      if (active >= 2) throw new ConflictException("当前导出任务较多，请稍后重试");
+      this.activeSnapshots.set(resourceCode, active + 1);
+      try {
+        const selected = rangeType === "SELECTED";
+        const request = selected ? { ...query, search: undefined, filterGroup: undefined } : query;
+        const snapshot = await this.queryRows(source, actor, request, fields, 1, limit + 1, selected ? selectedIds : undefined, "export");
+        if (selected) {
+          const returned = new Set(snapshot.rows.map(row => String(row[keyField])));
+          if (snapshot.total !== selectedIds.length || returned.size !== selectedIds.length || selectedIds.some(id => !returned.has(id))) {
+            throw new ConflictException("部分已选记录已失效或超出可导出范围，请刷新后重新选择");
+          }
+        }
+        if (snapshot.total > limit) throw new BadRequestException(`导出最多 ${limit} 条，请缩小筛选范围后重试`);
+        if (snapshot.rows.length !== snapshot.total) throw new ConflictException("导出结果不完整，请刷新页面后重试");
+        const labels = await this.resolveLabels(source, snapshot.rows, fields, keyField, actor);
+        const result = await build(fields, snapshot.rows, (field, row) => {
+          const value = labels.get(String(row[keyField]))?.[field.key] ?? row[field.key];
+          return source.exportDisplayValue?.(field, value, row) ?? (value == null ? "" : this.formatValue(field, value));
+        }, actor);
+        await source.recordExport?.({ rowCount: snapshot.total, rangeType, fields: fields.map(field => field.key), includeDataId }, actor);
+        return result;
+      } finally {
+        const remaining = (this.activeSnapshots.get(resourceCode) ?? 1) - 1;
+        if (remaining > 0) this.activeSnapshots.set(resourceCode, remaining);
+        else this.activeSnapshots.delete(resourceCode);
+      }
+    }
     if (rangeType === "SELECTED") {
       /* 选择优先：搜索和筛选只描述页面视图，不得扩大或剔除已选集合；上下文及服务端权限仍强制执行。 */
       if (selectedIds.length > MAX_BATCHES * PRINT_BATCH_SIZE) throw new BadRequestException("已选记录过多，请分批选择后导出");

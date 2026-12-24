@@ -594,9 +594,15 @@ export function KdosDataTable<RecordType extends DataRecord>({
     setIncludeDataId(true);
     setPendingExport({ rangeType, ...(selectedIds?.length ? { selectedIds } : {}) });
   };
+  const basePlanExport = resource === "mps-base-plans";
+  const exportInFlight = useRef(false);
   const runExport = () => {
-    if (exporting) return;
+    if (exporting || exportInFlight.current) return;
     const selectedIds = [...new Set(selectedRowKeys.map(String))];
+    if (basePlanExport && selectedIds.length > 5000) {
+      exportMessage.error("一次最多导出 5000 条，请减少勾选后重试");
+      return;
+    }
     const rangeType = selectedIds.length ? "SELECTED" as const : "FILTERED" as const;
     if (exportWorkflow === "RANGE_FIELDS_WITH_DATA_ID") {
       openExportFields(rangeType, selectedIds);
@@ -605,15 +611,24 @@ export function KdosDataTable<RecordType extends DataRecord>({
     const request = { resource, rangeType, ...(rangeType === "SELECTED" ? { selectedIds } : {}),
       search, filterGroup: effectiveFilterGroup, sortField: sortField || undefined,
       sortOrder: sortOrder === "descend" ? "desc" as const : sortOrder === "ascend" ? "asc" as const : undefined,
-      context: printContext, columnKeys: displayedExportKeys(renderedColumns), filename: exportFilename?.() };
+      context: basePlanExport && rangeType === "FILTERED" ? { ...printContext, filters } : printContext, columnKeys: displayedExportKeys(renderedColumns),
+      filename: exportFilename?.() ?? (basePlanExport ? "事业部基础计划表.xlsx" : undefined) };
     const submitExport = async () => {
+      if (exportInFlight.current) return;
+      exportInFlight.current = true;
       setExporting(true);
       try {
         await exportTable(request);
-        exportMessage.success(rangeType === "SELECTED" ? `已选 ${selectedIds.length} 条记录导出已开始` : "当前视图导出已开始");
+        const scope = rangeType === "SELECTED" ? `已选 ${selectedIds.length} 条记录` : "当前筛选结果";
+        exportMessage.success(basePlanExport ? `已开始下载${scope}。有更新权限的记录可修改后通过「导入」预览。`
+          : rangeType === "SELECTED" ? `已选 ${selectedIds.length} 条记录导出已开始` : "当前视图导出已开始");
       } catch (error) {
-        exportMessage.error(error instanceof Error ? error.message : "导出失败，请稍后重试");
-      } finally { setExporting(false); }
+        const detail = error instanceof Error ? error.message : "导出失败，请稍后重试";
+        exportMessage.error(basePlanExport && ((error as { status?: number })?.status === 504 || /504|timeout|超时/i.test(detail)) ? (rangeType === "SELECTED" ? "导出超时，请减少勾选后重试" : "导出超时，请缩小筛选范围后重试") : detail);
+      } finally {
+        exportInFlight.current = false;
+        setExporting(false);
+      }
     };
     if (rangeType === "SELECTED") {
       exportModal.confirm({
@@ -1150,8 +1165,9 @@ export function KdosDataTable<RecordType extends DataRecord>({
             ],
             onClick: ({ key }) => openExportFields(key === "ALL" ? "ALL" : "FILTERED")
           }}><Button icon={<DownloadOutlined />} loading={exporting}>导出</Button></Dropdown>
-          : <Button icon={<DownloadOutlined />} loading={exporting} onClick={runExport}>
-            {selectedCount > 0 ? `导出已选（${selectedCount}）` : "导出当前视图"}
+          : <Button icon={<DownloadOutlined />} loading={exporting} onClick={runExport}
+              title={basePlanExport ? "勾选时只导出已选记录，未勾选时导出全部筛选结果，最多 5000 条" : undefined}>
+            {basePlanExport && exporting ? "正在导出…" : selectedCount > 0 ? `导出已选（${selectedCount}）` : basePlanExport ? "导出" : "导出当前视图"}
           </Button>)}
         {deleteAction?.permitted && <Button danger icon={<DeleteOutlined />} loading={deleting} disabled={Boolean(deleteDisabledReason)}
           aria-label={deleteAction.label ?? "删除"} title={deleteDisabledReason} onClick={confirmDelete}>{deleteAction.label ?? "删除"}</Button>}
