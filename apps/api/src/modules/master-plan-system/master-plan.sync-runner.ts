@@ -22,7 +22,8 @@ export class SyncLeaseLost extends ConflictException {
   constructor() { super("同步租约已失效，旧Worker不能提交结果"); }
 }
 
-/** One bounded lease, one DB transaction and one version fence per tenant/task.
+/** One bounded lease and one version fence per tenant/task. Only full scheduled
+ * monthly reconciliation checkpoints pages across transactions under this lease.
  * Locks stay on the business connection until commit/rollback. A contender never
  * steals from a live transaction; PG statement/idle/transaction timeouts release
  * crashed or stalled owners. No separate heartbeat updates can invalidate the
@@ -30,7 +31,8 @@ export class SyncLeaseLost extends ConflictException {
 export class MasterPlanSyncRunner {
   constructor(private readonly db: DataSource, private readonly execute: Executor, private readonly systemUser: string,
     private readonly leaseMs = 300_000,
-    private readonly onTerminalFailure?: (manager:EntityManager,tenant:string,event:Record<string,unknown>)=>Promise<unknown>) {}
+    private readonly onTerminalFailure?: (manager:EntityManager,tenant:string,event:Record<string,unknown>)=>Promise<unknown>,
+    private readonly monthlyPage?: (manager:EntityManager,tenant:string,actor:string,name:string) => Promise<{more:boolean;outcome:SyncOutcome}>) {}
 
   async dueConfigurations(tenant: string) {
     return this.db.transaction(async manager => {
@@ -106,17 +108,28 @@ export class MasterPlanSyncRunner {
     const claim = await this.claim(tenant, key, type, actorId, name, idempotencyKey, scope, events);
     if ("repeated" in claim) return claim;
     try {
-      return await this.db.transaction(key === "plan-projections" ? "REPEATABLE READ" : "READ COMMITTED", async manager => {
-        await manager.query("SELECT set_config('app.tenant_id',$1,true),set_config('lock_timeout',$2,true)", [tenant, String(Math.min(this.leaseMs, 5000))]);
-        await manager.query("SELECT set_config('statement_timeout',$1,true),set_config('idle_in_transaction_session_timeout',$2,true),set_config('transaction_timeout',$3,true)",
-          [String(Math.min(this.leaseMs, 120_000)), String(Math.min(this.leaseMs, 30_000)), String(this.leaseMs)]);
-        await this.lockOwned(manager, claim);
-        const raw = claim.disabled ? { count: 0, status: "DISABLED" as const }
-          : await this.execute(manager, key, tenant, actorId, name, scope, trustedInternalService);
-        const outcome = this.verifyOutcome(key, raw);
-        await this.finish(manager, claim, outcome);
-        return { syncKey: key, repeated: false, count: outcome.count, metrics: outcome.metrics ?? null, status: outcome.status! };
-      });
+      const page = !claim.disabled && key==="shipping-to-base" && type==="SCHEDULED" && trustedInternalService &&
+        !scope && !events.length ? this.monthlyPage : undefined;
+      for (;;) {
+        const result = await this.db.transaction(key === "plan-projections" ? "REPEATABLE READ" : "READ COMMITTED", async manager => {
+          await manager.query("SELECT set_config('app.tenant_id',$1,true),set_config('lock_timeout',$2,true)", [tenant, String(Math.min(this.leaseMs, 5000))]);
+          await manager.query("SELECT set_config('statement_timeout',$1,true),set_config('idle_in_transaction_session_timeout',$2,true),set_config('transaction_timeout',$3,true)",
+            [String(Math.min(this.leaseMs, 120_000)), String(Math.min(this.leaseMs, 30_000)), String(this.leaseMs)]);
+          await this.lockOwned(manager, claim);
+          const batch = page ? await page(manager,tenant,actorId,name) : null;
+          if (batch?.more) {
+            // Recheck BOTH ownership versions and the original lease before each commit.
+            await this.lockOwned(manager,claim);
+            return null;
+          }
+          const raw = batch ? batch.outcome : claim.disabled ? { count: 0, status: "DISABLED" as const }
+            : await this.execute(manager, key, tenant, actorId, name, scope, trustedInternalService);
+          const outcome = this.verifyOutcome(key, raw, batch?.more === false);
+          await this.finish(manager, claim, outcome);
+          return { syncKey: key, repeated: false, count: outcome.count, metrics: outcome.metrics ?? null, status: outcome.status! };
+        });
+        if (result) return result;
+      }
     } catch (error) {
       await this.recordFailure(claim, error);
       throw error;
@@ -241,17 +254,36 @@ export class MasterPlanSyncRunner {
     }
   }
 
-  private verifyOutcome(key: string, value: SyncOutcome): SyncOutcome {
+  private verifyOutcome(key: string, value: SyncOutcome, completedPageScan = false): SyncOutcome {
     if (!value || !Number.isSafeInteger(value.count) || value.count < 0) throw new Error("同步执行结果计数无效，未验证成功");
     const status = value.status ?? (value.skipped ? "SKIPPED" : "SUCCESS");
     const blocked = key === "shipping-to-base" && Number(value.metrics?.base_conflicts) > 0;
     if (!["SUCCESS", "BLOCKED", "SKIPPED", "DISABLED"].includes(status)) throw new Error("同步执行返回未知状态，未验证成功");
     if (value.skipped && status === "SUCCESS") throw new Error("跳过的同步不能声明成功");
+    // Never promote a blocked/skipped result, a manual run or an event. The final
+    // page is reachable only for a trusted unscoped SCHEDULED run with no events.
+    if (completedPageScan && key === "shipping-to-base" && status === "SUCCESS") {
+      const m = value.metrics;
+      if (!m || !Number.isSafeInteger(m.committed_pages) || m.committed_pages < 1 ||
+          Object.values(m).some(n => !Number.isSafeInteger(n) || n < 0) ||
+          ((m.monthly_eligible || m.base_conflicts || value.count) &&
+           (m.base_conflicts !== m.base_conflicts_verified ||
+            m.base_conflicts !== m.base_source_unconfirmed + m.base_identity_conflicts ||
+            !(m.monthly_eligible >= m.base_conflicts) ||
+            value.count !== m.base_created + m.base_updated + m.base_linked))) {
+        throw new Error("月度计划扫描结果与已核验异常不一致");
+      }
+      return { ...value, status };
+    }
     return { ...value, status: status === "SUCCESS" && blocked ? "BLOCKED" : status };
   }
 
   private async finish(manager: EntityManager, claim: Claim, outcome: SyncOutcome, failureMessage?: string) {
-    const success = outcome.status === "SUCCESS", error = failureMessage ?? (success ? null : `同步未完整成功：${outcome.status}`);
+    const success = outcome.status === "SUCCESS";
+    const m = outcome.metrics;
+    const warning = success && claim.key === "shipping-to-base" && m && m.base_conflicts > 0
+      ? `扫描完成，${m.base_conflicts} 条待核对（来源未确认 ${m.base_source_unconfirmed}，归属冲突 ${m.base_identity_conflicts}），已保留原计划` : null;
+    const error = failureMessage ?? (success ? warning : `同步未完整成功：${outcome.status}`);
     const configStatus = success ? "SUCCESS" : outcome.status === "DISABLED" ? "DISABLED" : "FAILED";
     const config = this.rows(await manager.query(`UPDATE mps_sync_configs SET status=$4::varchar,last_sync_count=$5,error_message=$6,
       last_success_at=CASE WHEN $4::varchar='SUCCESS' THEN clock_timestamp() ELSE last_success_at END,
@@ -267,7 +299,9 @@ export class MasterPlanSyncRunner {
         [claim.tenant, log.id, log.version, success ? "SUCCESS" : "FAILED", outcome.count, JSON.stringify(outcome.metrics ?? null), error, claim.actorId]));
       if (!updated.length) throw new SyncLeaseLost();
       await this.audit(manager, claim.tenant, claim.actorId, claim.actorName, log.id, "attempt_finished",
-        { status: "RUNNING", version: log.version }, { status: success ? "SUCCESS" : "FAILED", outcome: failureMessage ? "FAILED" : outcome.status, count: outcome.count });
+        { status: "RUNNING", version: log.version }, { status: success ? "SUCCESS" : "FAILED", outcome: failureMessage ? "FAILED" : outcome.status, count: outcome.count,
+          ...(warning ? { businessWarnings: m?.base_conflicts, sourceUnconfirmed: m?.base_source_unconfirmed,
+            identityConflicts: m?.base_identity_conflicts } : {}) });
     }
     await this.finishEvents(manager, claim.events, success ? "SUCCESS" : "FAILED", error, !failureMessage&&outcome.status==='BLOCKED'&&outcome.retryable!==true);
     if(success&&claim.key==='plan-projections'&&claim.events.length){

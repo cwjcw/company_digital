@@ -1,3 +1,5 @@
+import { heldDemand, writableBase, writableDemand } from "./master-plan.historical-hold";
+import { monthlySyncPage } from "./master-plan.monthly-pages";
 import { KDOS_SYSTEM_TASK_USER_ID } from '../../common/system-job-identity';
 import { RdAllocationBomService } from '../rd/rd-allocation-bom.service';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, Optional } from "@nestjs/common";
@@ -5,7 +7,7 @@ import { Interval } from "@nestjs/schedule";
 import { createHash, randomUUID } from "node:crypto";
 import { DataSource, EntityManager } from "typeorm";
 import { reverseScheduleForProcesses, shanghaiToday, shouldEnableProcess, STANDARD_PROCESSES, type ProcessScheduleDefinition } from "./master-plan.domain";
-import { fieldsFor, MASTER_PLAN_RESOURCE_MAP, weeklyAdmissionSql, weeklyGenerationBlockReasonSql, type MasterPlanResource } from "./master-plan.config";
+import { fieldsFor, MASTER_PLAN_RESOURCE_MAP, weeklyBlockedMonthlySql, weeklyAdmissionSql, weeklyGenerationBlockReasonSql, type MasterPlanResource } from "./master-plan.config";
 import {
   MASTER_PLAN_ERP_ADMISSION, SNAPSHOT_BUSINESS_KEY_BINDING, erpAccountWhitelistSql, erpOrderAdmissibleStatusSql, erpOrderDateAdmissionSql,
   erpSourceIdentitySql, snapshotSourceSystemSql
@@ -43,7 +45,9 @@ export class MasterPlanSyncService {
       (manager, key, tenant, actor, name, scope, trustedService) => this.execute(key, tenant, actor, actor, scope, name, manager, trustedService), MASTER_PLAN_SYSTEM_USER_ID,
       300_000, exceptionNotifications ? (manager, tenant, event) => "exception_type" in event
         ? exceptionNotifications.enqueueBusinessException(manager, tenant, event)
-        : exceptionNotifications.enqueueOutboxRetryLimit(manager, tenant, event) : undefined);
+        : exceptionNotifications.enqueueOutboxRetryLimit(manager, tenant, event) : undefined,
+      (manager, tenant, actor, name) => monthlySyncPage(manager, tenant, actor, name,
+        this.exceptionNotifications ? (m,t,e) => this.exceptionNotifications!.enqueueBusinessException(m,t,e) : undefined));
   }
 
   async manual(syncKey: string, actor: MasterPlanActor) {
@@ -475,14 +479,14 @@ export class MasterPlanSyncService {
       throw new ConflictException('系统同步账号身份或禁用登录状态不符合安全基线');
     const basePlan = MASTER_PLAN_RESOURCE_MAP.get('mps-base-plans')!;
     const admission = weeklyAdmissionSql(basePlan, 'base');
-    const generationBlock = weeklyGenerationBlockReasonSql(basePlan, 'base');
-    const businessAdmission = `(${admission}) AND ${generationBlock} IS NULL`;
+    const generationBlock = weeklyGenerationBlockReasonSql(basePlan, 'base', true);
+    const businessAdmission = `(${admission}) AND ${generationBlock} IS NULL AND ${writableBase("base")}`;
     let cursor = '00000000-0000-0000-0000-000000000000';
     let pages = 0, scanned = 0, weeklyPlans = 0, processTasks = 0, passComplete = false;
     while (pages < maxPages && !passComplete) {
       const candidates: Array<{id:string}> = await this.dataSource.transaction(async manager => {
         await manager.query("SELECT set_config('app.tenant_id',$1,true),set_config('statement_timeout','60000',true)", [tenantId]);
-        return manager.query(`SELECT base.id FROM mps_base_plans base
+        return manager.query(`${weeklyBlockedMonthlySql}SELECT base.id FROM mps_base_plans base
           WHERE base.tenant_id=$1 AND base.id>$2::uuid AND ${businessAdmission}
             AND (NOT EXISTS(SELECT 1 FROM mps_weekly_plans existing
                   WHERE existing.tenant_id=base.tenant_id AND existing.base_plan_id=base.id)
@@ -567,6 +571,7 @@ export class MasterPlanSyncService {
       FROM mps_base_plans b JOIN mps_monthly_plans m ON m.tenant_id=b.tenant_id AND
         (m.id=b.monthly_plan_id OR (b.monthly_plan_id IS NULL AND (m.order_number,m.item_code,m.division_id) IS NOT DISTINCT FROM (b.order_number,b.item_code,b.division_id)))
       WHERE b.tenant_id=$1 AND b.id>$2::uuid
+        AND ${writableBase("b")} AND ${writableDemand("m")}
         AND (b.lifecycle_status='LEGACY_RETAINED' OR m.lifecycle_status='LEGACY_RETAINED')
         AND b.lifecycle_status NOT IN ('ON_HOLD','CANCELLED') AND m.lifecycle_status NOT IN ('ON_HOLD','CANCELLED')
         AND ${admission}
@@ -577,7 +582,8 @@ export class MasterPlanSyncService {
       rows = await manager.query(`SELECT b.id,b.order_number,b.item_code,b.division_id,b.customer_code,b.monthly_plan_id,m.id AS matched_monthly_id
         FROM mps_base_plans b JOIN mps_monthly_plans m ON m.tenant_id=b.tenant_id AND
           (m.id=b.monthly_plan_id OR (b.monthly_plan_id IS NULL AND (m.order_number,m.item_code,m.division_id) IS NOT DISTINCT FROM (b.order_number,b.item_code,b.division_id)))
-        WHERE b.tenant_id=$1 AND (b.lifecycle_status='LEGACY_RETAINED' OR m.lifecycle_status='LEGACY_RETAINED')
+        WHERE b.tenant_id=$1 AND ${writableBase("b")} AND ${writableDemand("m")}
+        AND (b.lifecycle_status='LEGACY_RETAINED' OR m.lifecycle_status='LEGACY_RETAINED')
           AND b.lifecycle_status NOT IN ('ON_HOLD','CANCELLED') AND m.lifecycle_status NOT IN ('ON_HOLD','CANCELLED')
           AND ${admission}
           AND NOT EXISTS(SELECT 1 FROM mps_weekly_plans w WHERE w.tenant_id=b.tenant_id AND w.base_plan_id=b.id)
@@ -854,6 +860,8 @@ export class MasterPlanSyncService {
   }
 
   private async reconcileDemandKey(m:EntityManager,tenant:string,key:DemandKey,actorName:string):Promise<SyncOutcome>{
+    if (heldDemand(tenant,key.orderNumber,key.itemCode))
+      return {count:0,status:"BLOCKED",metrics:{historical_hold:1}};
     // Match legacy monthly/base sync and manual base creation before taking exclusive monthly rows.
     // Otherwise a scoped source update can hold monthly X while waiting on their advisory locks.
     await m.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[`${tenant}:mps-monthly-base`]);
@@ -900,9 +908,9 @@ export class MasterPlanSyncService {
   private baseToWeekly(tenantId: string, userId: string | null, updatedBy: string, transaction?: EntityManager, basePlanIds:string[]|null=null): Promise<SyncOutcome> {
     const basePlan = MASTER_PLAN_RESOURCE_MAP.get("mps-base-plans")!;
     const admission = weeklyAdmissionSql(basePlan, "base");
-    const generationBlock = weeklyGenerationBlockReasonSql(basePlan, "base");
-    const businessAdmission = `(${admission}) AND ${generationBlock} IS NULL`;
-    const businessAdmissionB = `(${weeklyAdmissionSql(basePlan, "b")}) AND ${weeklyGenerationBlockReasonSql(basePlan, "b")} IS NULL`;
+    const generationBlock = weeklyGenerationBlockReasonSql(basePlan, "base", true);
+    const businessAdmission = `(${admission}) AND ${generationBlock} IS NULL AND ${writableBase("base")}`;
+    const businessAdmissionB = `(${weeklyAdmissionSql(basePlan, "b")}) AND ${weeklyGenerationBlockReasonSql(basePlan, "b", true)} IS NULL AND ${writableBase("b")}`;
     const dictionaryColumn = (field: string, column: string) =>
       this.dictionaryCopySql(basePlan, field, column, `base.${column}`, `weekly.${column}`);
     const targetManufacturing=this.dictionaryCopySql(basePlan,"manufacturingMethod","manufacturing_method","base.manufacturing_method","weekly.manufacturing_method").replace(/ AS manufacturing_method$/,'');
@@ -919,7 +927,7 @@ export class MasterPlanSyncService {
         // reconciliation attempt into FAILED/BLOCKED or delay eligible peers.
         const foundRows: Array<{id:string}> = await manager.query(`SELECT base.id FROM mps_base_plans base
           WHERE base.tenant_id=$1 AND base.id=ANY($2::uuid[]) FOR UPDATE OF base`,[tenantId,basePlanIds]);
-        const eligibleRows: Array<{id:string}> = await manager.query(`SELECT base.id FROM mps_base_plans base
+        const eligibleRows: Array<{id:string}> = await manager.query(`${weeklyBlockedMonthlySql}SELECT base.id FROM mps_base_plans base
           WHERE base.tenant_id=$1 AND base.id=ANY($2::uuid[]) AND ${businessAdmission} FOR UPDATE OF base`,[tenantId,basePlanIds]);
         const eligibleIds=eligibleRows.map(row=>String(row.id));
         scopeAdmissionMetrics={selected_batches:basePlanIds.length,eligible_batches:eligibleIds.length,
@@ -928,9 +936,9 @@ export class MasterPlanSyncService {
         // pending/missing in the base-plan query and cannot block the rest.
         basePlanIds=eligibleIds;
       }
-      const businessBlockedRows=await manager.query(`SELECT count(*)::int AS count FROM mps_base_plans base
+      const businessBlockedRows=await manager.query(`${weeklyBlockedMonthlySql}SELECT count(*)::int AS count FROM mps_base_plans base
         WHERE base.tenant_id=$1 AND ($2::uuid[] IS NULL OR base.id=ANY($2::uuid[]))
-          AND ${admission} AND ${generationBlock} IS NOT NULL`,[tenantId,requestedBasePlanIds]);
+          AND ${writableBase("base")} AND ${admission} AND ${generationBlock} IS NOT NULL`,[tenantId,requestedBasePlanIds]);
       const weeklyLifecycleBlockedRows=await manager.query(`SELECT count(*)::int AS count FROM mps_weekly_plans weekly
         JOIN mps_base_plans base ON base.tenant_id=weekly.tenant_id AND base.id=weekly.base_plan_id
         WHERE weekly.tenant_id=$1 AND ($2::uuid[] IS NULL OR base.id=ANY($2::uuid[]))
@@ -938,7 +946,7 @@ export class MasterPlanSyncService {
       // Filter already-executed weekly rows before the upsert. Migration119's
       // trigger remains authoritative; this prevents one protected row from
       // rolling back unrelated eligible rows in the same tenant-wide sync.
-      const protectedExisting=await manager.query(`SELECT base.id AS base_plan_id,weekly.id AS weekly_plan_id,
+      const protectedExisting=await manager.query(`${weeklyBlockedMonthlySql}SELECT base.id AS base_plan_id,weekly.id AS weekly_plan_id,
           weekly.order_number,weekly.item_code
         FROM mps_base_plans base JOIN mps_weekly_plans weekly
           ON weekly.tenant_id=base.tenant_id AND weekly.base_plan_id=base.id
@@ -952,7 +960,7 @@ export class MasterPlanSyncService {
             OR (weekly.division_id,weekly.order_number,weekly.item_code,weekly.delivery_number,weekly.manufacturing_method)
               IS DISTINCT FROM (base.division_id,base.order_number,base.item_code,base.delivery_number,${targetManufacturing}))
         ORDER BY base.id FOR UPDATE OF weekly`,[tenantId,basePlanIds]);
-      const manualQuantity=await manager.query(`SELECT w.base_plan_id,w.id FROM mps_weekly_plans w JOIN mps_base_plans b ON b.tenant_id=w.tenant_id AND b.id=w.base_plan_id
+      const manualQuantity=await manager.query(`${weeklyBlockedMonthlySql}SELECT w.base_plan_id,w.id FROM mps_weekly_plans w JOIN mps_base_plans b ON b.tenant_id=w.tenant_id AND b.id=w.base_plan_id
         WHERE w.tenant_id=$1 AND ($2::uuid[] IS NULL OR b.id=ANY($2::uuid[])) AND ${businessAdmissionB} AND w.planned_quantity IS DISTINCT FROM b.planned_quantity
           AND EXISTS(SELECT 1 FROM audit_logs a WHERE a.tenant_id=w.tenant_id AND a.resource='mps-weekly-plans' AND a.record_id=w.id::text
             AND a.action IN ('mps-weekly-plans.updated','mps-weekly-plans.import_updated','mps-weekly-plans.batch_item_updated')
@@ -961,7 +969,7 @@ export class MasterPlanSyncService {
             AND coalesce(a.before_json->>'plannedQuantity',a.before_json->>'planned_quantity')::numeric IS DISTINCT FROM coalesce(a.after_json->>'plannedQuantity',a.after_json->>'planned_quantity')::numeric)`,[tenantId,basePlanIds]);
       const protectedBaseIds=[...new Set([...protectedExisting,...manualQuantity].map((row:any)=>String(row.base_plan_id)))];
       for(const row of protectedExisting)await this.recordProcessSnapshotProtected(manager,tenantId,row.weekly_plan_id,row.order_number,row.item_code,userId);
-      const rows = await manager.query(`
+      const rows = await manager.query(`${weeklyBlockedMonthlySql}
         INSERT INTO mps_weekly_plans(tenant_id,base_plan_id,division_id,customer_code,order_number,item_code,item_name,delivery_number,order_date,latest_customer_due_date,latest_review_due_date,model_age,image_refs,product_attribute,surface_nature,planned_quantity,pending_quantity,manufacturing_method,order_exception_info,inspection_required,inspection_quantity,remark,order_week_count,created_by,updated_by)
         SELECT base.tenant_id,base.id,base.division_id,base.customer_code,base.order_number,base.item_code,base.item_name,base.delivery_number,base.order_date,base.latest_customer_due_date,base.latest_review_due_date,
           ${dictionaryColumn("modelAge", "model_age")},base.image_refs,
@@ -980,7 +988,7 @@ export class MasterPlanSyncService {
           AND COALESCE(to_jsonb(mps_weekly_plans)->>'lifecycle_status','ACTIVE') IN ('ACTIVE','LEGACY_RETAINED')
         RETURNING id`, [tenantId, userId, updatedBy, basePlanIds,protectedBaseIds]);
       /* 已有快照不重写；原外协周计划转为内部生产且从未初始化时，可首次建立空缺工艺。 */
-      const weeklyRows = await manager.query(`SELECT w.*,c.technical_days,(w.created_at=transaction_timestamp()) AS created_in_this_sync
+      const weeklyRows = await manager.query(`${weeklyBlockedMonthlySql}SELECT w.*,c.technical_days,(w.created_at=transaction_timestamp()) AS created_in_this_sync
         ,EXISTS(SELECT 1 FROM mps_weekly_process_plans p WHERE p.tenant_id=w.tenant_id AND p.weekly_plan_id=w.id) AS has_process_snapshot,
         mps_weekly_has_execution(w.tenant_id,w.id) AS has_execution,
         ${weeklyHasProcessExecutionSql("w")} AS has_process_execution

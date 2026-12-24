@@ -116,7 +116,9 @@ describe("MasterPlanQueryService base plan weekly feedback", () => {
   it("derives the base-plan state, missing items and failure hint from base_plan_id and the shared admission rule", async () => {
     const query = jest.fn(async (sql: string) => sql.includes("count(*)::integer count") ? [{ count: 1 }] : [{ id: basePlanId, version: 1 }]);
     const result = await new MasterPlanQueryService(readDatabase(query) as never, directory as never).list("mps-base-plans", {}, basePlanActor);
-    const dataSql = query.mock.calls.map(([sql]) => String(sql)).find((sql) => sql.startsWith("SELECT record.id")) ?? "";
+    const dataSql = query.mock.calls.map(([sql]) => String(sql)).find((sql) => sql.includes("SELECT record.id,record.version")) ?? "";
+    expect(dataSql).toContain("WITH blocked_monthly AS MATERIALIZED");
+    expect(dataSql).toContain("FROM blocked_monthly");
 
     expect(result.visibleFields).toEqual(expect.arrayContaining(["weeklyPlanState", "weeklyPlanMissingFields", "weeklyPlanGenerationIssue"]));
     expect(dataSql).toContain("weekly.base_plan_id=record.id");
@@ -209,7 +211,7 @@ describe("MasterPlanQueryService dictionary filters", () => {
     ["mps-shipping-plans", "modelAge", "新"]
   ])("keeps dictionary fields whose value equals the label working on %s", async (code, field, value) => {
     const { calls } = await runList(code, { filters: JSON.stringify({ [field]: value }) });
-    const dataCall = calls.find((call) => call.sql.startsWith("SELECT record.id"))!;
+    const dataCall = calls.find((call) => call.sql.includes("SELECT record.id,record.version"))!;
     expect(dataCall.sql).toContain("= ANY($");
     expect(valueParam(dataCall.params, value)).toBe(true);
   });

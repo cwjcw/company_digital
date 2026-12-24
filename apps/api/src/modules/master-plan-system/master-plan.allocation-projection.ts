@@ -1,3 +1,4 @@
+import { heldDemand } from "./master-plan.historical-hold";
 import { assertMpsLifecycleSyncReady } from "./master-plan.lifecycle.service";
 import { randomUUID } from "node:crypto";
 import type { EntityManager } from "typeorm";
@@ -41,7 +42,8 @@ export async function reconcileAllocationPlans(manager: EntityManager, tenantId:
       throw new Error('定向分配记录版本或业务身份已变化，停止投影');
   }
   await yieldAllocationProjectionToWaitingWriters(manager, tenantId);
-  const eligible = candidates.filter(row => row.skip_reason == null && (!row.recover_archived_source || !!scope));
+  const writable = candidates.filter(row => !heldDemand(tenantId,row.order_number,row.item_code));
+  const eligible = writable.filter(row => row.skip_reason == null && (!row.recover_archived_source || !!scope));
   const requestId = `allocation-projection:${randomUUID()}`;
   const audit = async (resource: string, before: Record<string, any> | null, after: Record<string, any>) => {
     await manager.query(`INSERT INTO audit_logs(tenant_id,actor_id,actor_name,resource,record_id,action,before_json,after_json,request_id,source,created_by,updated_by)
@@ -121,7 +123,7 @@ export async function reconcileAllocationPlans(manager: EntityManager, tenantId:
     }
   }
   // Per-key exceptions remain visible until the source ambiguity is resolved, without changing it.
-  for (const row of candidates) {
+  for (const row of writable) {
     const key = `allocation-projection:${JSON.stringify([row.order_number,row.item_code,row.division_id])}`;
     if (row.skip_reason) {
       const [exception] = await manager.query(`INSERT INTO mps_data_exceptions(tenant_id,exception_key,resource,record_id,business_key,exception_type,severity,message,active,created_by,updated_by)
@@ -136,9 +138,23 @@ export async function reconcileAllocationPlans(manager: EntityManager, tenantId:
   }
   // Resolve obsolete ERP-gate diagnostics and keys whose source was archived or
   // became valid. This changes diagnostics only, never retained business plans.
-  const blockedKeys = candidates.filter(row => row.skip_reason).map(row =>
+  const blockedKeys = candidates.filter(row => row.skip_reason || heldDemand(tenantId,row.order_number,row.item_code)).map(row =>
     `allocation-projection:${JSON.stringify([row.order_number,row.item_code,row.division_id])}`);
-  const candidateKeys=candidates.map(row=>`allocation-projection:${JSON.stringify([row.order_number,row.item_code,row.division_id])}`);
+  // Archived rows may have disappeared from candidates. Leave their protected
+  // diagnostics intact even after a different source of the same order changes.
+  if (!scope && tenantId === 'KAINAN') {
+    const open: {exception_key:string}[] = await manager.query(`SELECT exception_key FROM mps_data_exceptions
+      WHERE tenant_id=$1 AND active AND exception_type='ALLOCATION_PROJECTION_BLOCKED'
+        AND exception_key LIKE 'allocation-projection:%'`,[tenantId]);
+    for (const {exception_key:key} of open) {
+      try {
+        const parts=JSON.parse(key.slice('allocation-projection:'.length));
+        if (!Array.isArray(parts) || typeof parts[0] !== 'string' || typeof parts[1] !== 'string' ||
+            heldDemand(tenantId,parts[0],parts[1])) blockedKeys.push(key);
+      } catch { blockedKeys.push(key); }
+    }
+  }
+  const candidateKeys=writable.map(row=>`allocation-projection:${JSON.stringify([row.order_number,row.item_code,row.division_id])}`);
   await manager.query(`UPDATE mps_data_exceptions SET active=false,resolved_at=now(),updated_at=now(),updated_by=$2::uuid,version=version+1
     WHERE tenant_id=$1 AND active=true AND exception_type='ALLOCATION_PROJECTION_BLOCKED'
       AND exception_key LIKE 'allocation-projection:%' AND ($4::text[] IS NULL OR exception_key=ANY($4::text[])) AND NOT(exception_key=ANY($3::text[]))`, [tenantId,actorId,blockedKeys,scope?candidateKeys:null]);
@@ -157,7 +173,7 @@ export async function reconcileAllocationPlans(manager: EntityManager, tenantId:
     missing_order_dates:candidates.reduce((n,row)=>n+Number(row.missing_order_dates),0),
     missing_item_names:candidates.reduce((n,row)=>n+Number(row.missing_item_names),0),monthly_created:monthlyCreated,monthly_updated:monthlyUpdated,
     monthly_plans:monthlyCreated+monthlyUpdated,group_created:groupCreated,group_updated:groupUpdated,
-    group_plans:groupCreated+groupUpdated,skipped:candidates.length-eligible.length,eligible:eligible.length,
+    group_plans:groupCreated+groupUpdated,skipped:writable.length-eligible.length,historical_hold:candidates.length-writable.length,eligible:eligible.length,
     monthly_inbound_recalculated:inbound.monthlyRows,group_inbound_recalculated:inbound.groupRows,
     monthly_inbound_source_unverified:inbound.unverifiedSourceItems };
   return { count:monthlyCreated+monthlyUpdated+groupCreated+groupUpdated+inbound.monthlyRows+inbound.groupRows+sourceRecovered+sourceLinked,

@@ -124,7 +124,7 @@ function monthlyExceptionSummary() {
   return `(concat_ws('；',${parts.join(",")}))`;
 }
 
-export function virtualColumns(resource: MasterPlanResource, baseExport = false) {
+export function virtualColumns(resource: MasterPlanResource, withBlockedMonthly = false) {
   const output: Record<string, string> = {};
   for (const code of processes) {
     if (resource.code === "mps-weekly-plans") {
@@ -177,7 +177,7 @@ export function virtualColumns(resource: MasterPlanResource, baseExport = false)
   if (resource.code === "mps-base-plans") {
     const admission = weeklyAdmissionSql(resource, "record");
     const missing = weeklyAdmissionMissingSql(resource, "record");
-    const generationBlock = weeklyGenerationBlockReasonSql(resource, "record", baseExport);
+    const generationBlock = weeklyGenerationBlockReasonSql(resource, "record", withBlockedMonthly);
     const linkedWeekly = "EXISTS(SELECT 1 FROM mps_weekly_plans weekly WHERE weekly.tenant_id=record.tenant_id AND weekly.base_plan_id=record.id)";
     const latestFailure = `EXISTS(SELECT 1 FROM mps_reconciliation_outbox event
       WHERE event.tenant_id=record.tenant_id AND event.resource='mps-base-plans' AND event.record_id=record.id
@@ -235,12 +235,12 @@ export function fieldsFor(resource: MasterPlanResource): TablePermissionFieldDef
     return createOnly ? { ...resolved, editable: false, createOnly: true } as TablePermissionFieldDefinition : resolved;
   });
 }
-export function columnsFor(resource: MasterPlanResource, baseExport = false): Record<string, string> {
+export function columnsFor(resource: MasterPlanResource, withBlockedMonthly = false): Record<string, string> {
   return {
     ...Object.fromEntries(fieldsFor(resource).map((field) => [field.key, camelToSnake(field.key)])),
     /* KN-MPS-UI-001：辅助计算字段只用于行投影（例如生产进度 Tooltip 的累计报工），不是业务列。 */
     ...Object.fromEntries(tableSupportFieldsFor(resource.code).map((field) => [field.key, camelToSnake(field.key)])),
-    ...virtualColumns(resource, baseExport),
+    ...virtualColumns(resource, withBlockedMonthly),
     ...(tablePermissionFieldsFor(resource.code).some(field=>field.key==="e10CloseStatus") ? {e10CloseStatus:closeColumn(resource.code)} : {}),
     ...(resource.extraColumns ?? {})
   };
@@ -335,13 +335,19 @@ export function weeklyAdmissionMissingFields(resource: MasterPlanResource, value
   return (resource.weeklyAdmissionRequiredFields ?? []).filter((field) => values[field] == null || String(values[field]).trim() === "");
 }
 
+// Rebuilt per statement under the caller's snapshot and tenant. Works before the lifecycle migration too.
+export const weeklyBlockedMonthlySql = `WITH blocked_monthly AS MATERIALIZED (
+  SELECT id,order_number,item_code,division_id FROM mps_monthly_plans source
+  WHERE tenant_id=$1 AND to_jsonb(source)->>'lifecycle_status' IN ('ON_HOLD','CANCELLED')
+) `;
+
 /** Business blockers after field completeness; source lineage and LEGACY_RETAINED are intentionally not blockers. */
-export function weeklyGenerationBlockReasonSql(resource: MasterPlanResource, tableAlias = "record", baseExport = false) {
+export function weeklyGenerationBlockReasonSql(resource: MasterPlanResource, tableAlias = "record", withBlockedMonthly = false) {
   if (resource.code !== "mps-base-plans") return "NULL::text";
   const lifecycle = `COALESCE(to_jsonb(${tableAlias})->>'lifecycle_status','LEGACY_RETAINED')`;
-  // 导出快照按租户一次取出暂停/取消的月计划，保留直接关联和业务键两种匹配。
+  // 列表、导出和同步按租户一次取出暂停/取消的月计划，保留直接关联和业务键两种匹配。
   const monthlyId = `NULLIF(to_jsonb(${tableAlias})->>'monthly_plan_id','')`;
-  const blocked = baseExport
+  const blocked = withBlockedMonthly
     ? `(${monthlyId} IN (SELECT id::text FROM blocked_monthly) OR
         (${tableAlias}.order_number,${tableAlias}.item_code,COALESCE(${tableAlias}.division_id::text,'')) IN
         (SELECT order_number,item_code,COALESCE(division_id::text,'') FROM blocked_monthly))`
@@ -364,8 +370,8 @@ export function weeklyGenerationBlockReasonSql(resource: MasterPlanResource, tab
 }
 
 /** Read model only. Command column mappings must keep physical snapshot columns. */
-export function queryColumnsFor(resource: MasterPlanResource, baseExport = false) {
-  const columns = columnsFor(resource, baseExport);
+export function queryColumnsFor(resource: MasterPlanResource, withBlockedMonthly = false) {
+  const columns = columnsFor(resource, withBlockedMonthly);
   if (['mps-monthly-plans','mps-base-plans','mps-weekly-plans'].includes(resource.code)) return {...columns,lifecycleStatus:"(COALESCE(to_jsonb(record)->>'lifecycle_status','LEGACY_RETAINED'))"};
   if (resource.code !== "mps-process-reports") return columns;
   const live = (column: string) => `(SELECT weekly.${column} FROM mps_weekly_plans weekly

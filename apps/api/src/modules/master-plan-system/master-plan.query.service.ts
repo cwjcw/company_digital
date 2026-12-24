@@ -1,3 +1,4 @@
+import { weeklyBlockedMonthlySql } from "./master-plan.config";
 import { BASE_EXPORT_LIMIT } from "./base-plan-export";
 import { BadRequestException, ForbiddenException, Inject, Injectable, NotFoundException, Optional } from "@nestjs/common";
 import { DataSource, type EntityManager } from "typeorm";
@@ -91,7 +92,8 @@ export class MasterPlanQueryService {
     }
     // 投影仅由服务端调用方提供，绝不从列表请求中解构分页上限或导出标记。
     const baseExport = code === "mps-base-plans" && Boolean(manager && trustedScope && exportKeys);
-    const allColumns = queryColumnsFor(resource, baseExport);
+    const withBlockedMonthly = code === "mps-base-plans";
+    const allColumns = queryColumnsFor(resource, withBlockedMonthly);
     const visibleFields = fieldsFor(resource).map((field) => field.key).filter((field) => this.visible(actor, code, field));
     if (!visibleFields.length) throw new ForbiddenException("当前权限组没有该表可见字段");
     const page = Math.max(1, Math.floor(Number(input.page) || 1));
@@ -151,13 +153,10 @@ export class MasterPlanQueryService {
       if (view === "INCOMPLETE") clauses.push("record.completion_rate<1");
     }
     const where = clauses.join(" AND ");
-    const prefix = baseExport ? `WITH blocked_monthly AS MATERIALIZED (
-      SELECT id,order_number,item_code,division_id FROM mps_monthly_plans source
-      WHERE tenant_id=$1 AND to_jsonb(source)->>'lifecycle_status' IN ('ON_HOLD','CANCELLED')
-    ) ` : "";
+    const prefix = withBlockedMonthly ? weeklyBlockedMonthlySql : "";
     const countSql = baseExport
       ? `${prefix}SELECT count(*)::integer count FROM (SELECT 1 FROM ${resource.table} record WHERE ${where} LIMIT ${BASE_EXPORT_LIMIT + 1}) bounded`
-      : `SELECT count(*)::integer count FROM ${resource.table} record WHERE ${where}`;
+      : `${prefix}SELECT count(*)::integer count FROM ${resource.table} record WHERE ${where}`;
     const [{ count }] = await db.query(countSql, params);
     if (baseExport && Number(count) > BASE_EXPORT_LIMIT) throw new BadRequestException(`导出最多 ${BASE_EXPORT_LIMIT} 条，请缩小筛选范围后重试`);
     const requestedSort = String(input.sortField ?? "");
@@ -214,7 +213,7 @@ export class MasterPlanQueryService {
       selected.push(`(SELECT weekly.id FROM mps_weekly_plans weekly WHERE weekly.tenant_id=record.tenant_id AND weekly.base_plan_id=record.id) "weeklyPlanId"`);
     }
     dataParams.push(pageSize, (page - 1) * pageSize);
-    const rows = await db.query(`SELECT record.id,record.version,${selected.join(",")} FROM ${resource.table} record ${joins.join(" ")} WHERE ${where} ORDER BY ${orderBy},record.id LIMIT $${dataParams.length - 1} OFFSET $${dataParams.length}`, dataParams);
+    const rows = await db.query(`${prefix}SELECT record.id,record.version,${selected.join(",")} FROM ${resource.table} record ${joins.join(" ")} WHERE ${where} ORDER BY ${orderBy},record.id LIMIT $${dataParams.length - 1} OFFSET $${dataParams.length}`, dataParams);
     const paths = new Map(organizationOptions.map((option) => [option.id, option.pathLabel]));
     if (resource.divisionField) for (const row of rows) row.divisionName = paths.get(String(row[resource.divisionField] ?? "")) ?? row.divisionName ?? null;
     return { rows, total: Number(count), page, pageSize, visibleFields };

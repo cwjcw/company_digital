@@ -24,7 +24,7 @@ describe('TypeORM migration implementation discovery', () => {
   it('phase A excludes120 and121 even if both are pending',()=>{expect(phaseAMigrationFiles(path.join(__dirname,'migrations')).map(f=>path.basename(f).slice(0,13))).toEqual(['1722920118000','1722920119000']);});
   it('keeps all existing real migrations including the independent demand-link migration discoverable without running them', () => {
     const files = discoverMigrationFiles(path.join(__dirname, 'migrations'));
-    expect(files).toHaveLength(160);
+    expect(files).toHaveLength(161);
     expect(files.filter(file=>Number(path.basename(file).slice(0,13))>=1796622000000).map(file=>path.basename(file))).toEqual([
       '1796622000000-AbnormalResponsibilityHistory.ts','1796622060000-AbnormalExpenseFoundation.ts',
       '1796622120000-ExtraLogisticsExpenses.ts','1796622180000-SalesDeliveryProjection.ts',
@@ -40,6 +40,7 @@ describe('TypeORM migration implementation discovery', () => {
       '1797400800000-AbnormalExpenseTestMode.ts',
       '1797426000000-AbnormalRuntimeRecoveryNotification.ts',
       '1798079900000-E10CloseLookup.ts',
+      '1798096200000-MpsFirstLinkBom.ts',
     ]);
     expect(files.every(file => !file.includes('.spec.'))).toBe(true);
     expect(files.some(file => file.includes('1722920141000-AbnormalCostP0'))).toBe(true);

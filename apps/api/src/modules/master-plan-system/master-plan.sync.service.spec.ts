@@ -186,7 +186,7 @@ describe("MasterPlanSyncService execution matrix", () => {
 
   it("refreshes only the requested weekly-plan id through the public execution entrypoint", async () => {
     const target = weekly("自制+外协");
-    const query = jest.fn(async (statement: string, params?: unknown[]) => String(statement).startsWith("SELECT w.*,c.")
+    const query = jest.fn(async (statement: string, params?: unknown[]) => String(statement).includes("SELECT w.*,c.")
       ? String(params?.[1]) === target.id ? [target] : []
       : []);
     const manager = { query };
@@ -224,12 +224,17 @@ describe("MasterPlanSyncService execution matrix", () => {
     await (service as any).baseToWeekly("KAINAN", "33333333-3333-4333-8333-333333333333", "tester");
     const statements = manager.query.mock.calls.map(([statement]) => String(statement));
     const upsert = statements.find((statement) => statement.includes("INSERT INTO mps_weekly_plans"))!;
-    const scope = statements.find((statement) => statement.startsWith("SELECT w.*,c."))!;
+    const scope = statements.find((statement) => statement.includes("SELECT w.*,c."))!;
     const admission = weeklyAdmissionSql(MASTER_PLAN_RESOURCE_MAP.get("mps-base-plans")!, "base");
 
     /* 唯一权威业务准入：保留真实暂停/取消、数量、重复身份和路线保护；来源状态及月度关联不作前提。 */
     expect(upsert).toContain(admission);
     expect(scope).toContain(admission);
+    for (const statement of [upsert,scope]) {
+      expect(statement).toContain("WITH blocked_monthly AS MATERIALIZED");
+      expect(statement).toContain("FROM blocked_monthly");
+      expect(statement).toContain("WHERE tenant_id=$1");
+    }
     expect(scope).toContain("'ON_HOLD' THEN '基础计划已暂停'");
     expect(scope).toContain("'CANCELLED' THEN '基础计划已取消'");
     expect(scope).toContain("base.planned_quantity<0");
@@ -238,8 +243,10 @@ describe("MasterPlanSyncService execution matrix", () => {
     expect(scope).not.toContain("月度来源历史状态待核实");
     /* 工序任务始终按稳定周计划ID关联；业务订单键仅用于识别真实重复计划或对应需求的暂停/取消。 */
     expect(scope).toContain("JOIN mps_base_plans base ON base.tenant_id=w.tenant_id AND base.id=w.base_plan_id");
-    const scopeWhere = scope.slice(scope.lastIndexOf("WHERE w.tenant_id=$1"));
-    expect(scopeWhere).toContain("source.order_number=base.order_number");
+    const scopeWhere = scope.slice(scope.indexOf("WHERE w.tenant_id=$1 AND ($2::uuid[] IS NULL OR base.id=ANY($2::uuid[]))"));
+    expect(scopeWhere).toContain("base.order_number,base.item_code,COALESCE(base.division_id::text,'')");
+    expect(scopeWhere).toContain("SELECT order_number,item_code,COALESCE(division_id::text,'') FROM blocked_monthly");
+    expect(scopeWhere).toContain("IN (SELECT id::text FROM blocked_monthly)");
     expect(scopeWhere).not.toContain("monthly_plan_id IS NULL");
     /* 越界反模式：不得再出现「只按 tenant 全表扫描周计划」（缺 base 关联/admission 的旧查询）。 */
     expect(scope).not.toMatch(/FROM mps_weekly_plans w LEFT JOIN mps_process_cycles/);
@@ -249,7 +256,7 @@ describe("MasterPlanSyncService execution matrix", () => {
   it("KN-MPS-SYNC-001：执行范围不依赖 INSERT ... RETURNING，工序周期变化时 admitted weekly 仍被重算", async () => {
     const admitted = { ...weekly("自制"), id: "aaaaaaaa-1111-4111-8111-111111111111" };
     /* 主投影 upsert 返回空（weekly 业务主字段无变化 → RETURNING=0），但 scope 查询独立返回 admitted weekly。 */
-    const query = jest.fn(async (statement: string) => (String(statement).startsWith("SELECT w.*,c.") ? [admitted] : []));
+    const query = jest.fn(async (statement: string) => (String(statement).includes("SELECT w.*,c.") ? [admitted] : []));
     const dataSource = { transaction: async (work: (value: { query: typeof query }) => unknown) => work({ query }) };
     const service = new MasterPlanSyncService(dataSource as never);
 

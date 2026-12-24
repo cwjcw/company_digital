@@ -1,3 +1,4 @@
+import { heldDemand } from "./master-plan.historical-hold";
 import { createHash } from 'node:crypto';
 import type { DataSource, EntityManager } from 'typeorm';
 import Decimal from 'decimal.js';
@@ -88,6 +89,7 @@ export async function scanDemandConsistencyPage(db:DataSource,tenant:string,syst
    for(const a of [...changed,...sweep])if(a.division_id&&a.order_number&&a.item_code){const key={orderNumber:a.order_number,itemCode:a.item_code,divisionId:String(a.division_id)};keys.set(demandKeyText(key),key);}
    let inconsistent=0,enqueued=0;
    for(const key of keys.values()){
+     if(heldDemand(tenant,key.orderNumber,key.itemCode))continue;
      const state=await inspectDemandKey(m,tenant,key);
      const scope={allocationKey:key};
      const [unverified]=!state.reasons.length?await m.query(`SELECT id FROM mps_reconciliation_outbox WHERE tenant_id=$1 AND sync_key='plan-projections'

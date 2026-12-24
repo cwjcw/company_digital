@@ -1,3 +1,4 @@
+import { heldDemand, writableGroup } from "./master-plan.historical-hold";
 import { randomUUID } from "node:crypto";
 import type { EntityManager } from "typeorm";
 import { allocationDemandCtesSql, allocationOrderTotalsSql } from "./master-plan.allocation-source";
@@ -51,7 +52,7 @@ export async function reconcileExistingMonthlyInbound(manager: EntityManager, te
   await manager.query("SELECT set_config('app.tenant_id',$1,true)", [tenantId]);
   await manager.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [`${tenantId}:mps-existing-monthly-inbound`]);
   await yieldAllocationProjectionToWaitingWriters(manager, tenantId);
-  const before: Array<Record<string, any>> = await manager.query(`${monthlyInboundCandidatesSql} ${allocationOnly ? `AND p.id IN (WITH ${allocationDemandCtesSql} SELECT existing_id FROM candidates WHERE skip_reason IS NULL)` : ""} FOR UPDATE OF p`, monthlyInboundParams(tenantId));
+  const before: Array<Record<string, any>> = (await manager.query(`${monthlyInboundCandidatesSql} ${allocationOnly ? `AND p.id IN (WITH ${allocationDemandCtesSql} SELECT existing_id FROM candidates WHERE skip_reason IS NULL)` : ""} FOR UPDATE OF p`, monthlyInboundParams(tenantId))).filter((r:{order_number:string;item_code:string})=>!heldDemand(tenantId,r.order_number,r.item_code));
   await yieldAllocationProjectionToWaitingWriters(manager, tenantId);
   const [blocked] = await manager.query(`${monthlyInboundFactsSql} SELECT count(*)::integer count FROM stock_facts WHERE NOT trusted`, monthlyInboundParams(tenantId));
   await yieldAllocationProjectionToWaitingWriters(manager, tenantId);
@@ -91,7 +92,7 @@ export async function reconcileExistingMonthlyInbound(manager: EntityManager, te
     g.pending_quantity::text before_pending,g.completion_rate::text before_rate,
     t.required::text after_required,t.completed::text after_completed,t.pending::text after_pending,round(t.rate,4)::text after_rate
     FROM mps_group_plans g JOIN totals t ON t.order_number=g.order_number
-    WHERE g.tenant_id=$1 AND (EXISTS(SELECT 1 FROM active_totals a WHERE a.order_number=g.order_number)
+    WHERE g.tenant_id=$1 AND ${writableGroup("g")} AND (EXISTS(SELECT 1 FROM active_totals a WHERE a.order_number=g.order_number)
       OR g.primary_division_id=$2::uuid)
       AND (g.required_quantity,g.completed_quantity,g.pending_quantity,g.completion_rate)
         IS DISTINCT FROM (t.required,t.completed,t.pending,round(t.rate,4)) FOR UPDATE OF g`, [tenantId, MONTHLY_INBOUND_DIVISION_ID]);

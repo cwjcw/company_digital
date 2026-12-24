@@ -1,3 +1,4 @@
+import { writableDemand } from "./master-plan.historical-hold";
 import { demandLinksReady, linkExistingDemandRecord, linkNewDemandRecord } from "./master-plan.demand-links";
 import { assertMpsLifecycleSyncReady } from "./master-plan.lifecycle.service";
 import { randomUUID } from "node:crypto";
@@ -56,7 +57,8 @@ export function monthlyBaseLookupSql(linksReady: boolean) {
     FROM mps_base_plans WHERE tenant_id=$1 AND (${linksReady ? 'monthly_plan_id=$4::uuid OR ' : ''}(order_number=$2 AND item_code=$3)) ORDER BY id FOR UPDATE`;
 }
 
-export async function reconcileMonthlyBasePlans(manager: EntityManager, tenantId: string, actorId: string, actorName: string, monthlyPlanIds?: string[], includeZeroQuantityIds: string[] = [], enqueueBaseToWeekly = true, trustedInternalService = false, expectedVersions?:Map<string,number>, notifyException?:(manager:EntityManager,tenantId:string,exception:Record<string,unknown>)=>Promise<unknown>) {
+export async function reconcileMonthlyBasePlans(manager: EntityManager, tenantId: string, actorId: string, actorName: string, monthlyPlanIds?: string[], includeZeroQuantityIds: string[] = [], enqueueBaseToWeekly = true, trustedInternalService = false, expectedVersions?:Map<string,number>, notifyException?:(manager:EntityManager,tenantId:string,exception:Record<string,unknown>)=>Promise<unknown>,
+  pageKeys?:ReadonlyMap<string,{order_number:string;item_code:string}>) {
   await manager.query("SELECT set_config('app.tenant_id',$1,true)", [tenantId]);
   await assertMpsLifecycleSyncReady(manager,tenantId,['mps-monthly-plans', 'mps-base-plans', 'mps-weekly-plans']);
   await manager.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [`${tenantId}:mps-monthly-base`]);
@@ -65,9 +67,13 @@ export async function reconcileMonthlyBasePlans(manager: EntityManager, tenantId
       AND (source.monthly_plan_id IS NULL OR source.monthly_plan_id=m.id)
       AND (source.order_number,source.item_code,source.division_id,source.customer_code) IS NOT DISTINCT FROM (m.order_number,m.item_code,m.division_id,m.customer_code)) source_confirmed,m.order_date::text AS order_date,m.latest_customer_due_date::text AS latest_customer_due_date FROM mps_monthly_plans m
     JOIN organization_units o ON o.id=m.division_id AND o.enabled=true
-    WHERE m.tenant_id=$1 AND ($2::uuid[] IS NULL OR m.id=ANY($2::uuid[])) AND btrim(m.order_number)<>'' AND btrim(m.item_code)<>''
+    WHERE m.tenant_id=$1 AND ${writableDemand("m")} AND ($2::uuid[] IS NULL OR m.id=ANY($2::uuid[])) AND btrim(m.order_number)<>'' AND btrim(m.item_code)<>''
       AND (m.required_quantity>0 OR (m.required_quantity=0 AND m.id=ANY($3::uuid[])))
     ORDER BY m.id FOR SHARE OF m`, [tenantId,monthlyPlanIds ?? null,includeZeroQuantityIds]);
+  if (pageKeys && (monthly.length!==pageKeys.size || monthly.some(row => {
+    const key=pageKeys.get(row.id);
+    return !key || key.order_number!==row.order_number || key.item_code!==row.item_code;
+  }))) throw new Error("计划在分页锁定前发生变化，本批回滚");
   if(expectedVersions){
     if(!monthlyPlanIds||expectedVersions.size!==monthlyPlanIds.length||monthly.length!==monthlyPlanIds.length||monthly.some(plan=>Number(plan.version)!==expectedVersions.get(String(plan.id))))
       throw new Error('定向恢复月度计划集合或版本已变化，未执行基础计划同步');
@@ -97,6 +103,7 @@ export async function reconcileMonthlyBasePlans(manager: EntityManager, tenantId
     }
   }
   const linksReady=await demandLinksReady(manager);
+  const sourceIssues: string[] = [], identityIssues: string[] = [];
   let created = 0, updated = 0, conflicts = 0, multiBatch = 0,linkedCount=0,quantityProtected=0;
   const changedBaseIds=new Set<string>();
   let unallocated = new Decimal(0), overallocated = new Decimal(0);
@@ -104,7 +111,7 @@ export async function reconcileMonthlyBasePlans(manager: EntityManager, tenantId
   // Fetch all prior automatic baselines once; ordinary human audit records are not ownership evidence.
   const histories: Row[] = monthly.length ? await manager.query(`SELECT DISTINCT ON (a.record_id) a.record_id,a.after_json->'syncValues' values
     FROM audit_logs a JOIN mps_base_plans b ON b.tenant_id=a.tenant_id AND b.id::text=a.record_id
-    WHERE a.tenant_id=$1 AND a.resource='mps-base-plans' AND a.action='mps-base-plans.synchronized' AND ($2::uuid[] IS NULL OR b.monthly_plan_id=ANY($2::uuid[]) OR EXISTS(SELECT 1 FROM mps_monthly_plans target WHERE target.tenant_id=b.tenant_id AND target.id=ANY($2::uuid[]) AND target.order_number=b.order_number AND target.item_code=b.item_code))
+    WHERE a.tenant_id=$1 AND a.resource='mps-base-plans' AND a.action='mps-base-plans.synchronized' AND ($2::uuid[] IS NULL OR b.monthly_plan_id=ANY($2::uuid[]) OR (b.order_number,b.item_code) IN (SELECT target.order_number,target.item_code FROM mps_monthly_plans target WHERE target.tenant_id=$1 AND target.id=ANY($2::uuid[])))
     ORDER BY a.record_id,a.created_at DESC,a.id DESC`, [tenantId,monthlyPlanIds??null]) : [];
   const controlledRows: Row[] = linksReady ? await manager.query(`SELECT DISTINCT record_id FROM audit_logs WHERE tenant_id=$1 AND resource='mps-base-plans' AND ($2::uuid[] IS NULL OR record_id IN(SELECT b.id::text FROM mps_base_plans b JOIN mps_monthly_plans target ON target.tenant_id=b.tenant_id AND target.order_number=b.order_number AND target.item_code=b.item_code WHERE b.tenant_id=$1 AND target.id=ANY($2::uuid[]))) AND (action='demand.quantity.confirmed' OR (action IN ('mps-base-plans.updated','mps-base-plans.import_updated','mps-base-plans.batch_item_updated') AND coalesce(before_json->>'plannedQuantity',before_json->>'planned_quantity') IS NOT NULL AND coalesce(after_json->>'plannedQuantity',after_json->>'planned_quantity') IS NOT NULL AND coalesce(before_json->>'plannedQuantity',before_json->>'planned_quantity')::numeric IS DISTINCT FROM coalesce(after_json->>'plannedQuantity',after_json->>'planned_quantity')::numeric))`,[tenantId,monthlyPlanIds??null]):[];
   const controlledIds=new Set(controlledRows.map(r=>r.record_id));
@@ -112,7 +119,7 @@ export async function reconcileMonthlyBasePlans(manager: EntityManager, tenantId
   for (const monthlyPlan of monthly) {
     const sourceKey=`monthly-source:${monthlyPlan.id}`;
     if(monthlyPlan.source_confirmed===false){
-      conflicts++;
+      conflicts++; sourceIssues.push(sourceKey);
       const [exception] = await manager.query(`INSERT INTO mps_data_exceptions(tenant_id,exception_key,resource,record_id,business_key,exception_type,severity,message,active,created_by,updated_by)
         VALUES($1,$2,'mps-monthly-plans',$3,$4,'MONTHLY_SOURCE_UNCONFIRMED','WARNING','月度正式来源尚未确认或身份不一致，保留原计划',true,$5,$5)
         ON CONFLICT(tenant_id,exception_key) DO UPDATE SET active=true,resolved_at=NULL,message=excluded.message,updated_at=now(),version=mps_data_exceptions.version+1
@@ -155,7 +162,7 @@ export async function reconcileMonthlyBasePlans(manager: EntityManager, tenantId
       'SELECT division_id FROM mps_monthly_plans WHERE tenant_id=$1 AND order_number=$2 AND item_code=$3',[tenantId,monthlyPlan.order_number,monthlyPlan.item_code]):[];
     const unmatchedDivision=allBases.some(base=>base.division_id!==monthlyPlan.division_id&&!siblingMonthly.some(plan=>plan.division_id===base.division_id));
     if (formalConflict || customerConflict || bases.length > 1 || unmatchedDivision) {
-      conflicts++;
+      conflicts++; identityIssues.push(conflictKey);
       const reason = formalConflict ? "显式需求父关系冲突，禁止文本回退" : customerConflict ? "基础计划客户归属冲突，保留原记录" : bases.length > 1 ? "多个历史批次尚未确认需求父关系，保留原记录" : "既有基础计划与月计划事业部不一致，保留原记录";
       const [exception] = await manager.query(`INSERT INTO mps_data_exceptions(tenant_id,exception_key,resource,record_id,business_key,exception_type,severity,message,active,created_by,updated_by)
         VALUES($1,$2,'mps-monthly-plans',$3::uuid,$4,'MONTHLY_BASE_CONFLICT','WARNING',$5,true,$6::uuid,$6::uuid)
@@ -188,7 +195,7 @@ export async function reconcileMonthlyBasePlans(manager: EntityManager, tenantId
           || (before.customer_code&&monthlyPlan.customer_code&&before.customer_code!==monthlyPlan.customer_code)
           || (previous && (String(previous.division_id)!==String(monthlyPlan.division_id)
             || (previous.customer_code&&monthlyPlan.customer_code&&previous.customer_code!==monthlyPlan.customer_code)))){
-          conflicts++;
+          conflicts++; identityIssues.push(conflictKey);
           const [exception] = await manager.query(`INSERT INTO mps_data_exceptions(tenant_id,exception_key,resource,record_id,business_key,exception_type,severity,message,active,created_by,updated_by)
             VALUES($1,$2,'mps-base-plans',$3,$4,'MONTHLY_BASE_CONFLICT','WARNING','历史基础计划与月度需求身份冲突，保留原归属',true,$5,$5)
             ON CONFLICT(tenant_id,exception_key) DO UPDATE SET active=true,resolved_at=NULL,message=excluded.message,updated_at=now(),version=mps_data_exceptions.version+1
@@ -239,13 +246,28 @@ export async function reconcileMonthlyBasePlans(manager: EntityManager, tenantId
     await manager.query(`UPDATE mps_data_exceptions SET active=false,resolved_at=now(),updated_at=now(),updated_by=$3::uuid,version=version+1
       WHERE tenant_id=$1 AND exception_key=$2 AND active=true`, [tenantId,conflictKey,actorId]);
   }
-  if (enqueueBaseToWeekly && (created + updated > 0 || changedBaseIds.size>0)) {
-    const scopedIds=expectedVersions?[...changedBaseIds]:null;
-    const scopeJson=scopedIds?.length?{basePlanIds:scopedIds}:null;
-    await manager.query(`INSERT INTO mps_reconciliation_outbox(tenant_id,resource,record_id,sync_key,scope_json,idempotency_key,actor_id,actor_name,created_by,updated_by)
-      VALUES($1,'mps-base-plans',$2::uuid,'base-to-weekly',$3::jsonb,$4,$5::uuid,$6,$5::uuid,$5::uuid)
-      ON CONFLICT(tenant_id,idempotency_key) DO NOTHING`,[tenantId,scopedIds?.[0]??null,scopeJson?JSON.stringify(scopeJson):null,
-      `${requestId}:base-to-weekly`,actorId,actorName]);
+  if (enqueueBaseToWeekly && changedBaseIds.size) {
+    // Keep the existing 100-ID event contract. Never turn a page into a full-table event.
+    const changed=[...changedBaseIds].sort();
+    for(let offset=0;offset<changed.length;offset+=100) {
+      const basePlanIds=changed.slice(offset,offset+100);
+      await manager.query(`INSERT INTO mps_reconciliation_outbox(tenant_id,resource,record_id,sync_key,scope_json,idempotency_key,actor_id,actor_name,created_by,updated_by)
+        VALUES($1,'mps-base-plans',$2::uuid,'base-to-weekly',$3::jsonb,$4,$5::uuid,$6,$5::uuid,$5::uuid)
+        ON CONFLICT(tenant_id,idempotency_key) DO NOTHING`,[tenantId,basePlanIds[0],JSON.stringify({basePlanIds}),
+        `${requestId}:base-to-weekly:${offset/100}`,actorId,actorName]);
+    }
   }
-  return { count:created+updated+linkedCount,balance:{unallocated:unallocated.toFixed(4),overallocated:overallocated.toFixed(4)},metrics:{base_created:created,base_updated:updated,base_conflicts:conflicts,monthly_eligible:monthly.length,base_multi_batch:multiBatch,base_linked:linkedCount,base_quantity_protected:quantityProtected} };
+  // Only paged system scans may separate verified row warnings from a failed task.
+  // ON CONFLICT ... WHERE returns no row for an unchanged active warning.
+  if (pageKeys && conflicts) {
+    const [proof] = await manager.query(`SELECT count(*)::integer AS verified
+      FROM mps_data_exceptions WHERE tenant_id=$1 AND active AND (
+        (exception_type='MONTHLY_SOURCE_UNCONFIRMED' AND exception_key=ANY($2::text[])) OR
+        (exception_type='MONTHLY_BASE_CONFLICT' AND exception_key=ANY($3::text[])))`,
+      [tenantId,sourceIssues,identityIssues]);
+    if (proof?.verified !== conflicts) throw new Error("未核实全部月度计划异常，本批回滚");
+  }
+  return { count:created+updated+linkedCount,balance:{unallocated:unallocated.toFixed(4),overallocated:overallocated.toFixed(4)},metrics:{base_created:created,base_updated:updated,base_conflicts:conflicts,monthly_eligible:monthly.length,
+    ...(pageKeys ? {base_source_unconfirmed:sourceIssues.length,base_identity_conflicts:identityIssues.length,
+      base_conflicts_verified:conflicts} : {}),base_multi_batch:multiBatch,base_linked:linkedCount,base_quantity_protected:quantityProtected} };
 }
