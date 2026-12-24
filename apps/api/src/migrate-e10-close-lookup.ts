@@ -1,7 +1,8 @@
 import { DataSource } from 'typeorm';
 import type { PostgresConnectionOptions } from 'typeorm/driver/postgres/PostgresConnectionOptions';
 import dataSource from './data-source';
-import { E10CloseLookup1798079900000, e10CloseIndexSql, verifyCloseIndex } from './migrations/1798079900000-E10CloseLookup';
+import { e10CloseIndexSql, verifyCloseIndex } from './migrations-support/e10-close-lookup.sql';
+import { E10CloseLookup1798079900000 } from './migrations/1798079900000-E10CloseLookup';
 
 export async function migrateE10CloseLookup() {
   const base = dataSource.options as PostgresConnectionOptions;

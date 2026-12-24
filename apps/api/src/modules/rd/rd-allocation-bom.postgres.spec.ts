@@ -47,9 +47,11 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
   try{await admin.query('DROP DATABASE IF EXISTS rd_allocation_bom_test WITH (FORCE)');await admin.query('CREATE DATABASE rd_allocation_bom_test');}finally{await admin.destroy();}
   db=new DataSource({...common,database:'rd_allocation_bom_test'});await db.initialize();
   await db.query(`CREATE TABLE mps_order_allocations(id uuid PRIMARY KEY DEFAULT uuidv7(),tenant_id varchar(64) NOT NULL,division_id uuid,
-    order_number text,item_code text,item_name text,created_by uuid,order_date date,order_status text,archived_at timestamptz,
+    order_number text,order_sequence text,customer_code text,item_code text,item_name text,created_by uuid,order_date date,order_status text,archived_at timestamptz,
     allocated_quantity numeric,expected_shipping_date date,created_at timestamptz NOT NULL DEFAULT now(),updated_at timestamptz DEFAULT now(),
     UNIQUE(tenant_id,id));
+    CREATE TABLE finance_e10_lines(tenant_id varchar(64),source_database text,source_order_id uuid,
+      source_line_id uuid DEFAULT uuidv7(),payload jsonb,source_missing boolean NOT NULL DEFAULT false);
     CREATE TABLE audit_logs(tenant_id varchar(64),actor_id uuid,actor_name text,resource text,record_id text,action text,before_json jsonb,after_json jsonb,request_id text,source text,created_by uuid,updated_by uuid,created_at timestamptz DEFAULT now());
     CREATE TABLE users(id uuid PRIMARY KEY);
     CREATE TABLE idempotency_keys(key varchar PRIMARY KEY,request_hash varchar NOT NULL,response_json jsonb NOT NULL);
@@ -108,20 +110,32 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
   const reports=new RdOrderBomReportQueryService(db,{register:jest.fn()} as any,{} as any,{read:async()=>({enabled:true,match:()=>({status:'HAS_BOM',approvalDate:null,bomVerified:true}),syncText:'synthetic',warning:null})} as any);
   const actor:any={tenantId:tenant,userId,username:'synthetic-admin',permissions:['*'],isSystemAdmin:true,moduleAdminCodes:[],tableDataScopes:[],requestId:'bulk-maintenance-test',source:'api'};
   const exportBook=async(search:string,selectedIds?:string[])=>{const bytes=await reports.updateTemplate({context:{view:'detail',detailView:'all'},search,...(selectedIds?{selectedIds}:{})},actor);const book=new ExcelJS.Workbook();await book.xlsx.load(bytes as never);return book;};
+  const firstCell=(book:ExcelJS.Workbook,label:string)=>{
+   const sheet=book.worksheets[0]!;
+   const column=(sheet.getRow(1).values as ExcelJS.CellValue[]).indexOf(label);
+   if(column<1)throw new Error('缺少列 '+label);
+   return sheet.getRow(2).getCell(column);
+  };
   const upload=async(book:ExcelJS.Workbook,search:string,uploadActor=actor)=>reports.previewUpdateImport(Buffer.from(await book.xlsx.writeBuffer()),{context:{view:'detail',detailView:'all'},search},uploadActor);
   try{
    await expect(reports.previewUpdateImport(Buffer.from([0x88,0x7d,0x1c,0xe4]),{context:{view:'detail',detailView:'all'}},actor)).rejects.toThrow('该文件被加密,请解密后再导入.');
-   const updateBook=await exportBook('BULK-UPDATE');expect(updateBook.worksheets[0]!.getRow(1).values).toEqual([undefined,'承接事业部','订单号','品号','品名','下单日期','研发预计日期','分配日期','客户交期','下单时BOM状态','BOM状态','BOM来源系统','BOM审核日期','BOM等待天数','记录ID','版本']);
+   const updateBook=await exportBook('BULK-UPDATE');expect(updateBook.worksheets[0]!.getRow(1).values).toEqual([undefined,'承接事业部','订单号','品号','品名','E10结束状态','下单日期','研发预计日期','分配日期','客户交期','下单时BOM状态','BOM状态','BOM来源系统','BOM审核日期','BOM等待天数','记录ID','版本']);
    const restrictedActor={...actor,hasFieldPermission:(_resource:string,key:string,action:string)=>action==='read'?['itemCode','rdExpectedDate','bomStatus'].includes(key):key==='rdExpectedDate'};
    const restrictedBytes=await reports.updateTemplate({context:{view:'detail',detailView:'all'},search:'BULK-UPDATE'},restrictedActor);const restrictedBook=new ExcelJS.Workbook();await restrictedBook.xlsx.load(restrictedBytes as never);
    expect(restrictedBook.worksheets[0]!.getRow(1).values).toEqual([undefined,'品号','研发预计日期','BOM状态','记录ID','版本']);
    const revokedReadActor={...actor,hasFieldPermission:(_resource:string,key:string,action:string)=>action!=='read'||key!=='itemCode'};
    await expect(upload(updateBook,'BULK-UPDATE',revokedReadActor)).rejects.toThrow('模板字段读取权限已变化，请重新下载当前用户可用的模板');
-   const tamperedId=await exportBook('BULK-UPDATE');tamperedId.worksheets[0]!.getCell('N2').value=randomUUID();
+   const tamperedClose=await exportBook('BULK-UPDATE');
+   expect(firstCell(tamperedClose,'E10结束状态').text).toBe('待核实');
+   firstCell(tamperedClose,'E10结束状态').value='指定结束';
+   const closePreview=await upload(tamperedClose,'BULK-UPDATE');
+   expect(closePreview.previewId).toBeNull();
+   expect(closePreview.errors.some((row:any)=>row.reason.includes('E10结束状态'))).toBe(true);
+   const tamperedId=await exportBook('BULK-UPDATE');firstCell(tamperedId,'记录ID').value=randomUUID();
    const tamperedIdPreview=await upload(tamperedId,'BULK-UPDATE');expect(tamperedIdPreview.previewId).toBeNull();expect(tamperedIdPreview.errors.some((row:any)=>row.reason.includes('记录ID不属于本模板'))).toBe(true);
-   const tamperedVersion=await exportBook('BULK-UPDATE');tamperedVersion.worksheets[0]!.getCell('O2').value=99;
+   const tamperedVersion=await exportBook('BULK-UPDATE');firstCell(tamperedVersion,'版本').value=99;
    const tamperedVersionPreview=await upload(tamperedVersion,'BULK-UPDATE');expect(tamperedVersionPreview.previewId).toBeNull();expect(tamperedVersionPreview.errors.some((row:any)=>row.reason.includes('「版本」已被修改'))).toBe(true);
-   updateBook.worksheets[0]!.getCell('F2').value='2026-12-25';const preview=await upload(updateBook,'BULK-UPDATE');
+   firstCell(updateBook,'研发预计日期').value='2026-12-25';const preview=await upload(updateBook,'BULK-UPDATE');
    expect(preview).toMatchObject({matchedCount:1,counts:{updated:1,unchanged:0,errors:0,conflicts:0}});expect((await state(update)).rd_expected_date).toBeNull();
    const templateId=updateBook.getWorksheet('KDOS_TEMPLATE_MANIFEST')!.getCell('B1').text;await expect(reports.confirmUpdateImport(templateId,actor)).rejects.toThrow('不存在');
    await db.query("UPDATE rd_bom_expected_date_import_previews SET payload_json=jsonb_set(payload_json,'{rows,0,fieldKey}','\"unknownDate\"'::jsonb) WHERE tenant_id=$1 AND id=$2::uuid",[tenant,preview.previewId]);
@@ -129,13 +143,13 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
    await db.query("UPDATE rd_bom_expected_date_import_previews SET payload_json=jsonb_set(payload_json,'{rows,0,fieldKey}','\"rdExpectedDate\"'::jsonb) WHERE tenant_id=$1 AND id=$2::uuid",[tenant,preview.previewId]);
    await expect(reports.confirmUpdateImport(preview.previewId!,actor)).resolves.toMatchObject({created:0,updated:1,unchanged:0,total:1});expect(await state(update)).toMatchObject({rd_expected_date:'2026-12-25',rd_expected_date_version:2});
    await expect(reports.confirmUpdateImport(preview.previewId!,actor)).resolves.toMatchObject({updated:1,repeated:true});
-   const clearBook=await exportBook('BULK-CLEAR',[clear]);clearBook.worksheets[0]!.getCell('F2').value='【清空】';const clearPreview=await upload(clearBook,'BULK-CLEAR');
+   const clearBook=await exportBook('BULK-CLEAR',[clear]);firstCell(clearBook,'研发预计日期').value='【清空】';const clearPreview=await upload(clearBook,'BULK-CLEAR');
    expect(clearPreview.counts).toMatchObject({updated:1,errors:0});await reports.confirmUpdateImport(clearPreview.previewId!,actor);expect(await state(clear)).toMatchObject({rd_expected_date:null,rd_expected_date_version:2});
-   const blankBook=await exportBook('BULK-BLANK');blankBook.worksheets[0]!.getCell('F2').value=null;const blankPreview=await upload(blankBook,'BULK-BLANK');
+   const blankBook=await exportBook('BULK-BLANK');firstCell(blankBook,'研发预计日期').value=null;const blankPreview=await upload(blankBook,'BULK-BLANK');
    expect(blankPreview.counts).toMatchObject({updated:0,unchanged:1,errors:0});await reports.confirmUpdateImport(blankPreview.previewId!,actor);expect(await state(blank)).toMatchObject({rd_expected_date:'2026-12-23',rd_expected_date_version:1});
    const pmcBytes=await reports.updateTemplate({context:{view:'detail',detailView:'all'},search:'BULK-UPDATE',fieldKey:'pmcRequiredDate'},actor);const pmcWorkbook=new ExcelJS.Workbook();await pmcWorkbook.xlsx.load(pmcBytes as never);
-   expect(pmcWorkbook.worksheets[0]!.getRow(1).values).toEqual([undefined,'承接事业部','订单号','品号','品名','下单日期','生管要求日期','分配日期','客户交期','下单时BOM状态','BOM状态','BOM来源系统','BOM审核日期','BOM等待天数','记录ID','版本']);
-   pmcWorkbook.worksheets[0]!.getCell('F2').value='2026-12-26';const pmcPreview=await upload(pmcWorkbook,'BULK-UPDATE');
+   expect(pmcWorkbook.worksheets[0]!.getRow(1).values).toEqual([undefined,'承接事业部','订单号','品号','品名','E10结束状态','下单日期','生管要求日期','分配日期','客户交期','下单时BOM状态','BOM状态','BOM来源系统','BOM审核日期','BOM等待天数','记录ID','版本']);
+   firstCell(pmcWorkbook,'生管要求日期').value='2026-12-26';const pmcPreview=await upload(pmcWorkbook,'BULK-UPDATE');
    await reports.confirmUpdateImport(pmcPreview.previewId!,actor);expect(await state(update)).toMatchObject({pmc_required_date:'2026-12-26',pmc_required_date_version:2,rd_expected_date:'2026-12-25',rd_expected_date_version:2});
   }finally{
    await db.query('DELETE FROM rd_bom_expected_date_import_previews WHERE tenant_id=$1 AND user_id=$2',[tenant,userId]);
@@ -206,6 +220,8 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
   const page=async(actor:any)=>(await controller.rows({resource:'rd-order-bom-report',context:JSON.stringify({view:'detail'})},{user:actor} as never)).rows;
   const originalTenant=runtimeEnv.KDOS_DEFAULT_TENANT_CODE;runtimeEnv.KDOS_DEFAULT_TENANT_CODE=tenant;
   try{
+   await db.query(`INSERT INTO finance_e10_lines(tenant_id,source_database,source_order_id,payload)
+     VALUES($1,'SYNTHETIC',uuidv7(),$2)`,[tenant,{orderNo:'SAME-ORDER',itemCode:'CAPABILITY-OWN',approved:'Y',headerCloseCode:'0',closeCode:'1',hasSpecifiedCloseSchedule:true}]);
    await db.query('UPDATE mps_order_allocations SET division_id=$2 WHERE id=$1',[other,randomUUID()]);
    await db.query('DELETE FROM rd_allocation_bom_state WHERE tenant_id=$1 AND allocation_id=$2',[tenant,missing]);
    for(const [index,actor] of [{...base,isSystemAdmin:true},{...base,moduleAdminCodes:['rd']},base].entries()){
@@ -213,7 +229,10 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
     expect(rows.find(row=>row.id===own)).toMatchObject({canEditExpectedDate:true,rdExpectedDate:(await state(own)).rd_expected_date});
     expect(rows.find(row=>row.id===missing)).toMatchObject({canEditExpectedDate:false});
     expect(rows.find(row=>row.id===other)?.canEditExpectedDate).toBe(actor===base?false:true);
-    if(actor===base)expect(rows[0]).not.toHaveProperty('itemCode');
+    if(actor===base){
+     expect(rows[0]).not.toHaveProperty('itemCode');
+     expect(rows.find(row=>row.id===own)).not.toHaveProperty('e10CloseStatus');
+    }else expect(rows.find(row=>row.id===own)?.e10CloseStatus).toBe('指定结束');
     const nextDate=['2026-12-20','2026-12-21','2026-12-22'][index];
     await expect(reports.updateExpectedDate(own,{expectedVersion:Number((await state(own)).rd_expected_date_version),rdExpectedDate:nextDate},{...actor,requestId:'capability-write'})).resolves.toMatchObject({rdExpectedDate:nextDate});
    }
@@ -227,6 +246,7 @@ const socket=process.env.RD_BOM_INDEX_TEST_SOCKET;
    await expect(reports.updateExpectedDate(own,{expectedVersion:999,rdExpectedDate:null},base)).rejects.toThrow('版本已变化');
   }finally{
    if(originalTenant===undefined)delete runtimeEnv.KDOS_DEFAULT_TENANT_CODE;else runtimeEnv.KDOS_DEFAULT_TENANT_CODE=originalTenant;
+   await db.query("DELETE FROM finance_e10_lines WHERE tenant_id=$1 AND payload->>'itemCode'='CAPABILITY-OWN'",[tenant]);
    await db.query('DELETE FROM rd_allocation_bom_history WHERE tenant_id=$1 AND allocation_id=ANY($2::uuid[])',[tenant,ids]);
    await db.query('DELETE FROM rd_allocation_bom_state WHERE tenant_id=$1 AND allocation_id=ANY($2::uuid[])',[tenant,ids]);
    await db.query('DELETE FROM mps_order_allocations WHERE tenant_id=$1 AND id=ANY($2::uuid[])',[tenant,ids]);

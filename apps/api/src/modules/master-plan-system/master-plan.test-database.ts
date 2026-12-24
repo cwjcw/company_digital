@@ -22,6 +22,8 @@ export async function createMpsTestDatabase(schema: "sync_1a_fixture" | "facts_1
   await db.initialize();
   await db.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE; CREATE SCHEMA ${schema}`);
   await db.query(`CREATE TABLE supply_chain_suppliers(id uuid PRIMARY KEY);
+    CREATE TABLE finance_e10_lines(tenant_id text,source_database text,source_order_id uuid,
+      source_line_id uuid DEFAULT uuidv7(),payload jsonb,source_missing boolean NOT NULL DEFAULT false);
     CREATE TABLE users(id uuid PRIMARY KEY,username text UNIQUE,display_name text,password_hash text,enabled boolean DEFAULT true,must_change_password boolean,created_by uuid,updated_by uuid);
     CREATE TABLE organization_units(id uuid PRIMARY KEY,name text,enabled boolean DEFAULT true);
     CREATE TABLE audit_logs(id uuid PRIMARY KEY DEFAULT uuidv7(),tenant_id text,actor_id uuid,actor_name text,resource text,record_id varchar,action text,before_json jsonb,after_json jsonb,request_id text NOT NULL,source text,created_by uuid,updated_by uuid,created_at timestamptz DEFAULT clock_timestamp());
