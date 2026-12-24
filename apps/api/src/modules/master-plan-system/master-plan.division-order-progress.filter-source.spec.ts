@@ -8,6 +8,7 @@ describe("事业四部订单生产进度统一筛选资源",()=>{
     const report={assert:jest.fn(),canReadFilterField:jest.fn(()=>true),filterCandidateScope:jest.fn(()=>"1=1"),page:jest.fn(async()=>({rows:[{id:"row-1"}],total:1,page:2,pageSize:50,diagnostics:{}}))};
     new MasterPlanDivisionOrderProgressFilterSource(registry,report as never).onModuleInit();
     const source=registry.get(mpsDivisionOrderProgressResource);
+    expect(source.expressions?.e10CloseStatus).toContain("f.tenant_id=record.tenant_id");
     expect(source.table).toBe("mps_order_allocations");
     expect(tableFilterResourceCapabilities[mpsDivisionOrderProgressResource].status).toBe("REGISTERED_AND_FILTERABLE");
     const actor={tenantId:"TENANT",userId:"member-1",permissions:[`${mpsDivisionOrderProgressResource}:*:read`],tableDataScopes:[]};

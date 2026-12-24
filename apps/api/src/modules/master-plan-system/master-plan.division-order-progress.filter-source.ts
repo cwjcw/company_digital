@@ -1,3 +1,4 @@
+import { e10CloseSql } from "./e10-close-status";
 import { Injectable, type OnModuleInit } from "@nestjs/common";
 import { mpsDivisionOrderProgressResource, tablePermissionFieldsFor } from "@kdos/contracts";
 import { TableFilterRegistry, type TableFilterActor, type TableFilterSource, type TablePrintRowQuery } from "../../common/filtering/table-filter.registry";
@@ -29,6 +30,7 @@ export class MasterPlanDivisionOrderProgressFilterSource implements OnModuleInit
       code:mpsDivisionOrderProgressResource,
       table:"mps_order_allocations",
       columns:allocationColumns,
+      expressions:{e10CloseStatus:e10CloseSql("record")},
       fields,
       exportFilename:()=>"pmc_division_four_production_progress.xlsx",
       exportMaxRows:50000,
