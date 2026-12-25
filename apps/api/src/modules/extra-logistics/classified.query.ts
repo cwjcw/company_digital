@@ -7,6 +7,7 @@ import { appealAlreadyFiled,canAppeal,references } from './classified.domain';
 import { expenseUuid } from './abnormal-expense-basics.domain';
 import { expenseCenters,virtualExpense,virtualLabels } from '@kdos/contracts';
 import ExcelJS from 'exceljs';
+import { classifiedReadFilter } from './classified.test-read';
 
 const fields=['status','document_no','initiated_on','category_code','initiator_id','initiator_department_id','receiving_department_id','customer_code','order_number','sales_delivery_id','shop_name','shipping_on',
   'quantity','description','actual_amount','severity_level_id','subcategory_id','item_codes','product_files','evidence_files'];
@@ -32,7 +33,7 @@ export class ClassifiedQuery {
     return this.service.basics.transaction(actor,async m=>{
       const params:unknown[]=[actor.tenantId,actor.userId];
       let scope=ownScope(actor,params);
-      const rootFilter=actor.abnormalExpenseTestMode?'true':'record.test_batch_id IS NULL';
+      const rootFilter=classifiedReadFilter(actor,params,exporting);
       scope=`(${scope}) AND (${rootFilter})`;
       if(exporting){
         if(!logisticsCan(actor,'export')||!logisticsCan(actor)||!fields.every(k=>logisticsField(actor,k)))throw new ForbiddenException('无导出权限');
@@ -48,7 +49,7 @@ export class ClassifiedQuery {
           AND record.status='ACTIVE' AND t.revision=record.revision AND t.assignee_id=$2::uuid AND t.status IN ('PENDING','MAPPING','FAILED','PROPOSED','MANUAL','REJUDGE','VERIFY_SOURCE')) mine
         FROM classified_expenses record LEFT JOIN abnormal_expense_test_batches batch ON batch.tenant_id=record.tenant_id AND batch.id=record.test_batch_id
         WHERE record.tenant_id=$1 AND (${scope}) ORDER BY record.created_at DESC`,params);
-      return rows;
+      return actor.abnormalExpenseTestMode===true?rows:rows.map(r=>r.test_batch_id?{...r,mine:[]}:r);
     });
   }
   async export(actor:Actor){
@@ -67,7 +68,7 @@ export class ClassifiedQuery {
       let kind='CREATE';
       if(taskId){
         taskAccess(actor);taskAccess(actor,true);
-        const [task]=await m.query("SELECT task.kind FROM classified_tasks task JOIN classified_expenses root ON root.tenant_id=task.tenant_id AND root.id=task.root_id WHERE task.tenant_id=$1 AND task.id=$2 AND task.status IN ('PENDING','MAPPING') AND (($4::boolean AND root.test_batch_id IS NOT NULL) OR task.assignee_id=$3::uuid)",[tenant,expenseUuid(taskId),actor.userId,actor.abnormalExpenseTestMode===true]);
+        const [task]=await m.query("SELECT task.kind FROM classified_tasks task JOIN classified_expenses root ON root.tenant_id=task.tenant_id AND root.id=task.root_id WHERE task.tenant_id=$1 AND task.id=$2 AND task.status IN ('PENDING','MAPPING') AND (($4::boolean AND root.test_batch_id IS NOT NULL) OR (root.test_batch_id IS NULL AND task.assignee_id=$3::uuid))",[tenant,expenseUuid(taskId),actor.userId,actor.abnormalExpenseTestMode===true]);
         if(!task)throw new ForbiddenException('任务无效');
         kind=task.kind;
       }else if(!logisticsCan(actor,'create'))throw new ForbiddenException('没有申请权限');
@@ -94,13 +95,13 @@ export async function classifiedDetail(basics:ClassifiedApplication['basics'],id
       const [root]=await m.query(`SELECT record.id,record.document_no,record.loss,record.application,record.status,record.revision,record.version,record.initiator_id,record.lifecycle,record.test_batch_id,batch.batch_code,
         ${ownScope(actor,params)} AS readable FROM classified_expenses record
         LEFT JOIN abnormal_expense_test_batches batch ON batch.tenant_id=record.tenant_id AND batch.id=record.test_batch_id
-        WHERE record.tenant_id=$1 AND record.id=$2 AND (${actor.abnormalExpenseTestMode?'true':'record.test_batch_id IS NULL'})`,params);
+        WHERE record.tenant_id=$1 AND record.id=$2 AND (${classifiedReadFilter(actor,params)})`,params);
       if(!root)throw new NotFoundException('无权查看该单据');
       const tasks:Row[]=await m.query(`SELECT t.*,
         CASE WHEN $4::boolean AND $5::uuid IS NOT NULL THEN t.test_delivered_at ELSE t.delivered_at END AS delivered_at,
         CASE WHEN $4::boolean AND $5::uuid IS NOT NULL THEN t.test_deadline ELSE t.deadline END AS deadline,
         u.display_name AS recipient,${appealAlreadyFiled} AS appeal_used FROM classified_tasks t LEFT JOIN users u ON u.id=t.assignee_id AND u.tenant_id=t.tenant_id
-        WHERE t.tenant_id=$1 AND t.root_id=$2 AND t.revision=$3 ORDER BY t.number`,[actor.tenantId,id,root.revision,actor.abnormalExpenseTestMode===true,root.test_batch_id??null]);
+        WHERE t.tenant_id=$1 AND t.root_id=$2 AND t.revision=$3 ORDER BY t.number`,[actor.tenantId,id,root.revision,Boolean(root.test_batch_id),root.test_batch_id??null]);
       const mine=mayTask(actor)?(actor.abnormalExpenseTestMode&&root.test_batch_id?tasks:tasks.filter(t=>t.assignee_id===actor.userId||t.payload.appellant===actor.userId||t.payload.firstOpinion?.by===actor.userId||t.payload.LIU_LIQIU?.actor===actor.userId)):[];
       if(!root.readable&&!mine.length)throw new NotFoundException('无权查看该单据');
       const full=expenseAdmin(actor)||mine.some(t=>t.kind==='REVIEW');
@@ -113,7 +114,8 @@ export async function classifiedDetail(basics:ClassifiedApplication['basics'],id
         }
       }
       const selected=tasks.filter(t=>full||visible.has(t.id));
-      const canWrite=mayTask(actor,true)&&root.status==='ACTIVE',testNow=await testClockIn(m,actor.tenantId,root.test_batch_id);
+      const viewOnly=Boolean(root.test_batch_id)&&actor.abnormalExpenseTestMode!==true;
+      const canWrite=!viewOnly&&mayTask(actor,true)&&root.status==='ACTIVE',testNow=await testClockIn(m,actor.tenantId,root.test_batch_id);
       const testCanActOnRoot=Boolean(actor.abnormalExpenseTestMode&&root.test_batch_id&&
         (await m.query("SELECT id FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND id=$2::uuid AND status='OPEN'",[actor.tenantId,root.test_batch_id])).length);
       const assignments=new Map<string,Row>();
@@ -163,12 +165,12 @@ export async function classifiedDetail(basics:ClassifiedApplication['basics'],id
         return {...t,payload,action,assignment:assignments.get(t.id),humanReview,appealCheck,requiresDepartmentFact};
       });
       const admin=expenseAdmin(actor);
-      const canRevise=root.status==='RETURNED'&&root.initiator_id===actor.userId&&logisticsCan(actor,'create')&&root.readable;
+      const canRevise=!viewOnly&&root.status==='RETURNED'&&root.initiator_id===actor.userId&&logisticsCan(actor,'create')&&root.readable;
       if(!admin&&!canRevise)delete root.lifecycle;
       if(admin&&root.revision>1){
         const [versions]=await m.query('SELECT previous_applications FROM classified_expenses WHERE tenant_id=$1 AND id=$2',[actor.tenantId,id]);
         root.previous=versions.previous_applications;
       }
-      return {...root,canRevise,canManage:admin&&['ACTIVE','ARCHIVED','RETURNED'].includes(root.status),tasks:result,shares:shares.filter(s=>selected.some(t=>t.id===s.department_id))};
+      return {...root,canRevise,canManage:!viewOnly&&admin&&['ACTIVE','ARCHIVED','RETURNED'].includes(root.status),tasks:result,shares:shares.filter(s=>selected.some(t=>t.id===s.department_id))};
     });
   }

@@ -201,6 +201,7 @@ export class ClassifiedApplication {
       if(revision){
         const [before]=await m.query("SELECT * FROM classified_expenses WHERE tenant_id=$1 AND id=$2 AND initiator_id=$3 AND status='RETURNED' AND version=$4 FOR UPDATE",
           [tenant,expenseUuid(revision.id),actor.userId,revision.version]);
+        if(before?.test_batch_id&&actor.abnormalExpenseTestMode!==true)throw new ForbiddenException('测试单仅限测试操作员修订');
         if(!before)throw new ConflictException('仅原申请人可按最新退回版本重新提交');
         application.initiatedOn=before.application.initiatedOn;
         application.initiator=before.application.initiator;
@@ -242,6 +243,7 @@ export class ClassifiedApplication {
     return this.basics.transaction(actor,m=>this.basics.receiptIn(m,actor,key,{action:'v62.lifecycle',id,body},async()=>{
       const args=[actor.tenantId,expenseUuid(id)];
       const [root]=await m.query('SELECT * FROM classified_expenses WHERE tenant_id=$1 AND id=$2 FOR UPDATE',args);
+      if(root?.test_batch_id&&actor.abnormalExpenseTestMode!==true)throw new ForbiddenException('测试单仅限测试操作员管理');
       if(!root||root.version!==body.expectedVersion||!['ACTIVE','ARCHIVED','RETURNED'].includes(root.status))throw new ConflictException('状态或版本已变化');
       const tasks:Row[]=await m.query(`SELECT t.*,CASE WHEN e.test_batch_id IS NOT NULL THEN COALESCE(t.test_deadline,t.deadline) ELSE t.deadline END AS deadline
         FROM classified_tasks t JOIN classified_expenses e ON e.tenant_id=t.tenant_id AND e.id=t.root_id

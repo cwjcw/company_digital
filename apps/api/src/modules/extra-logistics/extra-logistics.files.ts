@@ -59,7 +59,7 @@ export class ExtraLogisticsFiles {
         const [task]=await m.query(`SELECT task.* FROM classified_tasks task
           JOIN classified_expenses root ON root.tenant_id=task.tenant_id AND root.id=task.root_id
           LEFT JOIN abnormal_expense_test_batches batch ON batch.tenant_id=root.tenant_id AND batch.id=root.test_batch_id
-          WHERE task.tenant_id=$1 AND task.id=$2 AND (task.assignee_id=$3 OR
+          WHERE task.tenant_id=$1 AND task.id=$2 AND ((root.test_batch_id IS NULL AND task.assignee_id=$3) OR
             ($4::boolean AND root.test_batch_id IS NOT NULL AND batch.status='OPEN'))`,
           [actor.tenantId,expenseUuid(taskId),actor.userId,actor.abnormalExpenseTestMode===true]);
         if(!task||!(purpose==='SOP'&&task.kind==='DEPARTMENT'&&task.status==='PENDING'||purpose==='SOP'&&task.kind==='PERSONAL'&&['MANUAL','REJUDGE'].includes(task.status)||purpose==='EVIDENCE'&&canAppeal(task,actor.userId!,new Date())))throw new ForbiddenException('任务无附件权限');
