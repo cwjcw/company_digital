@@ -115,7 +115,7 @@ export async function classifiedDetail(basics:ClassifiedApplication['basics'],id
       }
       const selected=tasks.filter(t=>full||visible.has(t.id));
       const viewOnly=Boolean(root.test_batch_id)&&actor.abnormalExpenseTestMode!==true;
-      const canWrite=!viewOnly&&mayTask(actor,true)&&root.status==='ACTIVE',testNow=await testClockIn(m,actor.tenantId,root.test_batch_id);
+      const canWrite=!viewOnly&&mayTask(actor,true)&&root.status==='ACTIVE',testNow=root.test_batch_id&&root.application.acceptanceAt?new Date(root.application.acceptanceAt):await testClockIn(m,actor.tenantId,root.test_batch_id);
       const testCanActOnRoot=Boolean(actor.abnormalExpenseTestMode&&root.test_batch_id&&
         (await m.query("SELECT id FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND id=$2::uuid AND status='OPEN'",[actor.tenantId,root.test_batch_id])).length);
       const assignments=new Map<string,Row>();

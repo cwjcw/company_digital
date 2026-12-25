@@ -14,6 +14,8 @@ import { EXTRA_LOGISTICS_EVENT } from '../notifications/notification-event.regis
 import { appealAlreadyFiled,canAppeal,checked,departmentAmounts,humanAllocation,only,positions,reconcile } from './classified.domain';
 
 const day=(at:Date=new Date())=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(at);
+// Single operator, one pre-authorized idempotency receipt, isolated from the shared batch clock.
+function station(root:Row){return !!root.test_batch_id&&typeof root.application?.acceptanceAt==='string';}
 const resource='extra-logistics-expenses';
 export function taskAccess(actor:Actor,write=false){
   const action=write?'update':'read';
@@ -98,7 +100,8 @@ export class ClassifiedApplication {
       return {batch};
     });
   }
-  async notify(m:Manager,actor:Actor,root:Row,task:Row,kind='ASSIGNED',target=task.assignee_id,mergedRecipients?:number){
+  async notify(m:Manager,actor:Actor,root:Row,task:Row,kind='ASSIGNED',target=task.assignee_id,mergedRecipients?:number,summary?:string){
+    if(station(root)&&(!summary||kind!=='COMPLETED'))return;
     if(!target){
       const admins:Row[]=await m.query(`SELECT DISTINCT u.id FROM users u JOIN administrator_grants g ON g.tenant_id=u.tenant_id AND g.user_id=u.id
         WHERE u.enabled AND u.tenant_id=$1 AND (g.system_admin OR g.module_codes ? 'abnormal-expense')`,[actor.tenantId]);
@@ -111,7 +114,7 @@ export class ClassifiedApplication {
     const link=(process.env.PUBLIC_WEB_URL??process.env.WEB_BASE_URL??'https://knplan.cuixiaoyuan.cn').replace(/\/$/,'')+'/abnormal-expense/extra-logistics?case='+root.id;
     await this.notices.enqueueEvent(actor.tenantId,{eventType:EXTRA_LOGISTICS_EVENT,channel:'WECHAT_WORK',createdBy:actor.userId,
       dedupKey:['v62',root.id,root.version,task.id,task.version,kind,target].join(':'),payload:{classified:true,expenseId:root.id,taskId:task.id,taskVersion:task.version,
-        contentVersion:root.revision,kind,recipientId:target,documentNo:root.document_no,title,message,stage:label[task.kind],dueAt:'见详情',link,
+        contentVersion:root.revision,kind,recipientId:target,documentNo:root.document_no,title:summary?'异常费用补充材料验收结果':title,message:summary??message,stage:label[task.kind],dueAt:'见详情',link,
         ...(root.test_batch_id?{testBatchId:root.test_batch_id,...(mergedRecipients?{mergedRecipients}: {})}: {})}},m);
   }
   async issue(m:Manager,actor:Actor,root:Row,input:Row){
@@ -151,7 +154,7 @@ export class ClassifiedApplication {
   submit(body:Row,key:unknown,actor:Actor,revision?:{id:string;version:number}){
     logisticsAssert(actor,'create');
     if(revision&&!Number.isSafeInteger(revision.version))throw new BadRequestException('缺少原申请版本');
-    only(body,['departmentId','receivingId','occurrenceId','discoveredOn','loss','quantity','reason','customer_code','order_number','item_codes','sales_delivery_id','shop_name','product_files','evidence_files','categories','materials']);
+    only(body,['departmentId','receivingId','occurrenceId','discoveredOn','loss','quantity','reason','customer_code','order_number','item_codes','sales_delivery_id','shop_name','product_files','evidence_files','categories','materials','testAcceptance']);
     logisticsWriteFields(actor,{initiator_department_id:body.departmentId,receiving_department_id:body.receivingId,actual_amount:body.loss,
       description:body.reason,customer_code:body.customer_code,order_number:body.order_number,item_codes:body.item_codes,quantity:body.quantity,subcategory_id:body.categories,
       ...Object.fromEntries(['sales_delivery_id','shop_name','product_files','evidence_files'].filter(k=>body[k]!=null).map(k=>[k,body[k]]))},true);
@@ -163,6 +166,10 @@ export class ClassifiedApplication {
         [testBatch]=await m.query("SELECT id,test_clock_at FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND status='OPEN' FOR SHARE",[tenant]);
         if(!testBatch)throw new ConflictException('请先在测试模式中开启测试批次');
       }
+      if(body.testAcceptance!==undefined&&(
+        body.testAcceptance!==true||revision||!testBatch||!actor.isSystemAdmin||!actor.userId||
+        !process.env.KDOS_ABNORMAL_ACCEPTANCE_RECEIPT||key!==process.env.KDOS_ABNORMAL_ACCEPTANCE_RECEIPT||
+        process.env.KDOS_ABNORMAL_MATERIALS_ENABLED!=='true'))throw new ForbiddenException('未授权本次站内验收');
       const [user]=await m.query('SELECT display_name,department_paths FROM users WHERE id=$1 AND tenant_id=$2',[actor.userId,tenant]);
       const unit=(id:string)=>{const row=units.find(u=>u.id===expenseUuid(id));if(!row)throw new BadRequestException('部门不存在或已停用');return row;};
       if(!testBatch&&!user.department_paths.some((path:string[])=>JSON.stringify(path)===JSON.stringify(unit(body.departmentId).path)))throw new ForbiddenException('请选择本人所属部门');
@@ -197,6 +204,7 @@ export class ClassifiedApplication {
         loss,severity,quantity,reason:expenseText(body.reason,'异常发生原因',4000,true),customer_code:customer,order_number:order,item_codes:items,
         shop_name:expenseText(body.shop_name,'店铺名称',200),sales_delivery_id:delivery?.id,documentNo:delivery?.documentNo,shipping_on:delivery?.shippingOn??null,
         categories:categories.map(c=>({...c,ratio:parts.find((p:Row)=>p.id===c.id)!.ratio,amount:amounts[c.id]}))};
+      if(body.testAcceptance===true)application.acceptanceAt=new Date(testBatch!.test_clock_at).toISOString();
       let useMaterials=!revision&&process.env.KDOS_ABNORMAL_MATERIALS_ENABLED==='true';
       let root!:Row;
       if(revision){
@@ -204,6 +212,7 @@ export class ClassifiedApplication {
           [tenant,expenseUuid(revision.id),actor.userId,revision.version]);
         if(before?.test_batch_id&&actor.abnormalExpenseTestMode!==true)throw new ForbiddenException('测试单仅限测试操作员修订');
         if(!before)throw new ConflictException('仅原申请人可按最新退回版本重新提交');
+        if(station(before))throw new ConflictException('站内验收不可转为普通申请');
         useMaterials=before.application.materials?.version===1;
         application.initiatedOn=before.application.initiatedOn;
         application.initiator=before.application.initiator;
@@ -256,6 +265,7 @@ export class ClassifiedApplication {
       const [root]=await m.query('SELECT * FROM classified_expenses WHERE tenant_id=$1 AND id=$2 FOR UPDATE',args);
       if(root?.test_batch_id&&actor.abnormalExpenseTestMode!==true)throw new ForbiddenException('测试单仅限测试操作员管理');
       if(!root||root.version!==body.expectedVersion||!['ACTIVE','ARCHIVED','RETURNED'].includes(root.status))throw new ConflictException('状态或版本已变化');
+      if(station(root))throw new ConflictException('站内验收归档独立保留');
       const tasks:Row[]=await m.query(`SELECT t.*,CASE WHEN e.test_batch_id IS NOT NULL THEN COALESCE(t.test_deadline,t.deadline) ELSE t.deadline END AS deadline
         FROM classified_tasks t JOIN classified_expenses e ON e.tenant_id=t.tenant_id AND e.id=t.root_id
         WHERE t.tenant_id=$1 AND t.root_id=$2 AND t.revision=$3 ORDER BY t.number FOR UPDATE OF t`,[...args,root.revision]);
@@ -317,12 +327,52 @@ export class ClassifiedApplication {
       await m.query('UPDATE classified_shares SET personal_id=$1 WHERE tenant_id=$2 AND id=ANY($3::uuid[])',[task.id,actor.tenantId,rows.map(s=>s.id)]);
     }
   }
+  private async acceptance(m:Manager,actor:Actor,root:Row,task:Row,action:string,data:Row){
+    if(!station(root)||!actor.isSystemAdmin||!actor.abnormalExpenseTestMode||!actor.userId||actor.userId!==root.initiator_id)
+      throw new ForbiddenException('仅站内验收发起人可操作');
+    const args=[actor.tenantId,root.id,root.revision,task.id,actor.userId];
+    if(action==='TEST_REPORT'){
+      only(data,['autofill','required','citation']);
+      if(root.status!=='ARCHIVED'||task.kind!=='REVIEW'||task.status!=='DONE'||
+        ![data.autofill,data.required,data.citation].every(v=>typeof v==='boolean'))throw new ConflictException('请先完成归档和核验');
+      const [prior]=await m.query("SELECT 1 FROM notification_outbox WHERE tenant_id=$1 AND payload->>'expenseId'=$2::text AND payload->>'kind'='COMPLETED' LIMIT 1",args.slice(0,2));
+      if(prior)throw new ConflictException('已登记验收结果通知');
+      const rows:Row[]=await m.query("SELECT payload->'analysis' AS result FROM classified_tasks WHERE tenant_id=$1 AND root_id=$2 AND revision=$3 AND kind='PERSONAL'",args.slice(0,3));
+      const pair=rows.length>0&&rows.every(r=>r.result?.assessment?.first&&r.result.assessment.second);
+      const result=(pass:boolean)=>pass?'通过':'待核查';
+      const summary='测试单 '+root.document_no+' 已完成整单审批及测试归档。已有信息自动带出'+result(data.autofill)+
+        '，动态必填校验'+result(data.required)+'，DeepSeek Flash 初判与独立二次判定'+result(pair)+
+        '，两轮判定理由引用补充材料'+result(pair&&data.citation)+'。本次仅发送此汇总，无须办理。';
+      await this.notify(m,actor,root,task,'COMPLETED',actor.userId,undefined,summary);
+      await this.basics.auditIn(m,actor,resource,root.id,'classified.test_report',null,{...data,pair});
+    }else{
+      only(data,[]);
+      if(root.status!=='ACTIVE'||task.kind!=='FINAL'||!task.assignee_id||task.status!=='PROPOSED')
+        throw new ConflictException('仅具名拟判定可站内签收');
+      if(action==='TEST_ACK'){
+        if(task.test_delivered_at)throw new ConflictException('已签收');
+        await m.query(`UPDATE classified_tasks SET test_delivered_at=$6::timestamptz,test_deadline=$6::timestamptz+interval '120 hours',
+          updated_by=$5::text,updated_at=now(),version=version+1 WHERE tenant_id=$1 AND root_id=$2 AND revision=$3 AND id=$4`,[...args,root.application.acceptanceAt]);
+        await this.basics.auditIn(m,actor,resource,task.id,'classified.test_station_receipt',null,
+          {channel:'IN_APP',actualActorId:actor.userId,representedRecipient:task.assignee_id,at:root.application.acceptanceAt});
+      }else{
+        if(action!=='TEST_ELAPSE'||!task.test_deadline)throw new ConflictException('请先逐项签收');
+        const at=new Date(new Date(task.test_deadline).getTime()+1000).toISOString();
+        if(at<=root.application.acceptanceAt)throw new ConflictException('已经推进');
+        await m.query(`UPDATE classified_expenses SET application=jsonb_set(application,'{acceptanceAt}',to_jsonb($4::text)),
+          updated_by=$5::text,updated_at=now(),version=version+1 WHERE tenant_id=$1 AND id=$2 AND revision=$3`,[...args.slice(0,3),at,actor.userId]);
+        if(await this.advance(m,actor,root.id)!==1)throw new ConflictException('仍有未签收或未办结任务');
+        await this.basics.auditIn(m,actor,resource,root.id,'classified.test_station_clock',root.application.acceptanceAt,at);
+      }
+    }
+    return {id:root.id};
+  }
   async act(id:string,body:Row,key:unknown,actor:Actor){
     only(body,['action','taskId','expectedVersion','data']);
     const data=body.data;
     return this.basics.transaction(actor,m=>this.basics.receiptIn(m,actor,key,{id,body,action:'v62.act'},async()=>{
       const tenant=actor.tenantId;
-      const [root]=await m.query("SELECT * FROM classified_expenses WHERE tenant_id=$1 AND id=$2 AND status='ACTIVE' FOR UPDATE",[tenant,expenseUuid(id)]);
+      const [root]=await m.query("SELECT * FROM classified_expenses WHERE tenant_id=$1 AND id=$2 AND status=$3 FOR UPDATE",[tenant,expenseUuid(id),body.action==='TEST_REPORT'?'ARCHIVED':'ACTIVE']);
       if(!root)throw new ConflictException('申请单不存在或已结束');
       const [task]=await m.query('SELECT t.*, '+appealAlreadyFiled+' AS appeal_used FROM classified_tasks t WHERE t.tenant_id=$1 AND t.root_id=$2 AND t.id=$3 AND t.revision=$4 FOR UPDATE',[tenant,id,expenseUuid(body.taskId),root.revision]);
       if(!task||task.version!==body.expectedVersion)throw new ConflictException('任务版本已变化，请刷新');
@@ -337,6 +387,10 @@ export class ClassifiedApplication {
         &&body.action==='ASSIGN'&&expenseAdmin(actor)&&!!actor.userId;
       if(task.assignee_id!==actor.userId&&!testAct&&!resolveMissing)throw new ForbiddenException('仅当前任务接收人可操作');
       taskAccess(actor);taskAccess(actor,true);
+      if(['TEST_ACK','TEST_ELAPSE','TEST_REPORT'].includes(body.action)){
+        if(!testAct)throw new ForbiddenException('需要开放的测试批次');
+        return this.acceptance(m,actor,root,task,body.action,data);
+      }
       if(testAct&&task.kind==='FINAL'){task.delivered_at=task.test_delivered_at;task.deadline=task.test_deadline;}
       if(task.status==='CONFIG'&&body.action==='ASSIGN'&&testAct){
         only(data,[]);
@@ -358,7 +412,7 @@ export class ClassifiedApplication {
       }
       if(body.action==='APPEAL'){
         only(data,['reason','files']);
-        const testNow=testAct&&root.test_batch_id?(await m.query('SELECT test_clock_at FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND id=$2::uuid AND status=\'OPEN\'', [tenant,root.test_batch_id]))[0]?.test_clock_at:null;
+        const testNow=station(root)?new Date(root.application.acceptanceAt):testAct&&root.test_batch_id?(await m.query('SELECT test_clock_at FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND id=$2::uuid AND status=\'OPEN\'', [tenant,root.test_batch_id]))[0]?.test_clock_at:null;
         const [{now}]=testNow? [{now:testNow}] : await m.query('SELECT clock_timestamp() AS now');
         const appellant=testAct?task.assignee_id:actor.userId;
         if(!canAppeal(task,appellant!,now))throw new ConflictException('结果未送达、已申诉或超过申诉期');
@@ -563,15 +617,17 @@ export class ClassifiedApplication {
   private async validUnit(m:Manager,id:string|null){
     if(id&&!(await m.query('SELECT id FROM organization_units WHERE id=$1 AND enabled FOR SHARE',[id])).length)throw new BadRequestException('部门不存在或停用');
   }
-  async advance(m:Manager,actor:Actor){
+  async advance(m:Manager,actor:Actor,stationId?:string){
     const roots:Row[]=await m.query(`SELECT e.* FROM classified_expenses e LEFT JOIN abnormal_expense_test_batches b ON b.tenant_id=e.tenant_id AND b.id=e.test_batch_id
       WHERE e.tenant_id=$1 AND e.status='ACTIVE'
+      AND (CASE WHEN e.test_batch_id IS NOT NULL AND e.application ? 'acceptanceAt'
+        THEN e.id=$2::uuid ELSE $2::uuid IS NULL END)
       AND EXISTS(SELECT FROM classified_tasks t WHERE t.tenant_id=e.tenant_id AND t.root_id=e.id AND t.revision=e.revision AND t.kind='FINAL')
       AND NOT EXISTS(SELECT FROM classified_tasks t WHERE t.tenant_id=e.tenant_id AND t.root_id=e.id AND t.revision=e.revision AND
       (t.kind='REVIEW' OR t.status NOT IN ('DONE','REJECTED','PROPOSED','RESOLVED','SUPERSEDED') OR (t.kind='FINAL' AND t.assignee_id IS NOT NULL
         AND (CASE WHEN e.test_batch_id IS NOT NULL THEN t.test_deadline ELSE t.deadline END IS NULL
-          OR CASE WHEN e.test_batch_id IS NOT NULL THEN t.test_deadline ELSE t.deadline END>=CASE WHEN e.test_batch_id IS NOT NULL THEN b.test_clock_at ELSE now() END))))
-      ORDER BY e.created_at LIMIT 100 FOR UPDATE OF e SKIP LOCKED`,[actor.tenantId]);
+          OR CASE WHEN e.test_batch_id IS NOT NULL THEN t.test_deadline ELSE t.deadline END>=CASE WHEN e.test_batch_id IS NOT NULL THEN COALESCE((e.application->>'acceptanceAt')::timestamptz,b.test_clock_at) ELSE now() END))))
+      ORDER BY e.created_at LIMIT 100 FOR UPDATE OF e SKIP LOCKED`,[actor.tenantId,stationId??null]);
     for(const root of roots){
       const tasks=await this.tasksForRoot(m,root);
       const summary=reconcile(root.loss,tasks,await this.testNow(m,root));
@@ -607,6 +663,7 @@ export class ClassifiedApplication {
     await this.basics.auditIn(m,actor,resource,root.id,'classified.archived',root.status,review.payload);
   }
   private async testNow(m:Manager,root:Row){
+    if(station(root))return new Date(root.application.acceptanceAt);
     if(root.test_batch_id){const [batch]=await m.query("SELECT test_clock_at FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND id=$2::uuid",[root.tenant_id,root.test_batch_id]);if(batch)return new Date(batch.test_clock_at);}
     return new Date();
   }

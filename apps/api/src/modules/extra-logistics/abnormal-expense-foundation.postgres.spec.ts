@@ -1585,7 +1585,7 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     expect(await db.query("SELECT id FROM notification_outbox WHERE tenant_id=$1 AND payload->>'taskId'=$2 AND payload->>'kind'='ASSIGNED'",[tenant,t.id])).toHaveLength(1);
     await expect(service.act(a.id,command,randomUUID(),actor)).rejects.toMatchObject({status:409});
   });
-  it('V6.2 test batch - one named person plus vacant posts, dual receipt, five days, 5000 exactly',async()=>{
+  it.each([false,true])('V6.2 test batch - one named person, five days, 5000 exactly, station receipt %s',async station=>{
     const {primary,secondary}=logisticsSetup,operator={...actor,abnormalExpenseTestMode:true};
     const notices=new NotificationService(db),service=new ClassifiedApplication(app,logistics,new ExtraLogisticsSalesQuery(),notices);
     const view=new ClassifiedQuery(service);
@@ -1596,7 +1596,17 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     const {batch}=await service.openTestBatch(operator);
     const [c]=await db.query("SELECT id FROM abnormal_expense_categories WHERE tenant_id=$1 AND sub_category='品质原因' AND is_enabled AND deleted_at IS NULL",[tenant]);
     const [rule]=await db.query("SELECT id FROM abnormal_department_responsibility_rules WHERE tenant_id=$1 AND rule_code='QUALITY_PROCESS_01'",[tenant]);
-    const a=await service.submit({departmentId:secondary,receivingId:primary,occurrenceId:primary,discoveredOn:'2026-12-12',loss:'5000.00',quantity:0,reason:'空岗验证',customer_code:'@NEW_CUSTOMER',order_number:'@VIRTUAL_ORDER',item_codes:['@VIRTUAL_ITEM'],categories:[{id:c.id,ratio:'100'}]},randomUUID(),operator);
+    const receipt=randomUUID();
+    if(station){
+      process.env.KDOS_ABNORMAL_MATERIALS_ENABLED='true';
+      process.env.KDOS_ABNORMAL_ACCEPTANCE_RECEIPT=receipt;
+    }
+    const body={...(station?{testAcceptance:true,materials:{extra:[],values:{fee:'其他',multi:'否',basis:'实际',conflict:'否',costRef:'账单行 3'}}}:{}),departmentId:secondary,receivingId:primary,occurrenceId:primary,discoveredOn:'2026-12-12',loss:'5000.00',quantity:0,reason:'空岗验证',customer_code:'@NEW_CUSTOMER',order_number:'@VIRTUAL_ORDER',item_codes:['@VIRTUAL_ITEM'],categories:[{id:c.id,ratio:'100'}]};
+    if(station){
+      await expect(service.submit(body,randomUUID(),operator)).rejects.toMatchObject({status:403});
+      await expect(service.submit(body,receipt,actor)).rejects.toMatchObject({status:403});
+    }
+    const a=await service.submit(body,receipt,operator);
     const detail=()=>view.detail(a.id,operator);
     const wb=new ExcelJS.Workbook();await wb.xlsx.load(await view.export(operator));
     const rows=wb.worksheets[0]!.getSheetValues().filter(Array.isArray) as unknown[][];
@@ -1607,8 +1617,8 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     expect(formal.worksheets[0]!.columnCount).toBe(7);
     expect(formal.worksheets[0]!.getSheetValues().flat()).not.toContain(a.number);
     const act=async(action:string,data:ExpenseRow)=>{const t=(await detail()).tasks.find((t:ExpenseRow)=>t.action===action)!;await service.act(a.id,{action,taskId:t.id,expectedVersion:t.version,data},randomUUID(),operator);};
-    await act('DEPARTMENT',{ruleId:rule.id,shares:[{role:'PRODUCTION',unitId:primary,ratio:'100'}]});
-    await act('PERSONAL',{departmentFact:'合成首件检查遗漏',people:{DIRECT:[testIds[0]]},confirmed:true});
+    await act('DEPARTMENT',{...(station?{materials:{extra:[],values:{qstep:'工序一',qstd:'规范甲',qobs:'尺寸异常',qtotal:'3',qbad:'1',qinspect:'质检报告',qrework:'否'}}}:{}),ruleId:rule.id,shares:[{role:'PRODUCTION',unitId:primary,ratio:'100'}]});
+    await act('PERSONAL',{...(station?{materials:{extra:[],values:{duty:'首件复核岗位',defence:'对照记录'}}}:{}),departmentFact:'合成首件检查遗漏',people:{DIRECT:[testIds[0]]},confirmed:true});
     let round=0;
     const ai=new ClassifiedAiJobs(db,new ClassifiedAiQuery(new ResponsibilityHistoryQuery(db),service),service,{
       complete:async(_alias:string,_system:string,evidence:ExpenseRow)=>({content:round++===0?{review:true,reason:'需补充验证'}:{
@@ -1619,14 +1629,23 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
       }})
     } as never);
     const run=()=>withScheduled(async()=>{expect(await ai.process(tenant,async()=>aiReadActor(actor))).toBe(true);});
-    await run();await act('REASSESS',{confirmed:true,opinion:'隔离合成首件报告'});await run();
+    await run();await act('REASSESS',{...(station?{materials:{extra:[],values:{verified:'已补齐',verifyRef:'检验报告'}}}:{}),confirmed:true,opinion:'隔离合成首件报告'});await run();
     const final=(await detail()).tasks.filter((t:ExpenseRow)=>t.kind==='FINAL');
     expect(final).toHaveLength(4);
     expect(final.filter((f:ExpenseRow)=>!f.assignee_id)).toHaveLength(3);
     const worker='isolated-check';
+    const pending=async()=>db.query("SELECT id FROM notification_outbox WHERE payload->>'expenseId'=$1",[a.id]);
+    const named=final.find((t:ExpenseRow)=>t.assignee_id)!;
+    const stationAction=(t:ExpenseRow,action:string,data:ExpenseRow={})=>service.act(a.id,{action,taskId:t.id,expectedVersion:t.version,data},randomUUID(),operator);
+    if(station){
+      expect(await pending()).toHaveLength(0);
+      await expect(stationAction(named,'TEST_ELAPSE')).rejects.toMatchObject({status:409});
+      await stationAction(named,'TEST_ACK');
+      await expect(stationAction(named,'TEST_ACK')).rejects.toMatchObject({status:409});
+    }else await expect(stationAction(named,'TEST_ACK')).rejects.toMatchObject({status:403});
     const ids=(await db.query("SELECT id FROM notification_outbox WHERE payload->>'expenseId'=$1 AND payload->>'kind'='ASSIGNED' AND (payload->>'taskId')::uuid=ANY($2::uuid[])",[a.id,final.map((f:ExpenseRow)=>f.id)])).map((x:ExpenseRow)=>x.id);
     const claims=(await notices.claimForDispatcher(tenant,worker,100)).filter(c=>ids.includes(c.notificationId));
-    expect(claims.length).toBe(ids.length);expect(claims.length).toBeGreaterThan(0);
+    expect(claims.length).toBe(ids.length);if(!station)expect(claims.length).toBeGreaterThan(0);
     for(const claim of claims){
       expect(claim.recipients).toHaveLength(2);
       expect(claim.content).toMatch(/^【KDOS异常费用测试】本消息为测试阶段发送的消息。/);
@@ -1639,22 +1658,36 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     expect(delivered.action).toBe('APPEAL');
     expect(delivered.deadline.getTime()-delivered.delivered_at.getTime()).toBe(432000000);
     expect(await db.transaction(m=>service.advance(m,actor))).toBe(0);
-    await service.setTestClock(batch.id,new Date(delivered.deadline.getTime()+1000).toISOString(),batch.version,operator);
-    expect(await db.transaction(m=>service.advance(m,actor))).toBe(1);
+    if(station){
+      await stationAction(delivered,'TEST_ELAPSE');
+      expect((await service.testMode(operator)).batch.test_clock_at).toEqual(batch.test_clock_at);
+      expect((await detail()).tasks.find((t:ExpenseRow)=>t.id===named.id).action).toBeNull();
+    }else{
+      await service.setTestClock(batch.id,new Date(delivered.deadline.getTime()+1000).toISOString(),batch.version,operator);
+      expect(await db.transaction(m=>service.advance(m,actor))).toBe(1);
+    }
     const review=(await detail()).tasks.find((t:ExpenseRow)=>t.kind==='REVIEW');
     expect(review.payload).toMatchObject({company:'3500.00',assigned:'450.00',unassigned:'1050.00'});
     await act('APPROVE',{checked:true,limitsChecked:true,vacantChecked:true,opinion:'合成金额核验'});
+    if(station){
+      expect(await pending()).toHaveLength(0);
+      const done=(await detail()).tasks.find((t:ExpenseRow)=>t.kind==='REVIEW');
+      const report={autofill:true,required:true,citation:true};
+      await stationAction(done,'TEST_REPORT',report);
+      await expect(stationAction(done,'TEST_REPORT',report)).rejects.toMatchObject({status:409});
+      expect(await pending()).toHaveLength(1);
+    }
     const completed=await db.query("SELECT id FROM notification_outbox WHERE payload->>'expenseId'=$1 AND payload->>'kind'='COMPLETED'",[a.id]);
     expect(completed).toHaveLength(1);
     const merged=(await notices.claimForDispatcher(tenant,worker,100)).find(c=>c.notificationId===completed[0].id)!;
     expect(merged.recipients).toHaveLength(2);
     expect(merged.content).toMatch(/^【KDOS异常费用测试】本消息为测试阶段发送的消息。/);
-    expect(merged.content).toContain('整单归档合并通知');
+    expect(merged.content).toContain(station?'两轮判定理由引用补充材料通过':'整单归档合并通知');
     expect((await detail()).status).toBe('ARCHIVED');
-    expect(final.filter((f:ExpenseRow)=>f.assignee_id)).toHaveLength(1);expect(claims).toHaveLength(1);
+    expect(final.filter((f:ExpenseRow)=>f.assignee_id)).toHaveLength(1);expect(claims).toHaveLength(station?0:1);
     expect(Number(review.payload.unassigned)).toBeGreaterThan(0);
     expect(await db.query("SELECT id FROM abnormal_responsibility_facts WHERE document_id=$1 AND subject_type='PERSONNEL'",[a.id])).toHaveLength(1);
     expect(await db.query("SELECT id FROM abnormal_responsibility_documents WHERE id=$1 AND test_batch_id=$2",[a.id,batch.id])).toHaveLength(1);
-    }finally{delete process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED;delete process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS;}
+    }finally{delete process.env.KDOS_ABNORMAL_ACCEPTANCE_RECEIPT;delete process.env.KDOS_ABNORMAL_MATERIALS_ENABLED;delete process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED;delete process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS;}
   },30000);
 });
