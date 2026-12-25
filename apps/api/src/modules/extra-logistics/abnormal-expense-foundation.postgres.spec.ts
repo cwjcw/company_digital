@@ -1210,7 +1210,11 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     expect(await db.query('SELECT document_id FROM abnormal_responsibility_sources WHERE source_document_id=$1',[request])).toEqual([]);expect(await snapshot()).toEqual(before);
   });
 
-  it.each(['FIRST_REJECT','REJECT','UPSTREAM','ANALYSIS'])('V6.2 merges classifications and enforces appeal %s under retry',async mode=>{
+  it.each(['FIRST_REJECT','REJECT','UPSTREAM','ANALYSIS','MATERIALS'])('V6.2 merges classifications and enforces appeal %s under retry',async variant=>{
+    const withMaterials=variant==='MATERIALS',mode=withMaterials?'ANALYSIS':variant;
+    const beforeFlag=process.env.KDOS_ABNORMAL_MATERIALS_ENABLED;
+    if(withMaterials)process.env.KDOS_ABNORMAL_MATERIALS_ENABLED='true';
+    try{
     await db.transaction(async m=>{
       const runner={query:(sql:string,params?:unknown[])=>m.query(sql,params)} as QueryRunner;
 
@@ -1226,7 +1230,11 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     const service=new ClassifiedApplication(app,logistics,new ExtraLogisticsSalesQuery(),new NotificationService(db));
     const categories=await db.query("SELECT id,sub_category FROM abnormal_expense_categories WHERE tenant_id=$1 AND major_category_code='EXTRA_LOGISTICS' AND sub_category IN ('品质原因','交期原因') AND deleted_at IS NULL",[tenant]);
     expect(categories).toHaveLength(2);
-    const input={departmentId:secondary,receivingId:primary,occurrenceId:primary,discoveredOn:'2026-12-12',loss:'12000.00',quantity:0,reason:'合成测试',customer_code:'@NEW_CUSTOMER',order_number:'@VIRTUAL_ORDER',item_codes:['@VIRTUAL_ITEM'],categories:categories.map((c:ExpenseRow)=>({id:c.id,ratio:c.sub_category==='品质原因'?'80':'20'}))};
+    const input={...(withMaterials?{materials:{extra:[],values:{fee:'其他',basis:'实际',multi:'否',costRef:'合成账单第 3 行',conflict:'否',mreason:'合成工时记录按四比一分摊'}}}:{}),departmentId:secondary,receivingId:primary,occurrenceId:primary,discoveredOn:'2026-12-12',loss:'12000.00',quantity:0,reason:'合成测试',customer_code:'@NEW_CUSTOMER',order_number:'@VIRTUAL_ORDER',item_codes:['@VIRTUAL_ITEM'],categories:categories.map((c:ExpenseRow)=>({id:c.id,ratio:c.sub_category==='品质原因'?'80':'20'}))};
+    if(withMaterials){
+      await expect(service.submit({...input,materials:undefined},randomUUID(),actor)).rejects.toMatchObject({status:400});
+      await expect(service.submit({...input,materials:{extra:[],values:{loss:'0'}}},randomUUID(),actor)).rejects.toMatchObject({status:400});
+    }
     const key=randomUUID();
     const [a,b]=await Promise.all([service.submit(input,key,actor),service.submit(input,key,actor)]);
     expect(a.id).toBe(b.id);
@@ -1247,7 +1255,9 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     for(const [i,t] of decisions.entries()){
       const quality=t.payload.category==='品质原因';
       const [rule]=await db.query('SELECT id FROM abnormal_department_responsibility_rules WHERE tenant_id=$1 AND rule_code=$2',[tenant,quality?'QUALITY_PROCESS_01':'DELIVERY_03']);
-      const body={action:'DEPARTMENT',taskId:t.id,expectedVersion:t.version,data:{ruleId:rule.id,shares:quality?[{role:'PRODUCTION',unitId:primary,ratio:'100'}]:[{role:'PRODUCTION',unitId:primary,ratio:'80'},{role:'PMC',unitId:secondary,ratio:'20'}]}};
+      const details=quality?{qstep:'首检工序',qstd:'标准A',qobs:'孔位不符合图纸',qtotal:'10',qbad:'2',qinspect:'首次巡检记录',qrework:'否'}:
+        {tplan:'2026-12-10T09:00',tend:'2026-12-10T12:00',tcut:'2026-12-10T10:00',tlink:'延误造成等待费',talert:'否',tno:'未记录预警'};
+      const body={action:'DEPARTMENT',taskId:t.id,expectedVersion:t.version,data:{...(withMaterials?{materials:{extra:[],values:details}}:{}),ruleId:rule.id,shares:quality?[{role:'PRODUCTION',unitId:primary,ratio:'100'}]:[{role:'PRODUCTION',unitId:primary,ratio:'80'},{role:'PMC',unitId:secondary,ratio:'20'}]}};
       await expect(service.act(a.id,body,randomUUID(),{...actor,userId:randomUUID()})).rejects.toMatchObject({status:403});
       await service.act(a.id,body,randomUUID(),actor);
       if(i===0)expect(await tasks()).toHaveLength(2);
@@ -1260,20 +1270,37 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     await expect(service.act(a.id,{action:'PERSONAL',taskId:personal[0]!.id,expectedVersion:personal[0]!.version,
       data:{people:{DIRECT:[user]},confirmed:true}},randomUUID(),actor)).rejects.toMatchObject({status:400});
     for(const t of personal)await service.act(a.id,{action:'PERSONAL',taskId:t.id,expectedVersion:t.version,
-      data:{departmentFact:t.unit_id===primary?'合成生产首件检查遗漏':'合成生管未及时改约',people:{DIRECT:[user],...(peer&&t.unit_id===primary?{TEAM_LEAD:[peer]}:{})},confirmed:true}},randomUUID(),actor);
+      data:{...(withMaterials?{materials:{extra:[],values:{duty:'文件四第2条',defence:'已提交设备停机反证'}}}:{}),departmentFact:t.unit_id===primary?'合成生产首件检查遗漏':'合成生管未及时改约',people:{DIRECT:[user],...(peer&&t.unit_id===primary?{TEAM_LEAD:[peer]}:{})},confirmed:true}},randomUUID(),actor);
     expect((await tasks()).filter(t=>t.status==='AI_PENDING')).toHaveLength(2);
     const adminReader=aiReadActor(actor);
+    const requests:ExpenseRow[]=[];
     const ai=new ClassifiedAiJobs(db,new ClassifiedAiQuery(new ResponsibilityHistoryQuery(db),service),service,{
-      complete:async(_alias:string,_system:string,evidence:ExpenseRow)=>({content:{
+      complete:async(_alias:string,_system:string,evidence:ExpenseRow)=>{requests.push(evidence);return {content:{
         nature:'B',review:false,skill:'YES',special:'NONE',sop:'合成规则',basis:'合成操作偏差',facts:'合成事实',unknown:'无',history:'未知',skillReason:'合成培训',natureClause:'5',repeat:false,
         evidence:evidence.sources.map((s:ExpenseRow)=>s.id),
         findings:evidence.sources.map((s:ExpenseRow)=>({id:s.id,role:s.role,clause:s.rule.policy_clause,quote:s.localFact.slice(0,6),cause:'本岗偏差所致'})),
         posts:evidence.posts.map((post:ExpenseRow)=>({id:post.id,ratio:post.ratio,reason:'合成依据',fact:'本岗偏差',clause:'8',evidence:[evidence.sources[0].id]}))
-      }})
+      }}}
     } as never);
     await withScheduled(async()=>{
       for(let i=0;i<personal.length;i++)expect(await ai.process(tenant,async()=>adminReader)).toBe(true);
     });
+    if(withMaterials){
+      const detail=await view.detail(a.id,actor);
+      expect(detail.application.materials.values.fee).toBe('其他');
+      expect(detail.tasks.filter((t:ExpenseRow)=>t.kind==='PERSONAL').every((t:ExpenseRow)=>t.payload.materials.values.duty==='文件四第2条')).toBe(true);
+      expect(requests).toHaveLength(4);
+      expect(requests[0]).toEqual(requests[1]);expect(requests[2]).toEqual(requests[3]);
+      for(const request of requests){
+        expect(JSON.stringify(request.applicationMaterials)).toContain('合成账单第 3 行');
+        expect(JSON.stringify(request.departmentMaterials)).toContain('已提交设备停机反证');
+        for(const origin of request.sources){
+          const quality=origin.category==='品质原因';
+          expect(JSON.stringify(origin.materials)).toContain(quality?'孔位不符合图纸':'延误造成等待费');
+          expect(JSON.stringify(origin.materials)).not.toContain(quality?'延误造成等待费':'孔位不符合图纸');
+        }
+      }
+    }
     const results=(await tasks()).filter(t=>t.kind==='FINAL');
     expect((await tasks()).filter(t=>t.kind==='PERSONAL').map(t=>t.payload.analysis.error)).toEqual([undefined,undefined]);
     for(const t of (await tasks()).filter(t=>t.kind==='PERSONAL')){
@@ -1426,6 +1453,10 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
       await elapse();
       await service.lifecycle(a.id,{...command,action:'VOID',expectedVersion:updated.version},randomUUID(),actor);
       expect((await view.detail(a.id,actor)).status).toBe('VOID');
+    }
+    }finally{
+      if(beforeFlag===undefined)delete process.env.KDOS_ABNORMAL_MATERIALS_ENABLED;
+      else process.env.KDOS_ABNORMAL_MATERIALS_ENABLED=beforeFlag;
     }
   },30000);
 

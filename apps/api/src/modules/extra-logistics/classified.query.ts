@@ -84,7 +84,7 @@ export class ClassifiedQuery {
       const rules:Row[]=kind==='DEPARTMENT'?await m.query("SELECT id,conditions,accident_type,shares,split_mode FROM abnormal_department_responsibility_rules WHERE tenant_id=$1 AND is_enabled AND deleted_at IS NULL ORDER BY rule_code",[tenant]):[];
       const users=kind==='PERSONAL'?await m.query(`SELECT id,display_name,username,employee_no,department_paths FROM users WHERE tenant_id=$1 AND enabled ORDER BY display_name`,[tenant]):[];
       const posts=kind==='PERSONAL'?await m.query("SELECT role_code,general_ratio,serious_ratio,major_ratio,catastrophic_ratio FROM abnormal_personnel_responsibility_rules WHERE tenant_id=$1 AND is_enabled AND deleted_at IS NULL",[tenant]):[];
-      return {units,own,approvers:Object.fromEntries(approvals.map(a=>[a.id,a.display_name])),initiator:person.display_name,bindings:Object.fromEntries(bindings.map(b=>[b.role_code,b.department_id])),categories,
+      return {structuredMaterials:process.env.KDOS_ABNORMAL_MATERIALS_ENABLED==='true',units,own,approvers:Object.fromEntries(approvals.map(a=>[a.id,a.display_name])),initiator:person.display_name,bindings:Object.fromEntries(bindings.map(b=>[b.role_code,b.department_id])),categories,
         rules:rules.map(rule=>({...rule,defaults:references(rule)})),users,posts};
     });
   }
@@ -134,7 +134,10 @@ export async function classifiedDetail(basics:ClassifiedApplication['basics'],id
           t.status==='MAPPING'?'MAP':t.status==='FAILED'?'RETRY':t.status!=='PENDING'?null:
           t.kind==='APPEAL'?'DECIDE':t.kind==='REVIEW'?'APPROVE':t.kind;
         const payload={...t.payload};
-        if(!full&&!owned)delete payload.approver;
+        if(!full&&!owned){
+          delete payload.approver;
+          if(t.kind==='DEPARTMENT'&&!shares.some(s=>s.department_id===t.id&&mine.some(p=>p.kind==='PERSONAL'&&p.id===s.personal_id)))delete payload.materials;
+        }
         if(t.kind==='APPEAL'&&!full&&!owned)delete payload.amendment;
         let humanReview,appealCheck;
         if(action==='DECIDE'){
@@ -158,7 +161,7 @@ export async function classifiedDetail(basics:ClassifiedApplication['basics'],id
             }))};
         }
         if(t.kind==='PERSONAL'&&!full&&!owned){
-          delete payload.sopFiles;delete payload.supplement;delete payload.departmentFact;
+          delete payload.sopFiles;delete payload.materials;delete payload.supplement;delete payload.departmentFact;
           delete payload.members;delete payload.posts;delete payload.analysis;delete payload.humanDecision;
         }
         const requiresDepartmentFact=t.kind==='PERSONAL'&&tasks.some(other=>other.kind==='PERSONAL'&&other.unit_id!==t.unit_id);

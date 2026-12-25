@@ -30,6 +30,26 @@ function sample(){
   return {task,evidence,answer,severe,run};
 }
 describe('classified expense Flash review',()=>{
+  it('blocks unresolved material, then sends the same supplement and scoped facts to both independent passes',async()=>{
+    const {answer,run,evidence}=sample();
+    evidence.applicationMaterials={entries:[{key:'multi',value:'是'}]};
+    evidence.sources[0].materials={entries:[{key:'tlink',value:'晚于约定交付时间'}],unresolved:true};
+    evidence.departmentMaterials={entries:[{key:'defence',value:'已向承运人预警'}]};
+    const blocked=await run([]);
+    expect(blocked.state).toBe('MANUAL');
+    expect(blocked.sent).toHaveLength(0);
+    evidence.supplement='已调取预警和签收记录';
+    evidence.additionalMaterials={entries:[{key:'verified',value:'已补齐'},{key:'verifyRef',value:'签收回执第 2 行'}]};
+    const done=await run([answer,answer]);
+    expect(done.state).toBe('DONE');
+    expect(done.sent).toHaveLength(2);
+    expect(done.sent[0]!.input).toMatchObject(evidence);
+    expect(done.sent[1]!.input).toEqual(done.sent[0]!.input);
+    expect(done.sent.every(s=>s.system.includes('additionalMaterials'))).toBe(true);
+    expect(done.output.assessment.reasons).toEqual(expect.arrayContaining(['多笔费用核对','人工补证']));
+    evidence.sources[0].materials.compliance=true;
+    expect((await run([])).state).toBe('MANUAL');
+  });
   it('uses one pass for routine work and calculates the current department amount on the server',async()=>{
     const {answer,run}=sample();
     const r=await run([answer]);

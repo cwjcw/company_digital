@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import type { EntityManager as Manager } from 'typeorm';
-import { expenseCenters,expenseChildNumber,expenseLevel,fixed,scaled,splitMoney,sumMoney,virtualExpense,sopChoices,requiresGeneralManager } from '@kdos/contracts';
+import { validateMaterials,expenseCenters,expenseChildNumber,expenseLevel,fixed,scaled,splitMoney,sumMoney,virtualExpense,sopChoices,requiresGeneralManager } from '@kdos/contracts';
 import { AbnormalExpenseBasicsApplication } from './abnormal-expense-basics.application';
 import { expenseDate,expenseText,expenseUuid } from './abnormal-expense-basics.domain';
 import { expenseAdmin, type ExpenseActor as Actor, type ExpenseRow as Row } from './abnormal-expense.policy';
@@ -151,7 +151,7 @@ export class ClassifiedApplication {
   submit(body:Row,key:unknown,actor:Actor,revision?:{id:string;version:number}){
     logisticsAssert(actor,'create');
     if(revision&&!Number.isSafeInteger(revision.version))throw new BadRequestException('缺少原申请版本');
-    only(body,['departmentId','receivingId','occurrenceId','discoveredOn','loss','quantity','reason','customer_code','order_number','item_codes','sales_delivery_id','shop_name','product_files','evidence_files','categories']);
+    only(body,['departmentId','receivingId','occurrenceId','discoveredOn','loss','quantity','reason','customer_code','order_number','item_codes','sales_delivery_id','shop_name','product_files','evidence_files','categories','materials']);
     logisticsWriteFields(actor,{initiator_department_id:body.departmentId,receiving_department_id:body.receivingId,actual_amount:body.loss,
       description:body.reason,customer_code:body.customer_code,order_number:body.order_number,item_codes:body.item_codes,quantity:body.quantity,subcategory_id:body.categories,
       ...Object.fromEntries(['sales_delivery_id','shop_name','product_files','evidence_files'].filter(k=>body[k]!=null).map(k=>[k,body[k]]))},true);
@@ -197,12 +197,14 @@ export class ClassifiedApplication {
         loss,severity,quantity,reason:expenseText(body.reason,'异常发生原因',4000,true),customer_code:customer,order_number:order,item_codes:items,
         shop_name:expenseText(body.shop_name,'店铺名称',200),sales_delivery_id:delivery?.id,documentNo:delivery?.documentNo,shipping_on:delivery?.shippingOn??null,
         categories:categories.map(c=>({...c,ratio:parts.find((p:Row)=>p.id===c.id)!.ratio,amount:amounts[c.id]}))};
+      let useMaterials=!revision&&process.env.KDOS_ABNORMAL_MATERIALS_ENABLED==='true';
       let root!:Row;
       if(revision){
         const [before]=await m.query("SELECT * FROM classified_expenses WHERE tenant_id=$1 AND id=$2 AND initiator_id=$3 AND status='RETURNED' AND version=$4 FOR UPDATE",
           [tenant,expenseUuid(revision.id),actor.userId,revision.version]);
         if(before?.test_batch_id&&actor.abnormalExpenseTestMode!==true)throw new ForbiddenException('测试单仅限测试操作员修订');
         if(!before)throw new ConflictException('仅原申请人可按最新退回版本重新提交');
+        useMaterials=before.application.materials?.version===1;
         application.initiatedOn=before.application.initiatedOn;
         application.initiator=before.application.initiator;
         [root]=await m.query(`WITH changed AS (UPDATE classified_expenses SET revision=revision+1,status='ACTIVE',version=version+1,
@@ -220,6 +222,15 @@ export class ClassifiedApplication {
       const number=root.document_no;
       application.product_files=await this.files(m,body.product_files??[],'PRODUCT',actor,root.id);
       application.evidence_files=await this.files(m,body.evidence_files??[],'EVIDENCE',actor,root.id);
+      if(useMaterials){
+        const materials=checked(()=>validateMaterials({stage:'application',amount:loss,categories:categories.map(c=>c.sub_category),hasFile:application.evidence_files.length>0},body.materials));
+        if(revision){
+          const [previous]=await m.query('SELECT application FROM classified_expenses WHERE tenant_id=$1 AND id=$2',[tenant,root.id]);
+          const oldLines=previous.application.materials?.values?.mlines??[];
+          if(oldLines.length>(materials.values.mlines?.length??0))throw new BadRequestException('修订不能删除已保存的分项凭证');
+        }
+        application.materials=materials;
+      }else if(body.materials!==undefined)throw new BadRequestException('该版本未启用补充材料');
       await m.query('UPDATE classified_expenses SET application=$3::jsonb WHERE tenant_id=$1 AND id=$2',[tenant,root.id,JSON.stringify(application)]);
       for(const [i,c] of application.categories.entries()){
         const role=expenseCenters[c.sub_category]!,binding=await configured(m,tenant,role),approver=await resolveDepartmentApprover(m,tenant,binding?.department_id);
@@ -368,12 +379,17 @@ export class ClassifiedApplication {
         await this.finishSourceReview(m,actor,root,task.id,data.confirmed);
         return {id};
       }
+      const structured=root.application?.materials?.version===1;
+      const materialKeys=structured?['materials']:[];
       if(task.kind==='PERSONAL'&&task.status==='MANUAL'&&body.action==='REASSESS'){
-        only(data,['opinion','confirmed','sopFiles']);
+        only(data,['opinion','confirmed','sopFiles',...materialKeys]);
         if(task.payload.humanDecision||data.confirmed!==true)throw new ConflictException('当前判定不可重新交给 AI');
         const opinion=expenseText(data.opinion,'补充依据',4000,true);
         const files=await this.files(m,data.sopFiles??[],'SOP',actor,id);
-        await this.change(m,actor,task,'AI_PENDING',{supplement:{opinion,by:actor.userId,at:new Date()},sopFiles:files});
+        const materials=structured?checked(()=>validateMaterials({stage:'more',hasFile:files.length>0},data.materials)):undefined;
+        const retained=structured?[...new Map([...(task.payload.sopFiles??[]),...files].map(f=>[f.id,f])).values()]:files;
+        if(retained.length>50)throw new BadRequestException('补充附件不能超过 50 个');
+        await this.change(m,actor,task,'AI_PENDING',{supplement:{opinion,by:actor.userId,at:new Date(),materials},sopFiles:retained});
         return {id};
       }
       if(task.status==='FAILED'&&task.kind==='PERSONAL'&&!task.payload.humanDecision&&body.action==='RETRY'){
@@ -383,19 +399,23 @@ export class ClassifiedApplication {
       }
       if(task.status!=='PENDING'&&!(task.status==='MAPPING'&&body.action==='MAP'))throw new ConflictException('当前阶段不可修改');
       if(task.kind==='DEPARTMENT'&&body.action==='DEPARTMENT'){
-        only(data,['ruleId','sopStatus','sop','sopFiles','supplier','shares']);
+        only(data,['ruleId','sopStatus','sop','sopFiles','supplier','shares',...materialKeys]);
         const [rule]=await m.query('SELECT id,rule_code,accident_type,conditions,policy_version,policy_clause,version,split_mode,shares FROM abnormal_department_responsibility_rules WHERE tenant_id=$1 AND id=$2 AND is_enabled AND deleted_at IS NULL FOR SHARE',[tenant,expenseUuid(data.ruleId)]);
         if(!rule)throw new ConflictException('未找到有效规则，请申请人工裁定');
         if(data.sopStatus&&!sopChoices.includes(data.sopStatus))throw new BadRequestException('SOP选项无效');
         const sop=expenseText(data.sop,'制度说明'),supplier=expenseText(data.supplier,'供应商',200),sopFiles=await this.files(m,data.sopFiles??[],'SOP',actor,id);
         if(sopChoices.slice(0,2).includes(data.sopStatus)&&!sop&&!sopFiles.length)throw new BadRequestException('请填写制度说明或上传制度附件');
+        const materials=structured?checked(()=>validateMaterials({stage:'department',category:task.payload.category,
+          categories:root.application.categories.map((c:Row)=>c.sub_category),fee:root.application.materials.values.fee,
+          singleCharge:root.application.materials.values.multi==='否',loss:root.application.loss,
+          amount:task.amount,condition:rule.accident_type+' '+rule.conditions,supplier:supplier??undefined},data.materials)):undefined;
         const shares=departmentAmounts(task.amount,rule,data.shares);
         for(const s of shares){
           await this.validUnit(m,s.unitId);
           await m.query(`INSERT INTO classified_shares(tenant_id,root_id,department_id,role,unit_id,reference,ratio,amount,adjustment,created_by,updated_by)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::uuid,$10::text)`,[tenant,id,task.id,s.role,s.unitId,s.reference,s.ratio,s.amount,s.adjustment,actor.userId]);
         }
-        await this.change(m,actor,task,shares.some(s=>!s.unitId)?'MAPPING':'DONE',{rule,sopStatus:data.sopStatus,sop,sopFiles,supplier,submittedShares:shares});
+        await this.change(m,actor,task,shares.some(s=>!s.unitId)?'MAPPING':'DONE',{rule,sopStatus:data.sopStatus,sop,sopFiles,supplier,materials,submittedShares:shares});
         await this.personal(m,actor,root);
       }else if(task.kind==='DEPARTMENT'&&task.status==='MAPPING'&&body.action==='MAP'){
         const pending:Row[]=await m.query('SELECT * FROM classified_shares WHERE tenant_id=$1 AND department_id=$2 AND unit_id IS NULL',[tenant,task.id]);
@@ -406,7 +426,7 @@ export class ClassifiedApplication {
         }
         await this.change(m,actor,task,'DONE',{mapping:data});await this.personal(m,actor,root);
       }else if(task.kind==='PERSONAL'&&body.action==='PERSONAL'){
-        only(data,['people','confirmed','departmentFact']);
+        only(data,['people','confirmed','departmentFact',...materialKeys]);
         const departmentFact=expenseText(data.departmentFact,'本部门职责与事实',2000);
         if(departmentFact&&departmentFact.length<4)throw new BadRequestException('请具体说明本部门职责和偏差');
         if(!departmentFact&&(await m.query("SELECT 1 FROM classified_tasks WHERE tenant_id=$1 AND root_id=$2 AND revision=$3 AND kind='PERSONAL' AND unit_id<>$4 LIMIT 1",[tenant,id,root.revision,task.unit_id])).length)
@@ -415,7 +435,8 @@ export class ClassifiedApplication {
         const posts=positions(root.loss,rules,data.people,data.confirmed===true),ids=posts.flatMap(p=>p.users);
         const members=await m.query('SELECT id,display_name,position FROM users WHERE tenant_id=$1 AND enabled AND id=ANY($2::uuid[]) FOR SHARE',[tenant,ids]);
         if(members.length!==ids.length)throw new BadRequestException('存在已停用或非本租户人员');
-        await this.change(m,actor,task,'AI_PENDING',{posts,members,departmentFact});
+        const materials=structured?checked(()=>validateMaterials({stage:'personal',named:ids.length>0,fact:departmentFact??undefined},data.materials)):undefined;
+        await this.change(m,actor,task,'AI_PENDING',{posts,members,departmentFact,materials});
       }else if(task.kind==='APPEAL'&&body.action==='DECIDE'){
         await this.decideAppeal(m,actor,root,task,data);
       }else if(task.kind==='REVIEW'&&body.action==='APPROVE'){

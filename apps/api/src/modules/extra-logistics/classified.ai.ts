@@ -1,3 +1,4 @@
+import { materialFields, type MaterialSnapshot } from '@kdos/contracts';
 import { expenseProductionEvidence } from '../master-plan-system/expense-production.query';
 import { systemJobIdentity } from '../../common/system-job-identity';
 import { Injectable } from '@nestjs/common';
@@ -16,6 +17,24 @@ function redact(raw:string,names:string[]){
   let value=raw.replace(/(?:postgres(?:ql)?|mssql|mysql):\/\/[^\s]+|(?:password|api[_ -]?key|authorization|密码|密钥)\s*[:=：]\s*[^\n]+/gi,'[已隐去]').replace(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi,'[标识]').replace(/\b\d{7,18}\b|[\w.+-]+@[\w.-]+|sk-[\w-]{10,}/gi,'[已隐去]');
   for(const [i,name] of names.entries())if(name)value=value.replaceAll(name,'成员'+(i+1));
   return value;
+}
+// Project the stored version, never the submitted JSON, paths, account IDs or hidden keys.
+export function materialEvidence(snapshot:MaterialSnapshot|undefined,clean:(v:unknown)=>string|null){
+  if(!snapshot)return undefined;
+  if(snapshot.version!==1)throw new AiCallError('AI_EVIDENCE_UNAVAILABLE');
+  const values=snapshot.values;
+  const safe=(value:string)=>clean(value.replace(/(?:https?:\/\/|file:|[a-z]:[\\/]|\\\\|\/(?:data|home|mnt|opt)\/)\S+/gi,'[凭证路径]')
+    .replace(/[\w.+-]+@[\w.-]+|(?:\+?86[- ]?)?1[3-9]\d{9}|\d{17}[\dXx]/g,'[隐去]'));
+  const entries=materialFields.flatMap(f=>{
+    const value=values[f.id];
+    if(value==null)return [];
+    if(f.id==='due')return []; // administrative follow-up date, not the event time
+    const text=Array.isArray(value)?value.map(([item,,amount],i)=>[safe(item!), '凭证行'+(i+1),amount]):
+      f.options||['datetime','date','money','integer','count'].includes(f.type)?value:safe(value);
+    return [{key:f.id,label:f.label,value:text}];
+  });
+  return {version:snapshot.version,entries,unresolved:values.conflict==='是'||values.verified==='仍需核实'||
+    materialFields.some(f=>f.options&&values[f.id]==='待核'),compliance:values.xflag==='是'};
 }
 @Injectable()
 export class ClassifiedAiQuery {
@@ -52,11 +71,15 @@ export class ClassifiedAiQuery {
     const multi=departmentCount>1;
     const facts=clean(p.departmentFact);
     const supplement=clean(p.supplement?.opinion);
-    const evidence={departmentCount,department:clean(p.unit),testCase:!!root.test_batch_id,casebook,
+    const structured=a.materials?.version===1;
+    if(structured&&(!p.materials||sources.some(s=>!s.payload.materials)))throw new AiCallError('AI_EVIDENCE_UNAVAILABLE');
+    const evidence={...(structured?{applicationMaterials:materialEvidence(a.materials,clean),departmentMaterials:materialEvidence(p.materials,clean),
+      additionalMaterials:materialEvidence(p.supplement?.materials,clean)}:{}),departmentCount,department:clean(p.unit),testCase:!!root.test_batch_id,casebook,
       contextOnly:'整单原因及附件用于背景核对，只能以本部门来源和经确认的本部门事实界定职责。',
       supplement,loss:root.loss,severity:a.severity,reason:clean(a.reason),quantity:a.quantity,discoveredOn:a.discoveredOn,occurrence:clean(a.occurrence),
       categories:a.categories.map((c:Row)=>({category:c.sub_category,ratio:c.ratio,amount:c.amount})),amount:task.amount,
-      sources:sources.map((s,i)=>({id:'SOURCE_'+i,role:s.role,category:s.payload.category,rule:{policy_clause:s.payload.rule.policy_clause,version:s.payload.rule.version,
+      sources:sources.map((s,i)=>({id:'SOURCE_'+i,role:s.role,category:s.payload.category,
+        ...(structured?{materials:materialEvidence(s.payload.materials,clean)}:{}),rule:{policy_clause:s.payload.rule.policy_clause,version:s.payload.rule.version,
           conditions:clean(s.payload.rule.conditions),accident_type:s.payload.rule.accident_type,policy_version:s.payload.rule.policy_version},
         localFact:[facts,supplement,...(multi?[]:[clean(s.payload.sop),clean(a.reason)])].filter(Boolean).join('\n'),
         hasSopFiles:!!s.payload.sopFiles?.length,reference:s.reference,adjustment:clean(s.adjustment),

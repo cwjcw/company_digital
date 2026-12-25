@@ -1388,3 +1388,4 @@ export function isTableResourceModuleAdmin(resource:string,moduleCodes:readonly 
 
 export { retiredAbnormalCostResources,isRetiredAbnormalCostResource } from './abnormal-cost';
 export * from './classified-expense';
+export * from './expense-materials';
