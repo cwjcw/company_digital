@@ -8,9 +8,13 @@ const record = (overrides: Partial<ProjectionRecord> = {}): ProjectionRecord => 
   recordType: "ORDER_LINE", sourceOrderId: "44444444-4444-4444-8444-444444444444", orderNumber: "S-2609040", ...overrides
 });
 
-function runSalesOrderProjection(records: ProjectionRecord[], replies: unknown[] = []) {
+const orderSource = {
+  source_key: "e10-main", source_system: "E10", source_database: "E10_6.0.0.1.NEW.CHS", source_account_name: "ORDER"
+};
+
+function runSalesOrderProjection(records: ProjectionRecord[], replies: unknown[] = [], sources: unknown[] = [orderSource]) {
   const statements: string[] = [];
-  const query = jest.fn(async (sql: string) => { statements.push(String(sql)); return replies.length ? replies.shift() : []; });
+  const query = jest.fn(async (sql: string) => { statements.push(String(sql)); if (sql.includes("FROM erp_sync_sources")) return sources; return replies.length ? replies.shift() : []; });
   const repository = new FormalProjectionRepository({} as never);
   const run = (repository as any).applySalesOrders({ query } as never, records, actor) as Promise<unknown>;
   return { run, statements };
@@ -19,6 +23,35 @@ function runSalesOrderProjection(records: ProjectionRecord[], replies: unknown[]
 const statementStartingWith = (statements: string[], prefix: string) => statements.find((sql) => sql.trim().startsWith(prefix)) ?? "";
 
 describe("FormalProjectionRepository sales-orders-v1 identity alignment", () => {
+  it("uses one verified order source snapshot for all writes even when delivery shares its database", async () => {
+    const {run, statements} = runSalesOrderProjection([record(), record()], [], [
+      {...orderSource, source_key:"sales-delivery-e10-main", source_account_name:"DELIVERY"}, orderSource
+    ]);
+    await run;
+    expect(statements.filter(sql => sql.includes("erp_sync_sources"))).toHaveLength(1);
+    expect(statements.find(sql => sql.includes("erp_sync_sources"))).toContain("tenant_id=$1 AND source_key=ANY($2::text[]) AND status='ACTIVE'");
+    for (const prefix of ["WITH headers AS (","WITH affected_lines AS ("]) {
+      const sql = statementStartingWith(statements, prefix);
+      expect(sql).toContain("jsonb_to_recordset($4::jsonb)");
+      expect(sql).toContain("source.source_system=");
+      expect(sql).not.toContain("erp_sync_sources");
+    }
+  });
+
+  it.each([
+    {sources: []}, {sources:[orderSource,orderSource]}, {sources:[{...orderSource,source_account_name:" "}]},
+    {sources:[{...orderSource,source_database:"other"}]}, {sources:[{...orderSource,source_system:"T+"}]},
+    {sources:[{...orderSource,source_key:"sales-delivery-e10-main"}]}
+  ])("rejects missing, ambiguous and misconfigured sources before writes %#", async ({sources}) => {
+    const {run,statements}=runSalesOrderProjection([record()],[],sources);
+    await expect(run).rejects.toThrow("销售订单来源");
+    expect(statements.some(sql=>sql.includes("INSERT INTO"))).toBe(false);
+  });
+
+  it("rejects a cross-system event instead of resolving by database alone", async () => {
+    await expect(runSalesOrderProjection([record({sourceSystem:"T+"})]).run).rejects.toThrow("事件来源");
+  });
+
   it("groups order_items by the on-conflict identity so merged ERP lines cannot target one row twice", async () => {
     const { run, statements } = runSalesOrderProjection([record()]);
     await run;

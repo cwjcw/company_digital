@@ -4,6 +4,13 @@ import { DataSource, EntityManager } from "typeorm";
 import type { ProjectionRecord, SyncActor } from "./order-sync.types";
 
 const tenant = () => process.env.KDOS_DEFAULT_TENANT_CODE ?? "KAINAN";
+// Sales order keys are independent from the sales-delivery-* subscriptions on these databases.
+const orderAccounts = [
+  {source_key:"e10-main", source_system:"E10", source_database:"E10_6.0.0.1.NEW.CHS"},
+  {source_key:"tplus-kainan", source_system:"T+", source_database:"UFTData741219_000012"},
+  {source_key:"tplus-kejia", source_system:"T+", source_database:"UFTData418971_000003"}
+] as const;
+type OrderAccount = {source_key:string; source_system:string; source_database:string; source_account_name:string};
 const originalConsumers = ["sales-orders-v1", "finished-goods-inbound-v1", "finished-goods-outbound-v1"];
 const deliveryConsumers = ["sales-deliveries-e10-main-v1","sales-deliveries-tplus-kainan-v1","sales-deliveries-tplus-kejia-v1"];
 const supportedConsumers = new Set([...originalConsumers,...deliveryConsumers]);
@@ -87,7 +94,7 @@ export class FormalProjectionRepository {
       FROM erp_staging_raw_records r
       WHERE r.tenant_id=$2 AND r.record_type='ORDER_LINE' AND r.order_number IS NOT NULL AND r.item_code IS NOT NULL
         AND EXISTS (SELECT 1 FROM affected a
-          WHERE a.source_database=r.source_database AND (a.source_order_id=r.source_order_id OR (a.source_order_id IS NULL AND a.order_number=r.order_number)))
+          WHERE a.source_system=r.source_system AND a.source_database=r.source_database AND (a.source_order_id=r.source_order_id OR (a.source_order_id IS NULL AND a.order_number=r.order_number)))
     ) SELECT source_system||'|'||source_database||'|'||source_id duplicate_key,count(*)::integer duplicate_count,
         string_agg(DISTINCT source_id,',') sample_source_ids
       FROM line_targets GROUP BY 1 HAVING count(*)>1 ORDER BY 2 DESC LIMIT 5`, [JSON.stringify(records), tenant()]);
@@ -97,9 +104,32 @@ export class FormalProjectionRepository {
     }
   }
 
+  // Resolve one snapshot per batch so headers and lines never see different account bindings.
+  private async orderSourceSnapshot(manager: EntityManager, records: ProjectionRecord[]): Promise<string> {
+    const required = new Set(records.map(row => {
+      const match = orderAccounts.find(a => a.source_system === row.sourceSystem && a.source_database === row.sourceDatabase);
+      if (!match) throw new Error("销售订单事件来源不在已登记的账套范围内");
+      return match;
+    }));
+    const rows: OrderAccount[] = await manager.query(`SELECT source_key,source_system,source_database,source_account_name
+      FROM erp_sync_sources WHERE tenant_id=$1 AND source_key=ANY($2::text[]) AND status='ACTIVE'`,
+      [tenant(), Array.from(required, a => a.source_key)]);
+    const snapshot = Array.from(required, expected => {
+      const matches = rows.filter(row => row.source_key === expected.source_key);
+      const source = matches[0];
+      if (matches.length !== 1 || source.source_system !== expected.source_system ||
+          source.source_database !== expected.source_database || !source.source_account_name?.trim()) {
+        throw new Error("销售订单来源缺失、重复或与账套不符，已阻止写入");
+      }
+      return source;
+    });
+    return JSON.stringify(snapshot);
+  }
+
   private async applySalesOrders(manager: EntityManager, records: ProjectionRecord[], actor: SyncActor) {
     await this.affectedOrders(manager, records);
     await this.assertNoDuplicateLineTargets(manager, records);
+    const sources = await this.orderSourceSnapshot(manager, records);
     /* 去重/聚合身份必须与 ON CONFLICT 目标键一致：
        orders 的业务身份是 (source_database, order_number)，因此表头在一批内只能保留该身份下最新的一条，
        不得再按 source_order_id 去重；同一订单号下多个 ERP 订单 ID 的明细仍逐行写入 sales_orders。 */
@@ -110,7 +140,7 @@ export class FormalProjectionRepository {
       FROM erp_staging_raw_records r
       WHERE r.tenant_id=$1 AND r.record_type='ORDER_HEADER'
         AND EXISTS (SELECT 1 FROM projection_affected_orders a
-          WHERE a.source_database=r.source_database AND (a.source_order_id=r.source_order_id OR (a.source_order_id IS NULL AND a.order_number=r.order_number)))
+          WHERE a.source_system=r.source_system AND a.source_database=r.source_database AND (a.source_order_id=r.source_order_id OR (a.source_order_id IS NULL AND a.order_number=r.order_number)))
       ORDER BY r.source_database,r.order_number,r.modified_at DESC NULLS LAST,r.id DESC
     ), line_summary AS (
       SELECT r.source_database,r.order_number,sum(COALESCE(r.quantity,0)) total_quantity,
@@ -118,7 +148,7 @@ export class FormalProjectionRepository {
       FROM erp_staging_raw_records r
       WHERE r.tenant_id=$1 AND r.record_type='ORDER_LINE'
         AND EXISTS (SELECT 1 FROM projection_affected_orders a
-          WHERE a.source_database=r.source_database AND (a.source_order_id=r.source_order_id OR (a.source_order_id IS NULL AND a.order_number=r.order_number)))
+          WHERE a.source_system=r.source_system AND a.source_database=r.source_database AND (a.source_order_id=r.source_order_id OR (a.source_order_id IS NULL AND a.order_number=r.order_number)))
       GROUP BY r.source_database,r.order_number
     ), source_rows AS (
       SELECT h.*,COALESCE(lines.total_quantity,0) total_quantity,COALESCE(lines.due_date,h.delivery_date) due_date,
@@ -126,7 +156,8 @@ export class FormalProjectionRepository {
         CASE h.source_database WHEN 'UFTData741219_000012' THEN '事业三部' WHEN 'UFTData418971_000003' THEN '事业四部'
           ELSE source.source_account_name END division
       FROM headers h LEFT JOIN line_summary lines ON lines.source_database=h.source_database AND lines.order_number=h.order_number
-      LEFT JOIN erp_sync_sources source ON source.tenant_id=$1 AND source.source_database=h.source_database
+      JOIN jsonb_to_recordset($4::jsonb) AS source(source_system text,source_database text,source_account_name text)
+        ON source.source_system=h.source_system AND source.source_database=h.source_database
       WHERE h.order_number IS NOT NULL
     ), upserted AS (
       INSERT INTO orders(order_number,order_date,customer_due_date,review_due_date,customer,order_type,source_system,source_database,
@@ -140,7 +171,7 @@ export class FormalProjectionRepository {
         source_system=EXCLUDED.source_system,source_account_name=EXCLUDED.source_account_name,source_total_quantity=EXCLUDED.source_total_quantity,
         source_active=EXCLUDED.source_active,division=COALESCE(orders.division,EXCLUDED.division),version=orders.version+1,updated_at=now(),updated_by=$3
       RETURNING id
-    ) SELECT count(*)::integer count FROM upserted`, [tenant(),actor.userId,actor.displayName]);
+    ) SELECT count(*)::integer count FROM upserted`, [tenant(),actor.userId,actor.displayName,sources]);
 
     await manager.query(`INSERT INTO plan_periods(year,month,status,created_by,updated_by)
       SELECT DISTINCT EXTRACT(year FROM COALESCE(r.delivery_date,r.business_date))::smallint,
@@ -148,7 +179,7 @@ export class FormalProjectionRepository {
       FROM erp_staging_raw_records r
       WHERE r.tenant_id=$1 AND r.record_type='ORDER_LINE' AND r.item_code IS NOT NULL AND COALESCE(r.delivery_date,r.business_date) IS NOT NULL
         AND EXISTS (SELECT 1 FROM projection_affected_orders a
-          WHERE a.source_database=r.source_database AND (a.source_order_id=r.source_order_id OR (a.source_order_id IS NULL AND a.order_number=r.order_number)))
+          WHERE a.source_system=r.source_system AND a.source_database=r.source_database AND (a.source_order_id=r.source_order_id OR (a.source_order_id IS NULL AND a.order_number=r.order_number)))
       ON CONFLICT(year,month) DO UPDATE SET status='active',updated_at=now(),updated_by=$3`, [tenant(),actor.userId,actor.displayName]);
 
     const lineResult = await manager.query(`WITH affected_lines AS (
@@ -156,7 +187,7 @@ export class FormalProjectionRepository {
       FROM erp_staging_raw_records r
       WHERE r.tenant_id=$1 AND r.record_type='ORDER_LINE' AND r.order_number IS NOT NULL AND r.item_code IS NOT NULL
         AND EXISTS (SELECT 1 FROM projection_affected_orders a
-          WHERE a.source_database=r.source_database AND (a.source_order_id=r.source_order_id OR (a.source_order_id IS NULL AND a.order_number=r.order_number)))
+          WHERE a.source_system=r.source_system AND a.source_database=r.source_database AND (a.source_order_id=r.source_order_id OR (a.source_order_id IS NULL AND a.order_number=r.order_number)))
     ), upserted AS (
       INSERT INTO sales_orders(source_system,source_database,source_key,document_date,order_date,order_number,document_name,close_status,
         customer_code,ship_to_customer_code,invoice_customer_code,sequence_number,item_number,item_name,business_quantity,price_quantity,
@@ -167,7 +198,8 @@ export class FormalProjectionRepository {
         line.delivered_quantity,line.delivery_date,source.source_account_name,
         CASE line.source_database WHEN 'UFTData741219_000012' THEN '事业三部' WHEN 'UFTData418971_000003' THEN '事业四部' ELSE source.source_account_name END,
         line.delivery_date,line.quantity,$2::uuid,$3
-      FROM affected_lines line LEFT JOIN erp_sync_sources source ON source.tenant_id=$1 AND source.source_database=line.source_database
+      FROM affected_lines line JOIN jsonb_to_recordset($4::jsonb) AS source(source_system text,source_database text,source_account_name text)
+        ON source.source_system=line.source_system AND source.source_database=line.source_database
       ON CONFLICT(source_system,source_database,source_key) WHERE source_key IS NOT NULL DO UPDATE SET
         document_date=EXCLUDED.document_date,order_date=EXCLUDED.order_date,order_number=EXCLUDED.order_number,document_name=EXCLUDED.document_name,
         close_status=EXCLUDED.close_status,customer_code=EXCLUDED.customer_code,ship_to_customer_code=EXCLUDED.ship_to_customer_code,
@@ -176,7 +208,7 @@ export class FormalProjectionRepository {
         planned_delivery_date=EXCLUDED.planned_delivery_date,admin_unit_name=EXCLUDED.admin_unit_name,owner_division=EXCLUDED.owner_division,
         review_due_date=EXCLUDED.review_due_date,quantity=EXCLUDED.quantity,version=sales_orders.version+1,updated_at=now(),updated_by=$3
       RETURNING id
-    ) SELECT count(*)::integer count FROM upserted`, [tenant(),actor.userId,actor.displayName]);
+    ) SELECT count(*)::integer count FROM upserted`, [tenant(),actor.userId,actor.displayName,sources]);
 
     /* order_items 的业务身份是 (period_id, order_id, item_number)，即租户内一张订单的一个品项每月只有一条记录。
        同一订单号/品项/月份下的多条 ERP 订单行必须合并到这条记录：数量求和（与既有 13/11/8 行等历史组一致），
@@ -187,11 +219,11 @@ export class FormalProjectionRepository {
       FROM erp_staging_raw_records r
       WHERE r.tenant_id=$1 AND r.record_type='ORDER_LINE' AND r.item_code IS NOT NULL AND COALESCE(r.delivery_date,r.business_date) IS NOT NULL
         AND EXISTS (SELECT 1 FROM projection_affected_orders a
-          WHERE a.source_database=r.source_database AND (a.source_order_id=r.source_order_id OR (a.source_order_id IS NULL AND a.order_number=r.order_number)))
+          WHERE a.source_system=r.source_system AND a.source_database=r.source_database AND (a.source_order_id=r.source_order_id OR (a.source_order_id IS NULL AND a.order_number=r.order_number)))
     ), plans AS (
       SELECT source_system,source_database,source_order_line_id,sum(COALESCE(delivered_quantity,0)) delivered
       FROM erp_staging_raw_records WHERE tenant_id=$1 AND record_type='DELIVERY_PLAN'
-        AND (source_database,source_order_id) IN (SELECT source_database,source_order_id FROM lines)
+        AND (source_system,source_database,source_order_id) IN (SELECT source_system,source_database,source_order_id FROM lines)
       GROUP BY source_system,source_database,source_order_line_id
     ), summarized AS (
       SELECT line.source_database,line.order_number,line.item_code,line.period_date,

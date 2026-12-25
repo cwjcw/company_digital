@@ -1,4 +1,4 @@
-import { heldDemand, writableBase, writableDemand } from "./master-plan.historical-hold";
+import { heldDemand, writableBase, writableDemand, writableErpSource } from "./master-plan.historical-hold";
 import { monthlySyncPage } from "./master-plan.monthly-pages";
 import { KDOS_SYSTEM_TASK_USER_ID } from '../../common/system-job-identity';
 import { RdAllocationBomService } from '../rd/rd-allocation-bom.service';
@@ -747,7 +747,7 @@ export class MasterPlanSyncService {
             AND t.source_system IN (${snapshotSourceSystemSql()})
           ORDER BY t.created_at,t.id LIMIT 1
         ) snap ON true
-        WHERE ${erpAccountWhitelistSql("o")}
+        WHERE ${erpAccountWhitelistSql("o")} AND ${writableErpSource("o")}
           AND btrim(coalesce(o.order_number,''))<>'' AND btrim(coalesce(o.item_number,''))<>''
           AND NOT EXISTS (SELECT 1 FROM mps_erp_order_lines t WHERE t.tenant_id=$1 AND t.source_system=${ss("o")} AND t.source_database=${sd("o")} AND t.source_key=${sk("o")})
           AND NOT EXISTS (SELECT 1 FROM mps_order_line_source_aliases a WHERE a.tenant_id=$1 AND a.source_system=${ss("o")} AND a.source_database=${sd("o")} AND a.source_key=${sk("o")})
@@ -775,11 +775,12 @@ export class MasterPlanSyncService {
           SELECT DISTINCT ON (a.mps_order_line_id) a.mps_order_line_id,a.bound_at,${payload("o")}
           FROM sales_orders o
           JOIN mps_order_line_source_aliases a ON a.tenant_id=$1 AND a.source_system=${ss("o")} AND a.source_database=${sd("o")} AND a.source_key=${sk("o")}
-          WHERE ${erpAccountWhitelistSql("o")}
+          WHERE ${erpAccountWhitelistSql("o")} AND ${writableErpSource("o")}
           /* 同一初始化行可能绑定多条 ERP 明细：优先取「绑定之后确实变化过」的那条，再取最新修改时间。 */
           ORDER BY a.mps_order_line_id,(o.updated_at > a.bound_at) DESC,o.updated_at DESC NULLS LAST,o.id DESC
         ) p
         WHERE t.tenant_id=$1 AND t.id=p.mps_order_line_id AND p.source_system IS NOT NULL
+          AND ${writableDemand("t")}
           AND p.source_updated_at IS NOT NULL AND p.source_updated_at > p.bound_at
           AND ${distinctGuard("t", "p")}
         RETURNING t.id`, [tenantId, updatedBy]);
@@ -791,7 +792,7 @@ export class MasterPlanSyncService {
           order_quantity,tax_included_unit_price,tax_included_amount,order_status,source_active,source_updated_at,created_by,updated_by)
         SELECT $1,p.*,$2::uuid,$3 FROM (
           SELECT ${payload("o")} FROM sales_orders o
-          WHERE ${erpAccountWhitelistSql("o")}
+          WHERE ${erpAccountWhitelistSql("o")} AND ${writableErpSource("o")}
             AND btrim(coalesce(o.order_number,''))<>'' AND btrim(coalesce(o.item_number,''))<>''
             AND NOT EXISTS (SELECT 1 FROM mps_order_line_source_aliases a WHERE a.tenant_id=$1 AND a.source_system=${ss("o")} AND a.source_database=${sd("o")} AND a.source_key=${sk("o")})
             AND (
@@ -806,7 +807,7 @@ export class MasterPlanSyncService {
           order_quantity=excluded.order_quantity,tax_included_unit_price=excluded.tax_included_unit_price,tax_included_amount=excluded.tax_included_amount,
           order_status=excluded.order_status,source_active=excluded.source_active,source_updated_at=excluded.source_updated_at,
           updated_at=now(),updated_by=$3,version=mps_erp_order_lines.version+1
-        WHERE ${distinctGuard("mps_erp_order_lines", "excluded")}
+        WHERE ${writableDemand("mps_erp_order_lines")} AND ${distinctGuard("mps_erp_order_lines", "excluded")}
         RETURNING id,(xmax=0) AS inserted`, watermark ? [tenantId, userId, updatedBy, watermark] : [tenantId, userId, updatedBy]);
 
       /* 4) 计数：与准入谓词同源，供同步日志/验收报告使用（不做第二套判定逻辑）。 */
@@ -815,18 +816,21 @@ export class MasterPlanSyncService {
           SELECT ${ss("o")} AS source_system,${sd("o")} AS source_database,${sk("o")} AS source_key,o.order_number,o.item_number,o.order_date,o.close_status,o.updated_at
           FROM sales_orders o WHERE btrim(coalesce(o.order_number,''))<>'' AND btrim(coalesce(o.item_number,''))<>''
         ), classified AS (
-          SELECT s.*,${erpAccountWhitelistSql("s")} AS account_allowed,(${erpOrderDateAdmissionSql("s")}) AS order_date_allowed,
+          SELECT s.*,${erpAccountWhitelistSql("s")} AS account_allowed,
+            CASE WHEN ${erpAccountWhitelistSql("s")} THEN ${writableErpSource("s")} ELSE true END AS scope_allowed,
+            (${erpOrderDateAdmissionSql("s")}) AS order_date_allowed,
             (${erpOrderAdmissibleStatusSql("s")}) AS status_allowed,${watermark ? "s.updated_at > $2::timestamptz" : "true"} AS watermark_allowed,
             EXISTS (SELECT 1 FROM mps_erp_order_lines t WHERE t.tenant_id=$1 AND t.source_system=s.source_system AND t.source_database=s.source_database AND t.source_key=s.source_key) AS identity_known,
             EXISTS (SELECT 1 FROM mps_order_line_source_aliases a WHERE a.tenant_id=$1 AND a.source_system=s.source_system AND a.source_database=s.source_database AND a.source_key=s.source_key) AS alias_known
           FROM src s
         )
         SELECT count(*)::integer AS scanned,
-          count(*) FILTER (WHERE account_allowed AND (identity_known OR alias_known OR (order_date_allowed AND status_allowed AND watermark_allowed)))::integer AS eligible,
+          count(*) FILTER (WHERE account_allowed AND scope_allowed AND (identity_known OR alias_known OR (order_date_allowed AND status_allowed AND watermark_allowed)))::integer AS eligible,
+          count(*) FILTER (WHERE account_allowed AND NOT scope_allowed)::integer AS blocked_by_historical_hold,
           count(*) FILTER (WHERE NOT account_allowed)::integer AS blocked_by_source_database,
-          count(*) FILTER (WHERE account_allowed AND NOT identity_known AND NOT alias_known AND NOT order_date_allowed)::integer AS blocked_by_order_date,
-          count(*) FILTER (WHERE account_allowed AND NOT identity_known AND NOT alias_known AND order_date_allowed AND NOT status_allowed)::integer AS blocked_by_status,
-          count(*) FILTER (WHERE account_allowed AND NOT identity_known AND NOT alias_known AND order_date_allowed AND status_allowed AND NOT watermark_allowed)::integer AS blocked_by_watermark
+          count(*) FILTER (WHERE account_allowed AND scope_allowed AND NOT identity_known AND NOT alias_known AND NOT order_date_allowed)::integer AS blocked_by_order_date,
+          count(*) FILTER (WHERE account_allowed AND scope_allowed AND NOT identity_known AND NOT alias_known AND order_date_allowed AND NOT status_allowed)::integer AS blocked_by_status,
+          count(*) FILTER (WHERE account_allowed AND scope_allowed AND NOT identity_known AND NOT alias_known AND order_date_allowed AND status_allowed AND NOT watermark_allowed)::integer AS blocked_by_watermark
         FROM classified`, watermark ? [tenantId, watermark] : [tenantId]);
 
       /*
@@ -841,6 +845,7 @@ export class MasterPlanSyncService {
         scanned: Number(counts?.scanned ?? 0), eligible, inserted, updated,
         unchanged: Math.max(eligible - inserted - updated, 0),
         duplicate_suppressed: this.changedCount(bound), alias_bound: this.changedCount(bound),
+        ...(Number(counts?.blocked_by_historical_hold) > 0 ? { blocked_by_historical_hold: Number(counts.blocked_by_historical_hold) } : {}),
         blocked_by_source_database: Number(counts?.blocked_by_source_database ?? 0),
         blocked_by_order_date: Number(counts?.blocked_by_order_date ?? 0),
         blocked_by_status: Number(counts?.blocked_by_status ?? 0),
