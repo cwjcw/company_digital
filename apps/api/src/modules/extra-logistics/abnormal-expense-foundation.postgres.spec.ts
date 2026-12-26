@@ -1552,20 +1552,21 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     });
   });
 
-  it('V6.2 diagnostic - resolve a missing configuration after setup',async()=>{
+  it('V6.2 diagnostic - unconfigured functional leaders ignore explicit approver until leadership is restored',async()=>{
     const {primary,secondary}=logisticsSetup;
     const service=new ClassifiedApplication(app,logistics,new ExtraLogisticsSalesQuery(),new NotificationService(db));
     const view=new ClassifiedQuery(service);
     const [c]=await db.query("SELECT id FROM abnormal_expense_categories WHERE tenant_id=$1 AND sub_category='品质原因' AND is_enabled AND deleted_at IS NULL",[tenant]);
     await db.query("UPDATE users SET department_paths=$2::jsonb WHERE id=$1",[user,JSON.stringify([['合成公司','合成一级部门','合成二级部门']])]);
-    await db.query('UPDATE organization_units SET approval_user_id=NULL WHERE id=$1',[primary]);
+    await db.query("UPDATE organization_units SET leader_user_ids='[]'::jsonb WHERE id IN ($1,$2)",[primary,logisticsSetup.root]);
+    await db.query('UPDATE organization_units SET approval_user_id=$2 WHERE id=$1',[primary,user]);
     const a=await service.submit({departmentId:secondary,receivingId:primary,occurrenceId:primary,discoveredOn:'2026-12-12',loss:'5000.00',quantity:0,reason:'配置恢复验证',customer_code:'@NEW_CUSTOMER',order_number:'@VIRTUAL_ORDER',item_codes:['@VIRTUAL_ITEM'],categories:[{id:c.id,ratio:'100'}]},randomUUID(),actor);
     const t=(await view.detail(a.id,actor)).tasks[0];
     const missing={taskId:t.id,expectedVersion:t.version,action:'ASSIGN',data:{}};
     await expect(service.act(a.id,missing,randomUUID(),actor)).rejects.toMatchObject({status:409});
-    await db.query('UPDATE organization_units SET approval_user_id=$2 WHERE id=$1',[primary,user]);
+    await db.query('UPDATE organization_units SET leader_user_ids=$2::jsonb WHERE id=$1',[primary,JSON.stringify([user])]);
     expect(t.status).toBe('CONFIG');expect(t.action).toBe('ASSIGN');
-    expect(t.assignment).toMatchObject({unitId:primary,recipientId:null,departmental:true});
+    expect(t.assignment).toMatchObject({unitId:primary,recipientId:null,departmental:true,functional:true});
     const preview=async()=>{
       const {recipientId,unitId,roleVersion,departmentVersion}=(await view.detail(a.id,actor)).tasks[0].assignment;
       return {recipientId,unitId,roleVersion,departmentVersion};
@@ -1673,16 +1674,19 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
       expect(await pending()).toHaveLength(0);
       const done=(await detail()).tasks.find((t:ExpenseRow)=>t.kind==='REVIEW');
       const report={autofill:true,required:true,citation:true};
-      await stationAction(done,'TEST_REPORT',report);
-      await expect(stationAction(done,'TEST_REPORT',report)).rejects.toMatchObject({status:409});
-      expect(await pending()).toHaveLength(1);
+      expect((await detail()).application.silentRun).toBe(true);
+      await expect(stationAction(done,'TEST_REPORT',report)).rejects.toMatchObject({status:403});
+      expect(await pending()).toHaveLength(0);
+      expect(await db.query("SELECT id FROM notification_outbox WHERE payload->>'expenseId'=$1",[a.id])).toHaveLength(0);
     }
     const completed=await db.query("SELECT id FROM notification_outbox WHERE payload->>'expenseId'=$1 AND payload->>'kind'='COMPLETED'",[a.id]);
-    expect(completed).toHaveLength(1);
-    const merged=(await notices.claimForDispatcher(tenant,worker,100)).find(c=>c.notificationId===completed[0].id)!;
-    expect(merged.recipients).toHaveLength(2);
-    expect(merged.content).toMatch(/^【KDOS异常费用测试】本消息为测试阶段发送的消息。/);
-    expect(merged.content).toContain(station?'两轮判定理由引用补充材料通过':'整单归档合并通知');
+    expect(completed).toHaveLength(station?0:1);
+    if(!station){
+      const merged=(await notices.claimForDispatcher(tenant,worker,100)).find(c=>c.notificationId===completed[0].id)!;
+      expect(merged.recipients).toHaveLength(2);
+      expect(merged.content).toMatch(/^【KDOS异常费用测试】本消息为测试阶段发送的消息。/);
+      expect(merged.content).toContain('整单归档合并通知');
+    }
     expect((await detail()).status).toBe('ARCHIVED');
     expect(final.filter((f:ExpenseRow)=>f.assignee_id)).toHaveLength(1);expect(claims).toHaveLength(station?0:1);
     expect(Number(review.payload.unassigned)).toBeGreaterThan(0);
