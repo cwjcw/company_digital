@@ -1,3 +1,7 @@
+import {HistoryRunController} from './history-run.controller';
+import {HistoryRunApplication} from './history-run.application';
+import {ClassifiedPreviewController} from './classified.preview.controller';
+import { ExpensePacketController } from './expense-packet.controller';
 import { ClassifiedController } from './classified.controller';
 import { ClassifiedApplication } from './classified.application';
 import { ClassifiedQuery } from './classified.query';
@@ -34,5 +38,5 @@ import { ExtraLogisticsNotifications } from './extra-logistics.notifications';
 import { ExtraLogisticsResponsibility } from './extra-logistics.responsibility';
 import { ExtraLogisticsWorkflow } from './extra-logistics.workflow';
 
-@Module({imports:[TypeOrmModule.forFeature([User,ApiKey]),TableFilterModule,OrganizationDirectoryModule,ResponsibilityHistoryModule,NotificationsModule],controllers:[ClassifiedController,ExtraLogisticsApprovalController,AbnormalExpenseBasicsController,ExtraLogisticsController],providers:[ClassifiedApplication,ClassifiedQuery,ExtraLogisticsSalesQuery,ExtraLogisticsArchiveQuery,ExtraLogisticsSpreadsheet,ExtraLogisticsAiResultQuery,ExtraLogisticsAiRuntime,ExtraLogisticsLifecycle,ExtraLogisticsApprovalQuery,ExtraLogisticsApprovalApplication,AuthGuard,AbnormalExpenseBasicsApplication,AbnormalExpenseBasicsFilterSource,AbnormalExpenseBasicsSpreadsheet,ExtraLogisticsApplication,ExtraLogisticsQuery,ExtraLogisticsFiles,AiModelClient,ExtraLogisticsAiAnalyzer,ExtraLogisticsAiQuery,ExtraLogisticsAiJobs,ExtraLogisticsNotifications,ExtraLogisticsResponsibility,ExtraLogisticsWorkflow]})
+@Module({imports:[TypeOrmModule.forFeature([User,ApiKey]),TableFilterModule,OrganizationDirectoryModule,ResponsibilityHistoryModule,NotificationsModule],controllers:[HistoryRunController,ClassifiedPreviewController,ExpensePacketController,ClassifiedController,ExtraLogisticsApprovalController,AbnormalExpenseBasicsController,ExtraLogisticsController],providers:[HistoryRunApplication,ClassifiedApplication,ClassifiedQuery,ExtraLogisticsSalesQuery,ExtraLogisticsArchiveQuery,ExtraLogisticsSpreadsheet,ExtraLogisticsAiResultQuery,ExtraLogisticsAiRuntime,ExtraLogisticsLifecycle,ExtraLogisticsApprovalQuery,ExtraLogisticsApprovalApplication,AuthGuard,AbnormalExpenseBasicsApplication,AbnormalExpenseBasicsFilterSource,AbnormalExpenseBasicsSpreadsheet,ExtraLogisticsApplication,ExtraLogisticsQuery,ExtraLogisticsFiles,AiModelClient,ExtraLogisticsAiAnalyzer,ExtraLogisticsAiQuery,ExtraLogisticsAiJobs,ExtraLogisticsNotifications,ExtraLogisticsResponsibility,ExtraLogisticsWorkflow]})
 export class AbnormalExpenseModule {}

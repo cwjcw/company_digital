@@ -1,3 +1,4 @@
+import {combinedLegacyReview} from './approval-merge';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import type { DataSource, EntityManager } from 'typeorm';
 import { systemJobIdentity } from '../../common/system-job-identity';
@@ -130,12 +131,13 @@ export class ExtraLogisticsApprovalApplication {
     const tasks:ExpenseRow[]=await m.query("SELECT * FROM extra_logistics_approval_tasks WHERE tenant_id=$1 AND workflow_instance_id=$2::uuid AND stage_key=$3 AND review_round=(SELECT review_round FROM abnormal_workflow_instances WHERE tenant_id=$1 AND id=$2::uuid) AND status<>'CANCELLED' ORDER BY id",[actor.tenantId,row.workflow_instance_id,row.current_stage]);
     if(row.current_stage==='LIU_LIQIU'&&row.actual_amount==null)return this.pendingReviewIn(m,row,actor,'实际金额尚未明确，不能将未知值当0判断5000元分支');
     const next=nextApproval(row.current_stage,tasks.map(taskState),row.content_version,row.actual_amount,true);if(!next)return;
-    if(next!=='ARCHIVED'&&next!=='PENDING_REVIEW'){await this.workflow.enterStageIn(m,row,next,actor);return;}
+    const merged=next==='LIU_YIXIANG'&&combinedLegacyReview(row,tasks);
+    if(!merged&&next!=='ARCHIVED'&&next!=='PENDING_REVIEW'){await this.workflow.enterStageIn(m,row,next,actor);return;}
     if(!await this.workflow.completionRecipientsReadyIn(m,row,actor))return;
     const result=await this.responsibility.archiveIn(m,row,actor);
     if(!result.ready){await this.pendingReviewIn(m,row,actor,result.reason);return;}
     const [after]=await m.query('SELECT * FROM extra_logistics_expenses WHERE tenant_id=$1 AND id=$2::uuid',[actor.tenantId,row.id]);
-    await this.workflow.eventIn(m,{...after,current_stage:row.current_stage},'ARCHIVED',actor.userId,{after:{historyDocumentId:result.historyDocumentId}});
+    await this.workflow.eventIn(m,{...after,current_stage:row.current_stage},'ARCHIVED',actor.userId,{after:{historyDocumentId:result.historyDocumentId,...(merged?{mergedRoles:['LIU_LIQIU','LIU_YIXIANG'],signedTask:tasks[0]!.id}:{})}});
     const graph=await this.app.graphIn(m,after),decisions=await m.query('SELECT decision.* FROM extra_logistics_responsibility_decisions decision JOIN abnormal_workflow_instances instance ON instance.tenant_id=decision.tenant_id AND instance.business_id=decision.expense_id AND instance.initial_content_version=decision.input_content_version WHERE decision.tenant_id=$1 AND instance.id=$2::uuid ORDER BY decision.id',[actor.tenantId,after.workflow_instance_id]);
     const events=await m.query("SELECT event.id,event.stage_key,event.event_type,event.content_version,event.opinion,event.change_reason,event.created_at,COALESCE(NULLIF(person.display_name,''),person.username) actor_name FROM extra_logistics_approval_events event LEFT JOIN users person ON person.tenant_id=event.tenant_id AND person.id=event.actor_id WHERE event.tenant_id=$1 AND event.workflow_instance_id=$2::uuid ORDER BY event.created_at,event.id",[actor.tenantId,after.workflow_instance_id]);
     const labels:ExpenseRow={initiator_id:after.initiator_name,initiator_department_id:after.initiator_department_name,receiving_department_id:after.receiving_department_name,sales_delivery_id:after.sales_delivery_label??null};

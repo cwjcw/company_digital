@@ -17,6 +17,6 @@ import { AuditActorIdentityResolver } from "../audit/audit-actor-identity.resolv
   imports: [TypeOrmModule.forFeature([ApiKey, User]), OrganizationDirectoryModule],
   controllers: [TableFilterController, TablePrintController, TableExportController],
   providers: [AuthGuard, AuditActorIdentityResolver, FieldCandidateService, TableFilterRegistry, TableFilterBootstrapCheck, TablePrintService],
-  exports: [FieldCandidateService, TableFilterRegistry]
+  exports: [FieldCandidateService, TableFilterRegistry, TablePrintService]
 })
 export class TableFilterModule {}

@@ -1,4 +1,4 @@
-import { resolveDepartmentApprover } from '../organization-directory/department-approval-resolver';
+import { resolveDepartmentApprover, resolveFunctionalLeader } from '../organization-directory/department-approval-resolver';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import type { EntityManager } from 'typeorm';
 import { AbnormalExpenseBasicsApplication } from './abnormal-expense-basics.application';
@@ -46,7 +46,9 @@ export class ExtraLogisticsWorkflow {
       snapshot.assignments.DEPARTMENT=approvalAssignees(assigned);
       const parallel:Array<{userId:string;role:string}>=[];
       for(const code of ['MARKETING','FINANCE']){
-        parallel.push({userId:await resolve(configured(code).department_id,roleLabels[code]),role:code});
+        const leader=await resolveFunctionalLeader(m,row.tenant_id,configured(code).department_id);
+        if(!leader)throw new WorkflowConfigurationError(roleLabels[code]+'未匹配到唯一在职负责人');
+        parallel.push({userId:leader.id,role:code});
       }
       snapshot.assignments.MARKETING_FINANCE=approvalAssignees(parallel);
       for(const code of ['ZHU_YONGYUAN','LIU_LIQIU','LIU_YIXIANG'] as const)snapshot.assignments[code]=approvalAssignees([{userId:peopleFor(code),role:code}]);

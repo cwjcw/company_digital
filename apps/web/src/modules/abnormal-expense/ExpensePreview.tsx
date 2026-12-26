@@ -1,0 +1,39 @@
+import {Alert, Button} from 'antd';
+import {useState} from 'react';
+import {api} from '../../api';
+
+export type PreviewResult={
+  direction:string; secondary:string; evidence:string; reason:string; materials:string[]; strength:string;
+};
+export function PreviewCard({value}:{value:PreviewResult}){
+  const target=value.direction+(value.secondary==='无'?'':'、'+value.secondary);
+  return <Alert style={{marginBlock:12}} type={value.strength==='待核'?'warning':'info'}
+    message={<strong>AI 预判 · {target} {value.strength==='待核'?'':value.strength}</strong>}
+    description={<>
+      <div>原文摘录 “{value.evidence}”</div>
+      <div>核查依据 {value.reason}</div>
+      <div>建议补充 {value.materials.join('、')}</div>
+      <small>DeepSeek Flash · 供部门核查，责任分摊以正式审批为准</small>
+    </>}/>;
+}
+
+export function ExpensePreview({root,refresh}:{root:Record<string,any>;refresh:()=>Promise<unknown>}){
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState('');
+  if(root.application.aiPreview)return <PreviewCard value={root.application.aiPreview}/>;
+  if(!root.canPreview)return null;
+  async function run(){
+    setBusy(true);
+    setError('');
+    try{
+      await api('/abnormal-expense/classified/'+encodeURIComponent(root.id)+'/preview',
+        {method:'POST',body:JSON.stringify({revision:root.revision})});
+      await refresh();
+    }catch(e){setError(e instanceof Error?e.message:'预判失败，请重试');}
+    finally{setBusy(false);}
+  }
+  return <div style={{marginBlock:12}}>
+    <Button loading={busy} onClick={()=>void run()}>AI 预判责任方向与补充材料</Button>
+    {error&&<Alert type="error" message={error}/>}
+  </div>;
+}

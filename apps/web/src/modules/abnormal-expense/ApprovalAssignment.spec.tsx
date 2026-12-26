@@ -28,6 +28,13 @@ describe('pending approval assignment',()=>{
     fireEvent.click(screen.getByText('确认分派'));
     expect(confirm).toHaveBeenCalledWith({unitId:'planning',recipientId:'a',roleVersion:5,departmentVersion:3});
   });
+  it('explains that a merged assignment reuses the original signature',async()=>{
+    const {confirm}=show({...preview,merged:true,functional:true});
+    await screen.findByText(/已完成首审/);
+    expect(screen.queryByText(/确认后将向该人员发送待办/)).toBeNull();
+    fireEvent.click(screen.getByText('确认合并'));
+    expect(confirm).toHaveBeenCalledWith({unitId:'planning',recipientId:'a',roleVersion:5,departmentVersion:3});
+  });
   it('blocks submission until the missing approval role has been configured',async()=>{
     const {confirm}=show({...preview,unitId:null,recipientId:null});
     await screen.findByText(/绑定启用的部门/);

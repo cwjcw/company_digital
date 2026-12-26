@@ -1,0 +1,44 @@
+.expense-history .continue{padding:12px 24px 0}
+@media screen{.expense-history{position:fixed;inset:0;z-index:950}}
+.expense-history{color:#17363f;background:#edf3f4;height:100dvh;display:flex;flex-direction:column;font:14px/1.6 "Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+.expense-history *{box-sizing:border-box}
+.expense-history header,.expense-history nav,.expense-history .line,.expense-history .anchors,.expense-history .paper-top{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.expense-history header{background:#143a43;color:white;padding:15px 24px}
+.expense-history header b{font-size:18px;margin-right:auto}
+.expense-history header>span{color:#bfe2e1}
+.expense-history nav{padding:14px 18px}
+.expense-history button:not(.ant-btn){font:inherit;color:inherit;cursor:pointer;background:white;border:1px solid #dae6e9;border-radius:6px;text-align:left}
+.expense-history nav button{flex:1;padding:10px 14px;display:flex;justify-content:space-between;align-items:center;gap:4px}
+.expense-history nav b{font-size:21px}
+.expense-history button.active:not(.ant-btn){color:#005c57;background:#e2f3ef;border-color:#087872;box-shadow:inset 3px 0 #087872}
+.expense-history button:not(.ant-btn):hover{background:#effaf9}
+.expense-history .workspace{display:grid;grid-template-columns:320px minmax(0,1fr);min-height:0;flex:1;gap:14px;padding:0 18px 16px}
+.expense-history aside,.expense-history main{min-width:0;background:white;border:1px solid #dce6e7;border-radius:9px;overflow:auto}
+.expense-history aside{padding:12px;display:flex;flex-direction:column;gap:10px}
+.expense-history input,.expense-history select{min-width:0;border:1px solid #bdd0d4;color:inherit;font:inherit;border-radius:5px;padding:7px 9px;background:white}
+.expense-history select{flex:1;padding:6px 1px}
+.expense-history .case-list{min-height:0;flex:1;overflow:auto}
+.expense-history .case-list button{width:100%;margin-bottom:5px;padding:10px}
+.expense-history .case-list .line+.line{margin-top:6px}
+.expense-history small{font-size:12px;font-weight:400;color:#526a73}
+.expense-history .anchors{position:sticky;top:0;background:white;z-index:2;padding:12px 20px;justify-content:flex-start;border-bottom:1px solid #dce6e7;flex-wrap:wrap}
+.expense-history .forms{padding:22px 28px;max-width:1190px;margin:auto;overflow-wrap:anywhere}
+.expense-history .forms h2{margin:0 0 5px;font-size:20px}
+.expense-history .paper-top strong{color:#07595a;font-size:21px}
+.expense-history .notice{margin:10px 0;color:#915122;font-size:13px}
+.expense-history .forms h3{border-bottom:2px solid #275e62;padding-bottom:7px;font-size:16px;margin:22px 0 12px}
+.expense-history section{scroll-margin-top:74px}
+.expense-history p{margin:8px 0;white-space:pre-wrap}
+.expense-history .process{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:12px 0;color:#0b6062}
+.expense-history .process span{background:#e9f4f3;border-radius:4px;padding:5px 9px}
+.expense-history table:not(.ant-descriptions table){width:100%;border-collapse:collapse}
+.expense-history .forms :is(th,td){text-align:left}
+.expense-history .forms :is(.detail,section)>table :is(th,td),.expense-history .forms>table :is(th,td){padding:7px 10px;border:1px solid #d4e0e3}
+.expense-history .forms th{background:#f1f6f6}
+.expense-history .opinion{display:grid;grid-template-columns:110px 1fr;border-bottom:1px solid #dfebeb;padding:12px 0;white-space:pre-wrap}
+.expense-history .detail{margin:14px 0}
+@media(max-width:900px){.expense-history .workspace{grid-template-columns:270px minmax(0,1fr);gap:6px;padding:0 6px}.expense-history header>span{display:none}.expense-history nav{padding:9px;gap:5px}.expense-history nav button{flex-wrap:wrap;padding:5px}.expense-history .forms{padding:14px}}
+@media(max-width:720px){.expense-history{height:auto;min-height:100vh}.expense-history .workspace{display:block}.expense-history aside{height:330px}.expense-history main{margin-top:10px}.expense-history nav{flex-wrap:wrap}.expense-history nav button{min-width:100px}.expense-history header{flex-wrap:wrap;padding:12px}.expense-history .paper-top{flex-wrap:wrap}.expense-history .opinion{grid-template-columns:1fr}.expense-history .forms>table{font-size:12px}}
+@page historyPacket{size:A4;margin:13mm;@bottom-left{content:"历史核查件 · 不得扣款";font:9pt sans-serif}@bottom-right{content:counter(page);font:9pt sans-serif}}
+@media print{.expense-history{page:historyPacket}.expense-history .continue{display:none}
+body:has(.expense-history) :is(#root,.ant-app),html:has(.expense-history),body:has(.expense-history){height:auto!important;min-height:0!important;margin:0!important;padding:0!important;overflow:visible!important}.expense-history .forms p{margin:5px 0}.expense-history .forms h3{margin:14px 0 6px}.expense-history .forms .ant-descriptions .ant-descriptions-row>td{padding-bottom:6px}.expense-history .opinion{padding:8px 0}.expense-history .forms .ant-collapse .ant-collapse-content-box{padding:8px 12px}.expense-history .forms #comp{break-inside:auto}.expense-history .process i{display:none}.expense-history .forms .ant-descriptions-item-label:after{content:none!important}.expense-history header,.expense-history nav,.expense-history aside,.expense-history .anchors{display:none}.expense-history,.expense-history .workspace,.expense-history main{display:block;height:auto;padding:0;border:none;overflow:visible;background:white;font-size:10pt}.expense-history .forms{padding:0}.expense-history tr,.expense-history .opinion,.expense-history .detail{break-inside:avoid}.expense-history h3{break-after:auto}.expense-history .ant-collapse-content{display:block!important;height:auto!important}.expense-history .ant-collapse-expand-icon{display:none}}

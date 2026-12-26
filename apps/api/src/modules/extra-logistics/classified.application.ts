@@ -8,10 +8,14 @@ import { logisticsAssert,logisticsWriteFields } from './extra-logistics.policy';
 import { approvalField,approvalResourceGrant } from './extra-logistics-approval.policy';
 import { ExtraLogisticsApplication } from './extra-logistics.application';
 import { ExtraLogisticsSalesQuery } from './extra-logistics-sales.query';
-import { resolveDepartmentApprover } from '../organization-directory/department-approval-resolver';
+import { resolveDepartmentApprover, resolveFunctionalLeader } from '../organization-directory/department-approval-resolver';
 import { NotificationService } from '../notifications/notification.service';
 import { EXTRA_LOGISTICS_EVENT } from '../notifications/notification-event.registry';
 import { appealAlreadyFiled,canAppeal,checked,departmentAmounts,humanAllocation,only,positions,reconcile } from './classified.domain';
+
+import {scopeHistory} from './history-run.application';
+import {sameApprover} from './approval-merge';
+import {qualityDestination, qualityDirector, qualityReviewRequired} from './classified.quality';
 
 const day=(at:Date=new Date())=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(at);
 // Single operator, one pre-authorized idempotency receipt, isolated from the shared batch clock.
@@ -37,13 +41,25 @@ export async function assignmentTarget(m:Manager,tenant:string,task:Row,lock=fal
   const departmental=['DEPARTMENT','PERSONAL'].includes(task.kind);
   const [binding]=task.kind==='PERSONAL'?[]:await m.query(`SELECT r.department_id,r.version,r.user_ids FROM abnormal_workflow_roles r
     WHERE r.tenant_id=$1 AND r.role_code=$2 AND r.is_enabled AND r.deleted_at IS NULL ${lock?'FOR SHARE OF r':''}`,[tenant,task.payload.role]);
-  const unit=task.kind==='DEPARTMENT'?binding?.department_id:task.kind==='PERSONAL'?task.unit_id:null;
+  const route=task.payload.qualityRoute;
+  const pendingDirector=task.payload.qualityReview?.pending;
+  const functional=task.kind==='DEPARTMENT'&&!!(route||task.payload.functional);
+  const destination=route&&!pendingDirector?await qualityDestination(m,tenant,route.receivingId):null;
+  const unit=destination?destination.unitId:task.kind==='DEPARTMENT'?binding?.department_id:task.kind==='PERSONAL'?task.unit_id:null;
   const [department]=unit?await m.query('SELECT name FROM organization_units WHERE id=$1 AND enabled',[unit]):[];
-  const approver=department?await resolveDepartmentApprover(m,tenant,unit):null;
+  const approver=pendingDirector?await qualityDirector(m,tenant)
+    :functional?await resolveFunctionalLeader(m,tenant,unit)
+    :department?await resolveDepartmentApprover(m,tenant,unit):null;
   const id=departmental?approver?.id:binding?.user_ids?.length===1?binding.user_ids[0]:null;
   const [recipient]=id?await m.query(`SELECT id,display_name FROM users WHERE tenant_id=$1 AND id::text=$2 AND enabled ${lock?'FOR SHARE':''}`,[tenant,id]):[];
-  return {approver,preview:{
-    department:department?.name??null,unitId:department?unit:null,departmental,
+  const prior=task.payload.LIU_LIQIU;
+  const merged=pendingDirector&&route?.requiresDirector&&!!task.payload.qualityReview.submittedAt
+    ?sameApprover(task.payload.qualityReview.operator,task.payload.qualityReview.submittedBy,recipient?.id)
+    :task.kind==='REVIEW'&&task.payload.role==='GENERAL_MANAGER'&&sameApprover(prior?.owner,prior?.actor,recipient?.id);
+  return {approver,preview:{merged,
+    department:department?.name??null,unitId:department?unit:null,departmental,functional,
+    matchedDepartment:approver&&'departmentName' in approver?approver.departmentName:null,
+    levelsUp:approver&&'levelsUp' in approver?approver.levelsUp:null,
     recipient:recipient?.display_name??null,recipientId:recipient?.id??null,
     roleVersion:binding?.version??null,departmentVersion:approver?.department_version??null
   }};
@@ -57,7 +73,7 @@ export class ClassifiedApplication {
     if(!actor.abnormalExpenseTestMode||!actor.userId)throw new ForbiddenException('当前账号未启用异常费用测试模式');
     return this.basics.transaction(actor,async m=>{
       const [batch]=await m.query("SELECT id,batch_code,status,test_clock_at,created_at,closed_at,version FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND status='OPEN'",[actor.tenantId]);
-      return {enabled:process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED==='true',batch:batch??null};
+      return {enabled:process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED==='true',history:!!actor.isSystemAdmin,batch:batch??null};
     });
   }
   async openTestBatch(actor:Actor){
@@ -101,6 +117,7 @@ export class ClassifiedApplication {
     });
   }
   async notify(m:Manager,actor:Actor,root:Row,task:Row,kind='ASSIGNED',target=task.assignee_id,mergedRecipients?:number,summary?:string){
+    if(root.test_batch_id&&root.application?.silentRun)return;
     if(station(root)&&(!summary||kind!=='COMPLETED'))return;
     if(!target){
       const admins:Row[]=await m.query(`SELECT DISTINCT u.id FROM users u JOIN administrator_grants g ON g.tenant_id=u.tenant_id AND g.user_id=u.id
@@ -120,7 +137,7 @@ export class ClassifiedApplication {
   async issue(m:Manager,actor:Actor,root:Row,input:Row){
     let testOwner:string|null=null;
     // An unstaffed FINAL is an unallocated amount, never an approval assignment.
-    const simulateMissingApprover=!input.assignee&&input.kind!=='FINAL'&&Boolean(root.test_batch_id);
+    const simulateMissingApprover=!input.payload?.functional&&!input.assignee&&input.kind!=='FINAL'&&Boolean(root.test_batch_id);
     if(simulateMissingApprover){const [batch]=await m.query("SELECT created_by FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND id=$2::uuid",[actor.tenantId,root.test_batch_id]);testOwner=batch?.created_by??null;}
     const testAssigned=simulateMissingApprover&&Boolean(testOwner||actor.abnormalExpenseTestMode);
     const recipient=input.assignee??(testAssigned?testOwner??actor.userId:null);
@@ -154,7 +171,7 @@ export class ClassifiedApplication {
   submit(body:Row,key:unknown,actor:Actor,revision?:{id:string;version:number}){
     logisticsAssert(actor,'create');
     if(revision&&!Number.isSafeInteger(revision.version))throw new BadRequestException('缺少原申请版本');
-    only(body,['departmentId','receivingId','occurrenceId','discoveredOn','loss','quantity','reason','customer_code','order_number','item_codes','sales_delivery_id','shop_name','product_files','evidence_files','categories','materials','testAcceptance']);
+    only(body,['departmentId','receivingId','occurrenceId','discoveredOn','loss','quantity','reason','customer_code','order_number','item_codes','sales_delivery_id','shop_name','product_files','evidence_files','categories','materials','testAcceptance','historyId','historyVersion']);
     logisticsWriteFields(actor,{initiator_department_id:body.departmentId,receiving_department_id:body.receivingId,actual_amount:body.loss,
       description:body.reason,customer_code:body.customer_code,order_number:body.order_number,item_codes:body.item_codes,quantity:body.quantity,subcategory_id:body.categories,
       ...Object.fromEntries(['sales_delivery_id','shop_name','product_files','evidence_files'].filter(k=>body[k]!=null).map(k=>[k,body[k]]))},true);
@@ -170,6 +187,17 @@ export class ClassifiedApplication {
         body.testAcceptance!==true||revision||!testBatch||!actor.isSystemAdmin||!actor.userId||
         !process.env.KDOS_ABNORMAL_ACCEPTANCE_RECEIPT||key!==process.env.KDOS_ABNORMAL_ACCEPTANCE_RECEIPT||
         process.env.KDOS_ABNORMAL_MATERIALS_ENABLED!=='true'))throw new ForbiddenException('未授权本次站内验收');
+      let historical:Row|undefined;
+      if(body.historyId!==undefined||body.historyVersion!==undefined){
+        if(!testBatch||revision||body.testAcceptance!==undefined||!Number.isSafeInteger(body.historyVersion))throw new ForbiddenException('仅限历史批次');
+        const params=await scopeHistory(m,actor);
+        [historical]=await m.query(`SELECT * FROM expense_history_run WHERE tenant_id=$1 AND owner_id=$2 AND batch=$3 AND id=$4
+          AND version=$5 AND root_id IS NULL AND stage IN ('预判待补证','申请待补充') FOR UPDATE`,[...params,expenseUuid(body.historyId),body.historyVersion]);
+        if(!historical?.preview)throw new ConflictException('记录已更新或尚未预判');
+        if(historical.stage==='预判待补证'&&(!body.reason?.startsWith(historical.source.application.fact??'')||
+          body.reason.trim().length<=String(historical.source.application.fact??'').trim().length))
+          throw new BadRequestException('请保留原异常描述并追加核实后的证据');
+      }
       const [user]=await m.query('SELECT display_name,department_paths FROM users WHERE id=$1 AND tenant_id=$2',[actor.userId,tenant]);
       const unit=(id:string)=>{const row=units.find(u=>u.id===expenseUuid(id));if(!row)throw new BadRequestException('部门不存在或已停用');return row;};
       if(!testBatch&&!user.department_paths.some((path:string[])=>JSON.stringify(path)===JSON.stringify(unit(body.departmentId).path)))throw new ForbiddenException('请选择本人所属部门');
@@ -204,7 +232,14 @@ export class ClassifiedApplication {
         loss,severity,quantity,reason:expenseText(body.reason,'异常发生原因',4000,true),customer_code:customer,order_number:order,item_codes:items,
         shop_name:expenseText(body.shop_name,'店铺名称',200),sales_delivery_id:delivery?.id,documentNo:delivery?.documentNo,shipping_on:delivery?.shippingOn??null,
         categories:categories.map(c=>({...c,ratio:parts.find((p:Row)=>p.id===c.id)!.ratio,amount:amounts[c.id]}))};
-      if(body.testAcceptance===true)application.acceptanceAt=new Date(testBatch!.test_clock_at).toISOString();
+      if(body.testAcceptance===true||historical){
+        application.acceptanceAt=new Date(testBatch!.test_clock_at).toISOString();
+        application.silentRun=true;
+      }
+      if(historical){
+        if(historical.source.application.price!==loss||body.materials?.values?.basis!=='预估')throw new BadRequestException('历史核查须保留原预估金额');
+        application.historyNo=historical.source_no;
+      }
       let useMaterials=!revision&&process.env.KDOS_ABNORMAL_MATERIALS_ENABLED==='true';
       let root!:Row;
       if(revision){
@@ -228,6 +263,10 @@ export class ClassifiedApplication {
         [root]=await m.query(`INSERT INTO classified_expenses(tenant_id,initiator_id,loss,document_no,application,created_by,updated_by,test_batch_id)
         VALUES($1,$2::uuid,$3,$4,$5::jsonb,$2::uuid,$2::text,$6::uuid) RETURNING *`,[tenant,actor.userId,loss,number,JSON.stringify(application),testBatch?.id??null]);
       }
+      if(historical){
+        await m.query("UPDATE expense_history_run SET root_id=$1,stage='已转申请',updated_at=now(),version=version+1 WHERE id=$2 AND tenant_id=$3",
+          [root.id,historical.id,tenant]);
+      }
       const number=root.document_no;
       application.product_files=await this.files(m,body.product_files??[],'PRODUCT',actor,root.id);
       application.evidence_files=await this.files(m,body.evidence_files??[],'EVIDENCE',actor,root.id);
@@ -242,9 +281,15 @@ export class ClassifiedApplication {
       }else if(body.materials!==undefined)throw new BadRequestException('该版本未启用补充材料');
       await m.query('UPDATE classified_expenses SET application=$3::jsonb WHERE tenant_id=$1 AND id=$2',[tenant,root.id,JSON.stringify(application)]);
       for(const [i,c] of application.categories.entries()){
-        const role=expenseCenters[c.sub_category]!,binding=await configured(m,tenant,role),approver=await resolveDepartmentApprover(m,tenant,binding?.department_id);
-        await this.issue(m,actor,root,{kind:'DEPARTMENT',number:expenseChildNumber(number,i+1),unitId:binding?.department_id,assignee:approver?.id,
-          categoryId:c.id,amount:c.amount,ratio:c.ratio,payload:{category:c.sub_category,role,approver}});
+        const role=expenseCenters[c.sub_category]!;
+        const binding=await configured(m,tenant,role);
+        const route=role==='QUALITY_CENTER' && process.env.KDOS_QUALITY_DIVISION_ROUTING==='true'
+          ?await qualityDestination(m,tenant,receiving.id):null;
+        const unitId=route?route.unitId:binding?.department_id;
+        const approver=await resolveFunctionalLeader(m,tenant,unitId);
+        await this.issue(m,actor,root,{kind:'DEPARTMENT',number:expenseChildNumber(number,i+1),unitId,assignee:approver?.id,
+          categoryId:c.id,amount:c.amount,ratio:c.ratio,payload:{category:c.sub_category,role,approver,functional:true,
+            ...(route?{qualityRoute:{...route,requiresDirector:qualityReviewRequired(c.amount)}}:{})}});
       }
       await this.basics.auditIn(m,actor,resource,root.id,'classified.submitted',null,application);
       return {id:root.id,number};
@@ -298,6 +343,29 @@ export class ClassifiedApplication {
     await this.basics.auditIn(m,actor,resource,task.id,'classified.'+task.kind.toLowerCase(),task,updated);
     return updated as Row;
   }
+  private async finishDepartment(m:Manager,actor:Actor,root:Row,task:Row,fields:Row){
+    if(task.payload.qualityRoute?.requiresDirector){
+      const director=await qualityDirector(m,actor.tenantId);
+      const qualityReview={pending:true,submittedBy:actor.userId,submittedAt:new Date(),
+        sourceUnit:task.unit_id,operator:task.assignee_id,firstApprover:task.payload.approver};
+      if(sameApprover(task.assignee_id,actor.userId,director?.id)){
+        return this.combineQuality(m,actor,root,task,fields,qualityReview,director!);
+      }
+      const next=await this.change(m,actor,task,director?'PENDING':'CONFIG',
+        {...fields,qualityReview,approver:director},director?.id??null);
+      await this.notify(m,actor,root,next);
+      return;
+    }
+    await this.change(m,actor,task,'DONE',fields);
+    await this.personal(m,actor,root);
+  }
+
+  private async combineQuality(m:Manager,actor:Actor,root:Row,task:Row,fields:Row,first:Row,director:Row){
+    const qualityReview={...first,pending:false,approved:true,merged:true,by:first.submittedBy,at:first.submittedAt};
+    await this.change(m,actor,task,'DONE',{...fields,qualityReview,approver:director},first.submittedBy);
+    await this.personal(m,actor,root);
+  }
+
   async personal(m:Manager,actor:Actor,root:Row){
     const args=[actor.tenantId,root.id,root.revision];
     const [missing]=await m.query("SELECT 1 FROM classified_tasks WHERE tenant_id=$1 AND root_id=$2 AND revision=$3 AND kind='DEPARTMENT' AND status<>'DONE'",args);
@@ -332,6 +400,7 @@ export class ClassifiedApplication {
       throw new ForbiddenException('仅站内验收发起人可操作');
     const args=[actor.tenantId,root.id,root.revision,task.id,actor.userId];
     if(action==='TEST_REPORT'){
+      if(root.application.silentRun)throw new ForbiddenException('本次静默验收禁止推送');
       only(data,['autofill','required','citation']);
       if(root.status!=='ARCHIVED'||task.kind!=='REVIEW'||task.status!=='DONE'||
         ![data.autofill,data.required,data.citation].every(v=>typeof v==='boolean'))throw new ConflictException('请先完成归档和核验');
@@ -393,6 +462,7 @@ export class ClassifiedApplication {
       }
       if(testAct&&task.kind==='FINAL'){task.delivered_at=task.test_delivered_at;task.deadline=task.test_deadline;}
       if(task.status==='CONFIG'&&body.action==='ASSIGN'&&testAct){
+        if(task.payload.functional||task.payload.qualityRoute)throw new ConflictException('请先核定职能审批岗位');
         only(data,[]);
         const next=await this.change(m,actor,task,'PENDING',{testAssignment:{actualActorId:actor.userId,representedRole:task.payload.role??task.kind}},actor.userId);
         await this.notify(m,actor,root,next);
@@ -405,8 +475,27 @@ export class ClassifiedApplication {
         if(data.recipientId!==preview.recipientId||data.unitId!==preview.unitId||
           data.roleVersion!==preview.roleVersion||data.departmentVersion!==preview.departmentVersion)
           throw new ConflictException('审批人或配置已更新，请刷新后重新确认');
-        const next=await this.change(m,actor,task,'PENDING',{approver,assignment:preview},preview.recipientId,
-          task.kind==='DEPARTMENT'?preview.unitId:undefined);
+        const review=task.payload.qualityReview;
+        const route=task.payload.qualityRoute;
+        const destination=route&&!review?.pending?await qualityDestination(m,tenant,route.receivingId):null;
+        if(task.kind==='DEPARTMENT'&&route?.requiresDirector&&review?.pending&&review.submittedAt&&
+          sameApprover(review.operator,review.submittedBy,preview.recipientId)){
+          await this.combineQuality(m,actor,root,task,{assignment:preview},review,approver!);
+          return {id};
+        }
+        const original=task.payload.LIU_LIQIU;
+        if(task.kind==='REVIEW'&&task.payload.role==='GENERAL_MANAGER'&&requiresGeneralManager(root.loss)&&
+           sameApprover(original?.owner,original?.actor,preview.recipientId)){
+          const tasks=await this.tasksForRoot(m,root);
+          const totals=reconcile(root.loss,tasks,await this.testNow(m,root));
+          if(!original.at||!original.opinion||!original.limitsChecked||!original.vacantChecked||
+             Object.entries(totals).some(([key,value])=>value!==original[key]))throw new ConflictException('首审已失效，请重新核验');
+          await this.completeReview(m,actor,root,task,tasks,{assignment:preview,mergedApproval:this.managerMerge(original,preview.recipientId)},preview.recipientId);
+          return {id};
+        }
+        const patch=destination?{qualityRoute:{...route,...destination}}:{};
+        const next=await this.change(m,actor,task,'PENDING',{approver,assignment:preview,...patch},preview.recipientId,
+          task.kind==='DEPARTMENT'&&!review?.pending?preview.unitId:undefined);
         await this.notify(m,actor,root,next);
         return {id};
       }
@@ -452,7 +541,30 @@ export class ClassifiedApplication {
         return {id};
       }
       if(task.status!=='PENDING'&&!(task.status==='MAPPING'&&body.action==='MAP'))throw new ConflictException('当前阶段不可修改');
-      if(task.kind==='DEPARTMENT'&&body.action==='DEPARTMENT'){
+      if(task.kind==='DEPARTMENT'&&task.payload.qualityReview?.pending){
+        const review=task.payload.qualityReview;
+        if(body.action!=='QUALITY_REVIEW'||task.status!=='PENDING'||actor.userId!==task.assignee_id||
+           actor.userId===review.submittedBy||actor.userId===review.operator)
+          throw new ForbiddenException('须由受派质量中心总监独立审批');
+        only(data,['opinion','approve']);
+        if(typeof data.approve!=='boolean')throw new BadRequestException('请选择审批结论');
+        const opinion=expenseText(data.opinion,'质量中心总监意见',4000,true);
+        const decision={...review,pending:false,approved:data.approve,by:actor.userId,at:new Date(),opinion};
+        if(data.approve){
+          await this.change(m,actor,task,'DONE',{qualityReview:decision});
+          await this.personal(m,actor,root);
+        }else{
+          const history=[...(task.payload.qualityHistory??[]),{...decision,shares:task.payload.submittedShares,rule:task.payload.rule}];
+          await m.query('DELETE FROM classified_shares WHERE tenant_id=$1 AND department_id=$2 AND personal_id IS NULL',[tenant,task.id]);
+          const source=await qualityDestination(m,tenant,task.payload.qualityRoute.receivingId);
+          const owner=source.unitId===review.sourceUnit?await resolveFunctionalLeader(m,tenant,source.unitId):null;
+          const next=await this.change(m,actor,task,owner?'PENDING':'CONFIG',
+            {qualityReview:null,qualityHistory:history,approver:owner,rule:null,submittedShares:[],mapping:null},owner?.id??null);
+          await this.notify(m,actor,root,next);
+        }
+      }else if(task.kind==='DEPARTMENT'&&body.action==='DEPARTMENT'){
+        if(root.application.historyNo&&(!root.application.aiPreview||root.application.aiPreview.direction==='待核'))
+          throw new ConflictException('历史单据须先按补充后的申请预判并取得有效方向');
         only(data,['ruleId','sopStatus','sop','sopFiles','supplier','shares',...materialKeys]);
         const [rule]=await m.query('SELECT id,rule_code,accident_type,conditions,policy_version,policy_clause,version,split_mode,shares FROM abnormal_department_responsibility_rules WHERE tenant_id=$1 AND id=$2 AND is_enabled AND deleted_at IS NULL FOR SHARE',[tenant,expenseUuid(data.ruleId)]);
         if(!rule)throw new ConflictException('未找到有效规则，请申请人工裁定');
@@ -469,8 +581,9 @@ export class ClassifiedApplication {
           await m.query(`INSERT INTO classified_shares(tenant_id,root_id,department_id,role,unit_id,reference,ratio,amount,adjustment,created_by,updated_by)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::uuid,$10::text)`,[tenant,id,task.id,s.role,s.unitId,s.reference,s.ratio,s.amount,s.adjustment,actor.userId]);
         }
-        await this.change(m,actor,task,shares.some(s=>!s.unitId)?'MAPPING':'DONE',{rule,sopStatus:data.sopStatus,sop,sopFiles,supplier,materials,submittedShares:shares});
-        await this.personal(m,actor,root);
+        const fields={rule,sopStatus:data.sopStatus,sop,sopFiles,supplier,materials,submittedShares:shares};
+        if(shares.some(s=>!s.unitId))await this.change(m,actor,task,'MAPPING',fields);
+        else await this.finishDepartment(m,actor,root,task,fields);
       }else if(task.kind==='DEPARTMENT'&&task.status==='MAPPING'&&body.action==='MAP'){
         const pending:Row[]=await m.query('SELECT * FROM classified_shares WHERE tenant_id=$1 AND department_id=$2 AND unit_id IS NULL',[tenant,task.id]);
         only(data,pending.map(s=>s.role));
@@ -478,7 +591,7 @@ export class ClassifiedApplication {
           const unit=expenseUuid(data[s.role]);await this.validUnit(m,unit);
           await m.query('UPDATE classified_shares SET unit_id=$3,updated_by=$4,version=version+1,updated_at=now() WHERE tenant_id=$1 AND id=$2',[tenant,s.id,unit,actor.userId]);
         }
-        await this.change(m,actor,task,'DONE',{mapping:data});await this.personal(m,actor,root);
+        await this.finishDepartment(m,actor,root,task,{mapping:data});
       }else if(task.kind==='PERSONAL'&&body.action==='PERSONAL'){
         only(data,['people','confirmed','departmentFact',...materialKeys]);
         const departmentFact=expenseText(data.departmentFact,'本部门职责与事实',2000);
@@ -499,24 +612,33 @@ export class ClassifiedApplication {
         const summary=reconcile(root.loss,tasks,await this.testNow(m,root));
         if(data.checked!==true||data.limitsChecked!==true||data.vacantChecked!==true)throw new ConflictException('须人工核验责任、个人上限及无人岗位');
         const opinion=expenseText(data.opinion,'整单审核意见',4000,true);
-        const sign={[task.payload.role]:{opinion,actor:actor.userId,at:new Date(),...summary,limitsChecked:true,vacantChecked:true}};
+        const sign:Row={[task.payload.role]:{opinion,owner:task.assignee_id,actor:actor.userId,at:new Date(),...summary,limitsChecked:true,vacantChecked:true}};
         if(task.payload.role==='LIU_LIQIU'&&requiresGeneralManager(root.loss)){
           const gm=await configured(m,tenant,'GENERAL_MANAGER');
+          if(sameApprover(task.assignee_id,actor.userId,gm?.id)){
+            sign.mergedApproval=this.managerMerge(sign.LIU_LIQIU,gm!.id);
+            await this.completeReview(m,actor,root,task,tasks,sign);
+            return {id};
+          }
           const next=await this.change(m,actor,task,gm?.id?'PENDING':'CONFIG',{...sign,role:'GENERAL_MANAGER'},gm?.id??null);
           await this.notify(m,actor,root,next);
         }else{
           if(requiresGeneralManager(root.loss)&&(!task.payload.LIU_LIQIU||task.payload.role!=='GENERAL_MANAGER'))throw new ConflictException('缺少整单审批');
-          const next=await this.change(m,actor,task,'DONE',sign);
-          await this.archive(m,actor,root,tasks,next);
-          const recipients=new Set([root.initiator_id,...tasks.map((t:Row)=>t.assignee_id).filter(Boolean)]);
-          // Each test event is fanned out to the same two verified accounts.
-          // Consolidate before enqueue; never coalesce named FINAL delivery clocks.
-          if(root.test_batch_id)await this.notify(m,actor,root,next,'COMPLETED',root.initiator_id,recipients.size);
-          else for(const recipient of recipients)await this.notify(m,actor,root,next,'COMPLETED',recipient);
+          await this.completeReview(m,actor,root,task,tasks,sign);
         }
       }else throw new ForbiddenException('不允许该业务操作');
       return {id};
     }));
+  }
+  private managerMerge(first:Row,recipient:string){
+    return {first:'LIU_LIQIU',additional:'GENERAL_MANAGER',actor:first.actor,at:first.at,recipient};
+  }
+  private async completeReview(m:Manager,actor:Actor,root:Row,task:Row,tasks:Row[],sign:Row,owner=task.assignee_id){
+    const next=await this.change(m,actor,task,'DONE',sign,owner);
+    await this.archive(m,actor,root,tasks,next);
+    const recipients=new Set([root.initiator_id,owner,...tasks.map(t=>t.assignee_id)].filter(Boolean));
+    if(root.test_batch_id)await this.notify(m,actor,root,next,'COMPLETED',root.initiator_id,recipients.size);
+    else for(const recipient of recipients)await this.notify(m,actor,root,next,'COMPLETED',recipient);
   }
   private async decideAppeal(m:Manager,actor:Actor,root:Row,task:Row,data:Row){
     const first=task.payload.role==='LIU_LIQIU';
@@ -638,7 +760,7 @@ export class ClassifiedApplication {
     return roots.length;
   }
   private async archive(m:Manager,actor:Actor,root:Row,tasks:Row[],review:Row){
-    const args=[actor.tenantId,root.id,root.revision,actor.userId];
+    const args=[actor.tenantId,root.id,root.revision,review.payload.mergedApproval?.actor??actor.userId];
     await m.query(`INSERT INTO abnormal_responsibility_documents(tenant_id,id,current_revision,created_by,updated_by,document_no,category_code,category_name,
       subcategory_names,initiated_on,confirmed_at,status,reason,bearing_amount,confirmation_evidence,test_batch_id)
       VALUES($1,$2,$3,$4::uuid,$4::text,$5,'EXTRA_LOGISTICS','额外运杂费',$6::jsonb,$7,now(),'CONFIRMED',$8,$9,$10::jsonb,$11::uuid)

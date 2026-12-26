@@ -1,4 +1,5 @@
 import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
+import {combinedLegacyReview} from './approval-merge';
 import Decimal from 'decimal.js';
 import type { EntityManager } from 'typeorm';
 import { allocateCents } from '../abnormal-cost/abnormal-cost-p0-calculation';
@@ -18,7 +19,7 @@ export class ExtraLogisticsResponsibility {
   async readyIn(m:EntityManager,row:ExpenseRow):Promise<ArchiveReady>{
     if(row.requires_manual_review)return {ready:false,reason:row.manual_review_reason??'个人经济责任新增/加重或重大变更尚需专门人工复核'};
     if(row.status!=='APPROVING'||!row.workflow_instance_id)return {ready:false,reason:'当前没有可归档的正式审批实例'};
-    if(!['LIU_LIQIU','LIU_YIXIANG'].includes(row.current_stage)||row.current_stage==='LIU_LIQIU'&&new Decimal(row.actual_amount??-1).gt(5000))return {ready:false,reason:'尚未完成后端规定的最终审批阶段'};
+    if(!['LIU_LIQIU','LIU_YIXIANG'].includes(row.current_stage))return {ready:false,reason:'尚未完成后端规定的最终审批阶段'};
     const params=[row.tenant_id,row.id,row.workflow_instance_id,row.content_version];
     const [proof]=await m.query(`SELECT event.id,event.actor_id,event.created_at FROM extra_logistics_approval_events event
       JOIN extra_logistics_approval_tasks task ON task.tenant_id=event.tenant_id AND task.id=event.task_id
@@ -27,7 +28,9 @@ export class ExtraLogisticsResponsibility {
     if(!proof)return {ready:false,reason:'当前内容版本缺少有效人工经济责任复核；超时流转不等于同意'};
     const [instance]=await m.query('SELECT * FROM abnormal_workflow_instances WHERE tenant_id=$1 AND id=$3::uuid AND business_id=$2::uuid AND content_version=$4 AND status=\'ACTIVE\'',[...params]);
     if(!instance)return {ready:false,reason:'流程实例与当前内容版本不一致'};
-    const tasks:ExpenseRow[]=await m.query('SELECT stage_key,status,content_version FROM extra_logistics_approval_tasks WHERE tenant_id=$1 AND workflow_instance_id=$3::uuid AND expense_id=$2::uuid AND review_round=(SELECT review_round FROM abnormal_workflow_instances WHERE tenant_id=$1 AND id=$3::uuid) AND status<>\'CANCELLED\'',params.slice(0,3));
+    const tasks:ExpenseRow[]=await m.query('SELECT stage_key,status,content_version,assignee_id FROM extra_logistics_approval_tasks WHERE tenant_id=$1 AND workflow_instance_id=$3::uuid AND expense_id=$2::uuid AND review_round=(SELECT review_round FROM abnormal_workflow_instances WHERE tenant_id=$1 AND id=$3::uuid) AND status<>\'CANCELLED\'',params.slice(0,3));
+    if(row.current_stage==='LIU_LIQIU'&&new Decimal(row.actual_amount??-1).gt(5000)&&!combinedLegacyReview(row,tasks))
+      return {ready:false,reason:'超过阈值且加签尚未完成'};
     for(const stage of ['DEPARTMENT','MARKETING_FINANCE','ZHU_YONGYUAN','LIU_LIQIU',...(row.current_stage==='LIU_YIXIANG'?['LIU_YIXIANG']:[])])if(!tasks.some(task=>task.stage_key===stage)||tasks.some(task=>task.stage_key===stage&&!['APPROVED','TIMED_OUT'].includes(task.status))||stage===row.current_stage&&tasks.some(task=>task.stage_key===stage&&task.status==='APPROVED'&&task.content_version!==row.content_version))return {ready:false,reason:'规定的审批阶段尚未合法完成或当前确认已过期'};
     const [unresolved]=await m.query("SELECT id FROM extra_logistics_responsibility_decisions WHERE tenant_id=$1 AND expense_id=$2::uuid AND input_content_version=$3 AND (confirmation_status='SUGGESTED' OR confirmation_status='EXCLUDED' AND (confirmed_by IS NULL OR confirmed_content_version IS DISTINCT FROM $4)) LIMIT 1",[row.tenant_id,row.id,instance.initial_content_version,row.content_version]);
     if(unresolved)return {ready:false,reason:'尚有责任建议未由人工明确确认或排除，不能静默遗漏正式责任事实'};

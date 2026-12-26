@@ -49,6 +49,12 @@ export class TablePrintService {
   constructor(private readonly registry: TableFilterRegistry, private readonly dataSource: DataSource,
     private readonly auditActors: AuditActorIdentityResolver = new AuditActorIdentityResolver(dataSource)) {}
 
+  /** Metadata for one case packet. The domain supplies a fresh, scope-checked projection. */
+  documentHeader(actor:TableFilterActor,resource:string) {
+    this.assertPrintPermission(actor,resource);
+    return { printedBy:this.printedByOf(actor), printedAt:new Date().toISOString() };
+  }
+
   /** 打印能力清单：前端据此决定是否显示打印入口（后端仍会二次校验）。 */
   capabilities(actor: TableFilterActor) {
     return tableResourceRegistry.map((resource) => ({

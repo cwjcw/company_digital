@@ -127,11 +127,12 @@ export async function classifiedDetail(basics:ClassifiedApplication['basics'],id
       const result=selected.map(t=>{
         const owned=t.assignee_id===actor.userId;
         const testCanAct=testCanActOnRoot;
-        const action=!canWrite?null:t.status==='CONFIG'?(assignments.has(t.id)||testCanAct&&expenseAdmin(actor)?'ASSIGN':null):!owned&&!testCanAct?null:
+        const action=!canWrite?null:t.status==='CONFIG'?(assignments.has(t.id)||testCanAct&&!t.payload.functional&&!t.payload.qualityRoute&&expenseAdmin(actor)?'ASSIGN':null):!owned&&!testCanAct?null:
           t.kind==='PERSONAL'&&t.status==='MANUAL'&&!t.payload.humanDecision?'REASSESS':
           t.kind==='DEPARTMENT'&&t.status==='VERIFY_SOURCE'?'VERIFY_SOURCE':
           t.kind==='FINAL'?canAppeal(t,testCanAct&&t.assignee_id?t.assignee_id:actor.userId!,testNow)?'APPEAL':null:
           t.status==='MAPPING'?'MAP':t.status==='FAILED'?'RETRY':t.status!=='PENDING'?null:
+          t.kind==='DEPARTMENT'&&t.payload.qualityReview?.pending?(owned?'QUALITY_REVIEW':null):
           t.kind==='APPEAL'?'DECIDE':t.kind==='REVIEW'?'APPROVE':t.kind;
         const payload={...t.payload};
         if(!full&&!owned){
@@ -174,6 +175,10 @@ export async function classifiedDetail(basics:ClassifiedApplication['basics'],id
         const [versions]=await m.query('SELECT previous_applications FROM classified_expenses WHERE tenant_id=$1 AND id=$2',[actor.tenantId,id]);
         root.previous=versions.previous_applications;
       }
-      return {...root,canRevise,canManage:!viewOnly&&admin&&['ACTIVE','ARCHIVED','RETURNED'].includes(root.status),tasks:result,shares:shares.filter(s=>selected.some(t=>t.id===s.department_id))};
+      const canPrint=admin&&!viewOnly&&root.readable&&(actor.isSystemAdmin||actor.permissions.some(v=>['*',LOGISTICS+':*:*',LOGISTICS+':*:batch_print'].includes(v)));
+      const canPreview=!viewOnly&&root.status==='ACTIVE'&&(!root.test_batch_id||testCanActOnRoot)&&
+        result.some((t:Row)=>t.kind==='DEPARTMENT'&&!t.payload.qualityReview?.pending&&
+          ['CONFIG','PENDING','MAPPING'].includes(t.status)&&(admin||['DEPARTMENT','MAP'].includes(t.action)));
+      return {...root,canPreview,canPrint,canRevise,canManage:!viewOnly&&admin&&['ACTIVE','ARCHIVED','RETURNED'].includes(root.status),tasks:result,shares:shares.filter(s=>selected.some(t=>t.id===s.department_id))};
     });
   }
