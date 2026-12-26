@@ -557,7 +557,12 @@ describe("MasterPlanResourcePage base-plan weekly feedback", () => {
     mockBasePlans();
     renderPage("mps-base-plans");
     await screen.findByText("待完善");
-    expect(screen.getByRole("button", { name: /同步到周计划/ })).toBeInTheDocument();
+    const action = screen.getByText("同步到周计划").closest("button");
+    if (!action?.parentElement) throw new Error("未找到同步到周计划按钮");
+    const button = within(action.parentElement).getByRole("button", { name: /同步到周计划/ });
+    expect(button).toBeInTheDocument();
+    expect(button).toBeVisible();
+    expect(button).toBe(action);
   });
 
   it("hides the manual base-to-weekly action without sync update permission", async () => {
