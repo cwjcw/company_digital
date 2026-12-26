@@ -1,12 +1,12 @@
 import {Body, ConflictException, Controller, ForbiddenException, Header, Param, Post, Req, ServiceUnavailableException, UseGuards} from '@nestjs/common';
 import type {Request} from 'express';
 import {AuthGuard} from '../../auth';
-import {AiModelClient} from '../../integrations/ai/ai-model.client';
+import {PreviewRelay} from './preview-relay';
 import {expenseActor} from './abnormal-expense-basics.controller';
 import {expenseAdmin, type ExpenseActor, type ExpenseRow} from './abnormal-expense.policy';
 import {ClassifiedApplication} from './classified.application';
 import {ClassifiedQuery} from './classified.query';
-import {instructions, validate} from './classified.preview';
+import { validate} from './classified.preview';
 
 function maskedInput(a:ExpenseRow) {
   let fact = String(a.reason);
@@ -28,7 +28,7 @@ function maskedInput(a:ExpenseRow) {
 export class ClassifiedPreviewController {
   private readonly pending = new Set<string>();
   constructor(private readonly app:ClassifiedApplication, private readonly query:ClassifiedQuery,
-    private readonly ai:AiModelClient) {}
+    private readonly ai:PreviewRelay) {}
 
   private async allowed(id:string, revision:number, actor:ExpenseActor) {
     const doc=await this.query.detail(id,actor);
@@ -52,7 +52,7 @@ export class ClassifiedPreviewController {
     this.pending.add(key);
     try {
       const input=maskedInput(doc.application);
-      const call=await this.ai.complete('kdos-abnormal-judge', instructions,[input]);
+      const call=await this.ai.complete(actor.tenantId,[input]);
       const rows=(call.content as {r?:unknown[]})?.r;
       const result=Array.isArray(rows)&&rows.length===1&&validate(input,rows[0]);
       if (!result||call.modelId!=='deepseek-flash') throw new ServiceUnavailableException('预判结果校验失败，请重试');

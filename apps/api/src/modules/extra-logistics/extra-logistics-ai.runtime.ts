@@ -6,7 +6,8 @@ import { ForbiddenException, Injectable, Logger, type OnModuleDestroy, type OnMo
 import { ModuleRef } from '@nestjs/core';
 import { DataSource } from 'typeorm';
 import { AuthService } from '../../auth';
-import { AiCallError } from '../../integrations/ai/ai-model.client';
+import {PreviewConsumer} from './preview-relay';
+import { AiCallError, AiModelClient } from '../../integrations/ai/ai-model.client';
 import { ExtraLogisticsAiJobs, type LogisticsAiJob } from './extra-logistics-ai.jobs';
 import { ExtraLogisticsWorkflow } from './extra-logistics.workflow';
 import { expenseAdmin, type ExpenseActor, type ExpenseRow } from './abnormal-expense.policy';
@@ -17,6 +18,7 @@ export class ExtraLogisticsAiRuntime implements OnModuleInit,OnModuleDestroy {
   private readonly logger=new Logger(ExtraLogisticsAiRuntime.name);
   private timer:NodeJS.Timeout|undefined;
   private running=false;
+  private readonly previews=new PreviewConsumer();
   private heartbeatRunning=false;
   private readonly workerId=uuidv7();
   private stopped=false;
@@ -63,6 +65,8 @@ export class ExtraLogisticsAiRuntime implements OnModuleInit,OnModuleDestroy {
       for(const tenant of this.tenants()){
         if(this.stopped)break;
         if(process.env.KDOS_ABNORMAL_AI_CONSUMER_ROLE==='worker'){
+          const failed=()=>this.logger.error('AI_PREVIEW_QUEUE_UNAVAILABLE');
+          void this.previews.pump(this.db,tenant,()=>this.moduleRef.get(AiModelClient,{strict:false}),failed).catch(failed);
           const classified=this.moduleRef.get(ClassifiedAiJobs,{strict:false});
           if(await classified.process(tenant,job=>this.resolveActor(job,true)))processed++;
         }

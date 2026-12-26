@@ -70,6 +70,7 @@ services:
       TPLUS_BOM_SQL_SOCKET: /app/data/tplus-bom-proxy/tplus.sock
       KDOS_ABNORMAL_AI_WORKER_ENABLED: ${KDOS_ABNORMAL_AI_WORKER_ENABLED:-false}
       KDOS_ABNORMAL_AI_CONSUMER_ROLE: observer
+      KDOS_QUALITY_DIVISION_ROUTING: ${KDOS_QUALITY_DIVISION_ROUTING:-true}
       UPLOAD_DIR: /app/data/uploads
     volumes:
       - ./data/uploads:/app/data/uploads

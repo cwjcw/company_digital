@@ -2,7 +2,15 @@ import type {MigrationInterface,QueryRunner} from 'typeorm';
 
 export class ExpenseHistoryRun1798300000000 implements MigrationInterface {
   async up(q:QueryRunner){
-    await q.query(`CREATE TABLE expense_history_run (
+    await q.query(`CREATE TABLE expense_preview_requests (
+      id uuid PRIMARY KEY, tenant_id varchar(64) NOT NULL, inputs jsonb NOT NULL, repair boolean NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT clock_timestamp(), claimed_at timestamptz, result jsonb
+    );
+    ALTER TABLE expense_preview_requests ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE expense_preview_requests FORCE ROW LEVEL SECURITY;
+    CREATE POLICY preview_tenant ON expense_preview_requests USING (tenant_id=current_setting('app.tenant_id',true));
+    CREATE INDEX expense_preview_ready ON expense_preview_requests(tenant_id,created_at) WHERE claimed_at IS NULL;
+    CREATE TABLE expense_history_run (
       id uuid PRIMARY KEY DEFAULT uuidv7(),
       tenant_id varchar(64) NOT NULL,
       owner_id uuid NOT NULL REFERENCES users(id),

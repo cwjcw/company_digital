@@ -1,10 +1,10 @@
 import {BadRequestException, ConflictException, ForbiddenException, Injectable} from '@nestjs/common';
 import {createHash} from 'node:crypto';
 import type {EntityManager} from 'typeorm';
-import {AiModelClient} from '../../integrations/ai/ai-model.client';
+import {PreviewRelay} from './preview-relay';
 import {AbnormalExpenseBasicsApplication} from './abnormal-expense-basics.application';
 import type {ExpenseActor as Actor,ExpenseRow as Row} from './abnormal-expense.policy';
-import {instructions,validate,type Preview} from './classified.preview';
+import {validate,type Preview} from './classified.preview';
 import {qualityDestination,qualityDirector,qualityReviewRequired} from './classified.quality';
 import {resolveFunctionalLeader} from '../organization-directory/department-approval-resolver';
 import {sameApprover} from './approval-merge';
@@ -45,7 +45,7 @@ const filter='tenant_id=$1 AND owner_id=$2 AND batch=$3';
 @Injectable()
 export class HistoryRunApplication{
   private active=0;
-  constructor(private basics:AbnormalExpenseBasicsApplication,private ai:AiModelClient){}
+  constructor(private basics:AbnormalExpenseBasicsApplication,private ai:PreviewRelay){}
   private tx<T>(actor:Actor,work:(m:EntityManager,args:unknown[])=>Promise<T>){
     authorizeHistory(actor);
     return this.basics.transaction(actor,async m=>work(m,await scopeHistory(m,actor)));
@@ -115,8 +115,8 @@ export class HistoryRunApplication{
       if(!chosen.length)return [];
       const started=Date.now(),usage:Row={};let results:unknown[]=[];
       try{
-        const fix=chosen.some(s=>s.attempts>1)?'上次校验失败，请逐字引用原文，核对序号及枚举。':'';
-        const call=await this.ai.complete('kdos-abnormal-judge',instructions+fix,chosen.map(v=>v.input));
+        const fix=chosen.some(s=>s.attempts>1);
+        const call=await this.ai.complete(actor.tenantId,chosen.map(v=>v.input),fix);
         if(call.modelId!=='deepseek-flash')throw new Error('model');
         Object.assign(usage,{provider:call.provider,model:call.modelId,input:call.inputTokens,output:call.outputTokens});
         const rows=(call.content as {r?:unknown[]})?.r;
