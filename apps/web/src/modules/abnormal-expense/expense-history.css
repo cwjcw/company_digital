@@ -42,3 +42,20 @@
 @page historyPacket{size:A4;margin:13mm;@bottom-left{content:"历史核查件 · 不得扣款";font:9pt sans-serif}@bottom-right{content:counter(page);font:9pt sans-serif}}
 @media print{.expense-history{page:historyPacket}.expense-history .continue{display:none}
 body:has(.expense-history) :is(#root,.ant-app),html:has(.expense-history),body:has(.expense-history){height:auto!important;min-height:0!important;margin:0!important;padding:0!important;overflow:visible!important}.expense-history .forms p{margin:5px 0}.expense-history .forms h3{margin:14px 0 6px}.expense-history .forms .ant-descriptions .ant-descriptions-row>td{padding-bottom:6px}.expense-history .opinion{padding:8px 0}.expense-history .forms .ant-collapse .ant-collapse-content-box{padding:8px 12px}.expense-history .forms #comp{break-inside:auto}.expense-history .process i{display:none}.expense-history .forms .ant-descriptions-item-label:after{content:none!important}.expense-history header,.expense-history nav,.expense-history aside,.expense-history .anchors{display:none}.expense-history,.expense-history .workspace,.expense-history main{display:block;height:auto;padding:0;border:none;overflow:visible;background:white;font-size:10pt}.expense-history .forms{padding:0}.expense-history tr,.expense-history .opinion,.expense-history .detail{break-inside:avoid}.expense-history h3{break-after:auto}.expense-history .ant-collapse-content{display:block!important;height:auto!important}.expense-history .ant-collapse-expand-icon{display:none}}
+
+/* The shared print portal hides #root. Reveal only the history path and its current document. */
+@media print {
+  body > #root:has(.expense-history),
+  body > #root :has(.expense-history) {
+    display:block!important;
+    height:auto!important;
+    min-height:0!important;
+    width:auto!important;
+    padding:0!important;
+    margin:0!important;
+    overflow:visible!important;
+    background:white!important;
+  }
+  body > #root :has(.expense-history) > :not(.expense-history):not(:has(.expense-history)),
+  body > #root:has(.expense-history) > :not(.expense-history):not(:has(.expense-history)) { display:none!important; }
+}
