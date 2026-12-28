@@ -1,8 +1,12 @@
+import {abnormalDepartmentRoleOptions,expensePosts} from '@kdos/contracts';
 import {Alert, Button} from 'antd';
 import {useState} from 'react';
 import {api} from '../../api';
 
 export type PreviewResult={
+  categories?:{name:string;ratio:string;amount:string}[];
+  rule?:{code:string;condition:string;shares:{role:string;ratio:string;amount:string}[]};
+  posts?:(keyof typeof expensePosts)[];
   direction:string; secondary:string; evidence:string; reason:string; materials:string[]; strength:string;
 };
 export function PreviewCard({value}:{value:PreviewResult}){
@@ -13,6 +17,10 @@ export function PreviewCard({value}:{value:PreviewResult}){
       <div>原文摘录 “{value.evidence}”</div>
       <div>核查依据 {value.reason}</div>
       <div>建议补充 {value.materials.join('、')}</div>
+      {value.categories&&<div><strong>分类建议 </strong>{value.categories.map(c=>c.name+' '+c.ratio+'%（'+c.amount+' 元）').join('、')||'待核实分类或费用明细'}</div>}
+      {value.categories&&<div><strong>部门建议 </strong>{value.rule?<>{value.rule.condition}
+        <div>{value.rule.shares.map(s=>(abnormalDepartmentRoleOptions.find(r=>r.value===s.role)?.label??s.role)+' '+s.ratio+'%（'+s.amount+' 元）').join('、')}</div></>:'暂不分配责任比例，待负责人核实事实'}</div>}
+      {!!value.posts?.length&&<div>建议核查岗位 {value.posts.map(k=>expensePosts[k]).join('、')}（未认定责任人）</div>}
       <small>DeepSeek Flash · 供部门核查，责任分摊以正式审批为准</small>
     </>}/>;
 }

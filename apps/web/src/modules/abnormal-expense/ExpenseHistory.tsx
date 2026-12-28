@@ -17,7 +17,7 @@ function buildApplication(r:Row){
   return {id:r.no,document_no:r.no,loss:f.price+' 元（预估）',application:{
     initiator:f.initiator,initiatedOn:f.day,department:f.dept,receiving:f.receiving,customer_code:f.client,
     order_number:f.order,documentNo:f.delivery,shipping_on:f.shipped,item_codes:[f.item],shop_name:f.shop,
-    quantity:f.count,reason:f.fact,categories:[{sub_category:f.kind,ratio:100,amount:f.price}],
+    quantity:f.count,reason:f.fact,categories:r.preview?.categories?.map((c:Row)=>({sub_category:c.name,ratio:c.ratio,amount:c.amount}))??[{sub_category:f.kind,ratio:100,amount:f.price}],
   }};
 }
 function Forms({row:r}:{row:Row}){
@@ -33,9 +33,10 @@ function Forms({row:r}:{row:Row}){
         {r.run.stage==='预判待补证'&&<p>申请描述尚不足以定位责任，已停在预判，未创建部门待办。</p>}
         {r.run.stage==='申请待补充'&&<p>已有核查方向，发生部门及发现日期等必填信息待核实，尚未提交审批。</p>}
         <p>订单与图号 {r.checks.orderVerified?'系统精确匹配':'未精确匹配，请核实原对应关系'}</p>
-        {route.blocked&&<p>申请校验 {route.blocked}</p>}</>}
+                {r.run.block&&<p>无法生成部门表 {r.run.block}</p>}
+        {r.run.stage==='部门判定'&&<p>部门责任判定表已生成，等待核实及审核，个人表尚未生成。</p>}</>}
       {r.preview?<PreviewCard value={r.preview}/>:<p>等待 DeepSeek Flash 预判</p>}
-      <p><b>预计审批路径</b> 仅供核查，实际流转以已生成的过程单为准。</p>
+      {!r.run?.root_id&&!r.run?.block&&<><p><b>原分类预计审批路径</b> 仅供核查，实际流转以已生成的过程单为准。</p>
       <div className="process">
         <span>申请资料</span><i>→</i><span>{route.destination}</span>
         {route.blocked?<span>申请受阻</span>:<>
@@ -47,7 +48,7 @@ function Forms({row:r}:{row:Row}){
       </div>
       <p>当前缺项 发生部门、发现日期{route.gaps.length?'。'+route.gaps.join('。'):''}</p>
       {route.fields.length>0&&<p>分类材料 {route.fields.join('、')}</p>}
-      <small>根据原接单单位和预估金额推演，新流程待补充资料。原审批记录见下方。</small>
+      <small>根据原接单单位和预估金额推演，新流程待补充资料。原审批记录见下方。</small></>}
     </section>
     <section id="dep"><h3>部门责任判定表 <small>原记录 {r.departments.length} 行</small></h3>
       {r.departments.map((e:Row)=><div className="detail" key={e.id}>
@@ -112,9 +113,9 @@ function Overview({rows}:{rows:Row[]}){
     <p>按接单事业部选择品管部，品质分摊金额超过 5,000 元需总监审批，首审与总监同人时只审批一次。历史申请缺发生部门及发现日期，所有新审批路径仅供核查。</p>
   </div>;
 }
-export function ExpenseHistory({records,onLeave,onResume,onRefresh}:{records:Row[];onLeave?:()=>void;onResume?:(r:Row)=>void;onRefresh?:()=>void}){
+export function ExpenseHistory({records,onLeave,onResume,onRefresh,initialSearch=''}:{records:Row[];initialSearch?:string;onLeave?:()=>void;onResume?:(r:Row)=>void;onRefresh?:()=>void}){
   const [phase,setPhase]=useState('');
-  const [query,setQuery]=useState(''),[direction,setDirection]=useState(''),[type,setType]=useState(''),[mode,setMode]=useState(0);
+  const [query,setQuery]=useState(initialSearch),[direction,setDirection]=useState(''),[type,setType]=useState(''),[mode,setMode]=useState(0);
   const [offset,setOffset]=useState(0),[selected,select]=useState(''),[overview,show]=useState(false);
   const counts=useMemo(()=>match.map(m=>records.filter(m).length),[records]);
   const rows=useMemo(()=>records.filter(r=>(!phase||r.run?.stage===phase)&&match[mode]!(r)&&(!type||r.application.kind===type)&&
@@ -130,7 +131,7 @@ export function ExpenseHistory({records,onLeave,onResume,onRefresh}:{records:Row
     <nav>{labels.map((v,i)=><button key={i} className={i===mode?'active':''} onClick={()=>{setMode(i);move()}}>{v}<b>{counts[i]}</b></button>)}</nav>
     <div className="workspace"><aside>
       {onLeave&&<select aria-label="当前环节" style={{flex:'none'}} value={phase} onChange={e=>{setPhase(e.target.value);move()}}>
-        <option value="">全部环节</option>{[...new Set(records.map(r=>r.run.stage))].map(k=><option key={k} value={k}>{k}（{records.filter(r=>r.run.stage===k).length}）</option>)}</select>}
+        <option value="">全部环节</option>{[...new Set(['申请阶段','部门判定','个人判定','后续审批','已完成',...records.map(r=>r.run.stage)])].map(k=><option key={k} value={k}>{k}（{records.filter(r=>r.run.stage===k).length}）</option>)}</select>}
       <input type="search"  placeholder="查单号、部门、发起人或异常内容" aria-label="搜索" value={query} onChange={e=>{setQuery(e.target.value);move()}}/>
       <div className="line"><select aria-label="异常类型" value={type} onChange={e=>{setType(e.target.value);move()}}><option value="">全部类型</option>{['品质','交期','业务'].map(v=><option key={v}>{v}</option>)}</select>
       <select aria-label="比较结果" value={direction} onChange={e=>{setDirection(e.target.value);move()}}><option value="">全部结果</option>{[...new Set(records.map(r=>r.analysis.verdict))].map(v=><option key={v}>{v}</option>)}</select>

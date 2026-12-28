@@ -15,7 +15,7 @@ import { ExtraLogisticsConfiguration } from './ExtraLogisticsConfiguration';
 import { LegacyAbnormalHistory } from '../abnormal-cost/AbnormalCostPage';
 import { ResponsibilityHistoryNumber, ResponsibilityHistoryProvider } from './ResponsibilityHistory';
 import {ApprovalAssignment} from './ApprovalAssignment';
-import {ExpensePreview} from './ExpensePreview';
+import {ExpensePreview,PreviewCard} from './ExpensePreview';
 import {ExpenseProcess} from './ExpenseProcess';
 import './classified.css';
 
@@ -47,6 +47,22 @@ function Files({purpose,task,value=[],onChange,root}:{purpose?:string;task?:stri
 }
 function ApplicationFields({options:o,original,testClock}:{options:Row;original?:Row;testClock?:string}){
   const form=Form.useFormInstance(),v=Form.useWatch([],{form,preserve:true})??{};
+  const [thinking,setThinking]=useState(false),[answer,setAnswer]=useState<{key:string;value?:Row;error?:string}>();
+  const draft=(row:Row)=>JSON.stringify({reason:row.reason,loss:row.loss,fee:row.materials?.values?.fee,shop_name:row.shop_name,
+    customer_code:row.customer_code,order_number:row.order_number,item_codes:row.item_codes??[]});
+  const suggested=answer?.key===draft(v)?answer:undefined;
+  async function suggest(){
+    const key=draft(v);
+    setThinking(true);
+    try{
+      const value=await api<Row>('/abnormal-expense/classified/suggest',{method:'POST',body:key});
+      if(key!==draft(form.getFieldsValue(true)))return;
+      setAnswer({key,value});
+      const parts=value.categories.map((c:Row)=>({id:o.categories.find((k:Row)=>c.name===k.sub_category)?.id,ratio:c.ratio}));
+      if(parts.length&&parts.every((c:Row)=>c.id)&&!form.getFieldValue('selected')?.length)
+        form.setFieldsValue({selected:parts.map((c:Row)=>c.id),ratios:Object.fromEntries(parts.map((c:Row)=>[c.id,c.ratio]))});
+    }catch(e){setAnswer({key,error:(e as Error).message});}finally{setThinking(false);}
+  }
   const categories:Row[]=o.categories.filter((c:Row)=>v.selected?.includes(c.id));
   const parts=categories.map(c=>({id:c.id,ratio:categories.length===1?'100':v.ratios?.[c.id]}));
   const amounts=attempt(()=>splitMoney(v.loss,parts,2,true));
@@ -76,6 +92,11 @@ function ApplicationFields({options:o,original,testClock}:{options:Row;original?
       <Form.Item name="loss" label="损失金额（元）" rules={required}><InputNumber stringMode min="0.01" step="0.01"/></Form.Item>
       <Form.Item label="事故级别"><Input disabled value={attempt(()=>expenseLevel(v.loss))??''}/></Form.Item>
       <Form.Item name="reason" label="异常发生原因" className="span-all" rules={required}><Input.TextArea rows={3} maxLength={4000}/></Form.Item>
+      <div className="span-all"><Space wrap>
+        <Button loading={thinking} disabled={!v.loss||!v.reason?.trim()} onClick={()=>void suggest()}>AI 生成分类与分摊建议</Button>
+        <span>填写原因和金额后生成。未选分类时自动带入，提交前请审核。</span>
+      </Space>{suggested?.error&&<Alert type="warning" message={suggested.error}/>}
+      {suggested?.value&&<PreviewCard value={suggested.value as import('./ExpensePreview').PreviewResult}/>}</div>
       <Form.Item name="selected" label="异常二级分类" className="span-all" rules={required}><Checkbox.Group options={o.categories.map((c:Row)=>({label:c.sub_category,value:c.id}))} onChange={()=>form.setFieldValue('ratios',{})}/></Form.Item>
     </div>
     {!!parts.length&&<div className="classified-scroll"><table><thead><tr><th>二级分类</th><th>分类分摊比例（%）</th><th>分类损失金额（元）</th></tr></thead><tbody>
@@ -101,7 +122,17 @@ function DecisionFields({task:t,root,options:o}:{task:Row;root:Row;options:Row})
   const amounts=attempt(()=>splitMoney(t.amount,shares.map(s=>({id:s.role,ratio:s.ratio})),4));
   const subjects=shares.filter(s=>s.unitId).map(s=>({type:'PRIMARY_DEPARTMENT' as const,id:primary(s.unitId)}));
   if(t.action==='MAP')return <>{root.shares.filter((s:Row)=>s.department_id===t.id&&!s.unit_id).map((s:Row)=><Form.Item key={s.id} name={s.role} label={roleName(s.role)} rules={required}><ReadableSelect options={choices(o.units)}/></Form.Item>)}</>;
+  const candidate=root.application.aiPreview?.rule;
+  const suggestedRule=candidate&&root.application.categories.length===1&&root.application.aiPreview.categories?.[0]?.name===t.payload.category&&
+    o.rules?.find((r:Row)=>r.id===candidate.id&&r.version===candidate.version);
   if(t.action==='DEPARTMENT')return <>
+    {suggestedRule&&<Button onClick={()=>form.setFieldsValue({type:suggestedRule.accident_type,ruleId:suggestedRule.id,
+      shares:candidate.shares.map((s:Row)=>({role:s.role,ratio:s.ratio,unitId:mappedUnit(s.role,root.application.receivingId,o.units,o.bindings)}))})}>带入 AI 建议，核对实际部门</Button>}
+    {root.application.historySample&&<div className="classified-grid">
+      <Form.Item label="异常发生部门" name="occurrenceId" rules={required}><ReadableSelect options={choices(o.units)}/></Form.Item>
+      <Form.Item label="异常发现日期" name="discoveredOn" rules={required}><Input type="date"/></Form.Item>
+      <Form.Item label="审核事实与依据" name="reviewBasis" className="span-all" rules={[{required:true,whitespace:true}]}><Input.TextArea rows={3} maxLength={2000} placeholder="核实订单、实际环节、时间记录和费用凭证，说明确认或修改 AI 建议的理由"/></Form.Item>
+    </div>}
     <div className="classified-grid">
       <Form.Item name="type" label="事故类型" rules={required}><ReadableSelect options={Array.from(new Set<string>(o.rules.map((r:Row)=>r.accident_type))).map(value=>({value,label:value}))} onChange={()=>form.setFieldsValue({ruleId:null,shares:[]})}/></Form.Item>
       <Form.Item name="ruleId" label="适用情形" rules={required}><ReadableSelect disabled={!v.type} options={o.rules.filter((r:Row)=>r.accident_type===v.type).map((r:Row)=>({value:r.id,label:r.conditions}))} onChange={id=>{
@@ -128,6 +159,7 @@ function DecisionFields({task:t,root,options:o}:{task:Row;root:Row;options:Row})
     const people=(ids:string[])=>ids.map(id=>({type:'PERSONNEL' as const,id}));
     const all=Object.keys(expensePosts).flatMap(selected);
     return <ResponsibilityHistoryProvider input={{subjects:people(all),categoryCode:'EXTRA_LOGISTICS'}} identityKey={t.id}>
+      {root.application.aiPreview&&<PreviewCard value={root.application.aiPreview}/>}
       <Form.Item label="本部门职责与事实" name="departmentFact" extra="只填写本部门应做的动作、实际执行情况、时间和损失因果。不要将其他部门的失误归入本岗。"
         rules={[{required:!!t.requiresDepartmentFact||!!root.application.materials&&all.length>0,whitespace:true,message:'请填写本部门职责、实际履职与可控条件'},{min:4,max:2000,message:'请填写 4 至 2,000 字的事实说明'}]}>
         <Input.TextArea autoSize={{minRows:2,maxRows:6}} maxLength={2000} showCount/>
@@ -262,9 +294,10 @@ export function ClassifiedPage(){
   const root=detail.data,o=options.data;
   const currentValues=Form.useWatch([],{form,preserve:true})??{};
   const batch=testMode.data?.batch;
+  const [phase,setPhase]=useState('全部'),[find,setFind]=useState(''),[archivedNo,setArchivedNo]=useState('');
   const [archive,setArchive]=useState(false),[source,setSource]=useState<Row>();
   const history=useQuery({queryKey:['expense-history',batch?.id],queryFn:()=>api<Row[]>('/abnormal-expense/history-run'),
-    enabled:archive&&!!testMode.data?.history,staleTime:0,retry:false,gcTime:0});
+    enabled:!!testMode.data?.history,staleTime:0,retry:false,gcTime:0});
   const initial=()=>{
     if(!o||!source)return {};
     const f=source.application;
@@ -340,34 +373,52 @@ export function ClassifiedPage(){
     try{
       const body=revision?{expectedVersion:revision.version,values:data}:creating?data:{taskId:task?.id,action:task?.action,expectedVersion:task?.version,data};
       const saved=await api<Row>(base+(revision?'/'+id+'/resubmit':creating?'':'/'+id+'/actions'),{method:'POST',headers:{'Idempotency-Key':key.current},body:JSON.stringify(body)});
-      if(source&&saved.id)setId(saved.id);
+      if(source&&saved.id){setId(saved.id);void history.refetch();}
+      if(creating&&saved.id&&!revision){
+        setId(saved.id);
+        void api(base+'/'+saved.id+'/preview',{method:'POST',body:JSON.stringify({revision:1})})
+          .then(()=>rows.refetch()).catch(()=>message.warning('部门表已生成，AI 建议未就绪，可在详情重试'));
+      }
       message.success(task?.action==='ASSIGN'?'已确认审批安排':'已提交');close();await rows.refetch();if(id)await detail.refetch();
     }catch(e){setError((e as Error).message);}finally{setBusy(false);}
   };
   const taskOptions=['PERSONAL','DEPARTMENT','MAP'].includes(task?.action);
   const ready=!(creating||taskOptions)||!!o&&!options.isFetching&&!options.isError;
-  const list=(rows.data??[]) as Array<Row & {id:string}>;
+  const records:Row[]=(testMode.data?.history&&history.data)||[];
+  const waiting=records.filter(r=>!r.run.root_id&&!rows.data?.some((v:Row)=>v.historyNo===r.no)).map(r=>({id:r.run.id,document_no:r.no,historyNo:r.no,day:r.application.day,initiator:r.application.initiator,
+    loss:r.application.price,status:'PENDING',phase:'申请阶段',draft:true,block:r.run.block??r.run.stage}));
+  const all: Array<Row & {id:string}>=[...waiting,...(rows.data??[])].filter((r:Row)=>[r.historyNo,r.document_no].join(' ').toUpperCase().includes(find.trim().toUpperCase()));
+  const list=all.filter(r=>phase==='全部'||r.phase===phase);
+  const refreshAll=()=>{void rows.refetch();if(testMode.data?.history)void history.refetch();};
   if(archive&&testMode.data?.history){
     const leave=()=>setArchive(false);
     if(history.error||!history.data)return <Space><Button onClick={leave}>返回异常费用</Button>{history.error?.message??'正在加载历史单据…'}</Space>;
-    return <ExpenseHistory records={history.data} onLeave={leave} onRefresh={()=>void history.refetch()}
+    return <ExpenseHistory records={history.data} initialSearch={archivedNo} onLeave={leave} onRefresh={()=>void history.refetch()}
       onResume={row=>{leave();if(row.run.root_id){setId(row.run.root_id);return;}setSource(row);start();}}/>;
   }
   return <div className="classified-page">
     <Space wrap><h2>异常费用申请表</h2>
-      {testMode.data?.history&&<Button onClick={()=>setArchive(true)}>历史单据与预判</Button>}
+      {testMode.data?.history&&<Button onClick={()=>{setArchivedNo('');setArchive(true);}}>历史单据与预判</Button>}
       {testMode.data?.enabled&&(!batch?<Button onClick={()=>void openTestBatch()}>开启异常费用测试批次</Button>:<><Tag color="volcano">测试模式 · {batch.batch_code}</Tag><Tag>测试时钟 {local(batch.test_clock_at)}</Tag><Button onClick={advanceTestClock}>调整测试时钟</Button></>)}
       {hasResourcePermission('extra-logistics-expenses','create')&&<Button type="primary" onClick={()=>start()}>新增申请</Button>}
-      <Button onClick={()=>void rows.refetch()}>刷新</Button>
+      <Button onClick={refreshAll}>刷新</Button>
       {hasResourcePermission('extra-logistics-expenses','export')&&<Button onClick={()=>void download(base+'/export','classified_expenses.xlsx').catch(e=>message.error(e.message))}>导出 Excel</Button>}
       <TablePermissionButton resource="extra-logistics-expenses"/><ExtraLogisticsConfiguration/><LegacyAbnormalHistory/>
     </Space>
     {testMode.data?.enabled&&<Alert showIcon type="warning" style={{marginBottom:12}} message="当前账号处于异常费用测试模式" description={batch?`测试批次 ${batch.batch_code}。历史重跑和静默验收不发企微、不计入正式责任。其他测试单沿用指定测试接收人。`:'请先开启测试批次。测试时钟仅影响测试批次，不修改服务器时间。'}/>}
+    <Space wrap style={{marginBottom:12}}>
+      <Input allowClear placeholder="搜索原单号或流程单号" value={find} onChange={e=>setFind(e.target.value)}/>
+      {['全部','申请阶段','部门判定','个人判定','后续审批','已完成','已终止'].map(k=><Button key={k} type={phase===k?'primary':'default'}
+        onClick={()=>setPhase(k)}>{k} {k==='全部'?all.length:all.filter(r=>r.phase===k).length}</Button>)}
+    </Space>
+    {testMode.data?.history&&history.error&&<Alert type="warning" message={history.error.message}/>}
     {rows.error&&<Alert type="error" message={rows.error.message}/>}
-    <KdosDataTable<Row & {id:string}> simple systemFields={false} selectable={false} viewKey="classified" resource={hasResourcePermission('extra-logistics-expenses','read')?'extra-logistics-expenses':'extra-logistics-approval-tasks'} rowKey="id"  dataSource={list} loading={rows.isFetching} scroll={{x:980}} columns={[
-      {title:'异常单号',dataIndex:'document_no',render:(value:string,r:Row)=><Button type="link" onClick={()=>setId(r.id)}>{value}</Button>},
+    <KdosDataTable<Row & {id:string}> simple systemFields={false} selectable={false} viewKey="classified" resource={hasResourcePermission('extra-logistics-expenses','read')?'extra-logistics-expenses':'extra-logistics-approval-tasks'} rowKey="id"  dataSource={list} loading={rows.isFetching} scroll={{x:1260}} columns={[
+      {title:'异常单号',dataIndex:'document_no',render:(value:string,r:Row)=><Button type="link" onClick={()=>{if(r.draft){setArchivedNo(r.historyNo);setArchive(true);}else setId(r.id);}}>{value}</Button>},
+      {title:'原单号',dataIndex:'historyNo',permissionField:'document_no'},
+      {title:'当前环节',dataIndex:'phase',render:(v:string,r:Row)=><span>{v}{r.block&&<div>{r.block}</div>}</span>},
       {title:'发起人',dataIndex:'initiator',permissionField:'initiator_id'},{title:'发起日期',dataIndex:'day',permissionField:'initiated_on'},{title:'损失金额（元）',dataIndex:'loss',permissionField:'actual_amount'},{title:'事故级别',dataIndex:'severity',permissionField:'severity_level_id'},
-      {title:'状态',dataIndex:'status',render:(s:string,r:Row)=><Space>{status[s]}{r.test_batch_id&&<Tag color="volcano">TEST · {r.batch_code}</Tag>}</Space>},{title:'我的任务',dataIndex:'mine',permissionField:'document_no',render:(items:string[])=>items?.map(k=><Tag key={k} color="blue">{labels[k]}</Tag>)}]}/>
+      {title:'状态',dataIndex:'status',render:(s:string,r:Row)=><Space>{r.draft?'待补充 · 历史测试':status[s]}{r.test_batch_id&&<Tag color="volcano">TEST · {r.batch_code}</Tag>}</Space>},{title:'我的任务',dataIndex:'mine',permissionField:'document_no',render:(items:string[])=>items?.map(k=><Tag key={k} color="blue">{labels[k]}</Tag>)}]}/>
     <Modal destroyOnHidden width={1240} className="classified-modal" title="异常费用详情" open={!!id} onCancel={()=>setId(null)} footer={<Space><Button onClick={()=>void detail.refetch()}>刷新</Button><Button onClick={()=>setId(null)}>关闭</Button></Space>}>
       {detail.error?<Alert type="error" message={detail.error.message}/>:root?<><Space wrap><Tag>{status[root.status]} · 第 {root.revision} 版</Tag>{root.test_batch_id&&<Tag color="volcano">TEST · {root.batch_code}</Tag>}
         {root.canRevise&&<Button type="primary" onClick={()=>start()}>修订并重新提交</Button>}
@@ -389,12 +440,14 @@ export function ClassifiedPage(){
         </Space>
       </nav>
       <ReadonlyApplication root={root}/>
+      {root.application.historySample&&root.status==='ACTIVE'&&root.tasks.some((t:Row)=>t.kind==='DEPARTMENT'&&['PENDING','CONFIG','MAPPING','VERIFY_SOURCE'].includes(t.status))&&
+        <Alert type="warning" message="部门表已生成，尚不能生成个人表" description="原单按预估金额核查。请核实发生部门、发现日期与订单信息，审核部门分摊。全部部门判定及必要加签通过后，才按实际部门生成个人表。"/>}
       {root.application.silentRun&&<Alert type="info" message={'静默验收 · 不发企微 · 不得扣款 '+(root.application.historyNo??'')}/>}
       <ExpensePreview key={root.id} root={root} refresh={()=>detail.refetch()}/>
         {Object.keys(labels).map(kind=>{
           const tasks=root.tasks.filter((t:Row)=>t.kind===kind);
           return !!tasks.length&&<section key={kind}><h3 tabIndex={-1} id={'process-'+kind}>{labels[kind]}</h3>{tasks.map((t:Row)=><div key={t.id} className="classified-task">
-            <TaskDetails root={root} task={t}/>{t.action&&(t.action!=='APPEAL'||appealIsOpen(t,root.test_batch_id))&&<Button type="primary" onClick={()=>start(t)}>{actions[t.action]}</Button>}
+            <TaskDetails root={root} task={t}/>{t.payload.historyReview&&<p>审核依据 {t.payload.historyReview.basis} · 发现日期 {t.payload.historyReview.discoveredOn}</p>}{t.action&&(t.action!=='APPEAL'||appealIsOpen(t,root.test_batch_id))&&<Button type="primary" disabled={t.action==='DEPARTMENT'&&root.canPreview&&!root.application.aiPreview} onClick={()=>start(t)}>{actions[t.action]}</Button>}
           </div>)}</section>;
         })}</>:'正在读取…'}
     </Modal>

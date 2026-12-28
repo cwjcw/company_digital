@@ -1,3 +1,4 @@
+import {routeProblem} from './expense-suggestion';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import type { EntityManager as Manager } from 'typeorm';
 import { validateMaterials,expenseCenters,expenseChildNumber,expenseLevel,fixed,scaled,splitMoney,sumMoney,virtualExpense,sopChoices,requiresGeneralManager } from '@kdos/contracts';
@@ -192,7 +193,7 @@ export class ClassifiedApplication {
         if(!testBatch||revision||body.testAcceptance!==undefined||!Number.isSafeInteger(body.historyVersion))throw new ForbiddenException('仅限历史批次');
         const params=await scopeHistory(m,actor);
         [historical]=await m.query(`SELECT * FROM expense_history_run WHERE tenant_id=$1 AND owner_id=$2 AND batch=$3 AND id=$4
-          AND version=$5 AND root_id IS NULL AND stage IN ('预判待补证','申请待补充') FOR UPDATE`,[...params,expenseUuid(body.historyId),body.historyVersion]);
+          AND version=$5 AND root_id IS NULL AND stage IN ('预判待补证','申请待补充','申请阶段') FOR UPDATE`,[...params,expenseUuid(body.historyId),body.historyVersion]);
         if(!historical?.preview)throw new ConflictException('记录已更新或尚未预判');
         if(historical.stage==='预判待补证'&&(!body.reason?.startsWith(historical.source.application.fact??'')||
           body.reason.trim().length<=String(historical.source.application.fact??'').trim().length))
@@ -300,6 +301,56 @@ export class ClassifiedApplication {
       return same as Row;
     });
   }
+  async dispatchHistory(id:string,version:number,actor:Actor){
+    logisticsAssert(actor,'create');
+    return this.basics.transaction(actor,async m=>{
+      const args=await scopeHistory(m,actor),tenant=actor.tenantId;
+      const [h]=await m.query(`SELECT * FROM expense_history_run WHERE tenant_id=$1 AND owner_id=$2 AND batch=$3 AND id=$4 FOR UPDATE`,[...args,expenseUuid(id)]);
+      if(!h||!h.preview||h.preview.model!=='deepseek-flash')throw new ConflictException('请先完成真实 AI 建议');
+      if(h.root_id)return {id:h.root_id};
+      if(h.version!==version||h.stage!=='申请阶段')throw new ConflictException('申请已更新');
+      const block=routeProblem(h.source,h.preview);
+      if(block)return {block};
+      const [batch]=await m.query("SELECT id FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND created_by=$2 AND status='OPEN' FOR SHARE",[tenant,actor.userId]);
+      if(!batch)throw new ForbiddenException('请使用本人的开放测试批次');
+      const f=h.source.application,loss=f.price,parts=h.preview.categories;
+      const amounts=checked(()=>splitMoney(loss,parts.map((c:Row)=>({id:c.name,ratio:c.ratio})),2,true));
+      const categories:Row[]=[];
+      for(const part of parts){
+        const found=await m.query("SELECT id,version,sub_category FROM abnormal_expense_categories WHERE tenant_id=$1 AND is_enabled AND deleted_at IS NULL AND major_category_code='EXTRA_LOGISTICS' AND sub_category=$2 FOR SHARE",[tenant,part.name]);
+        if(found.length!==1||!Object.hasOwn(expenseCenters,part.name)||amounts[part.name]!==part.amount)throw new ConflictException('分类或金额需要重新核验');
+        categories.push({...found[0],ratio:part.ratio,amount:part.amount});
+      }
+      const division=/^事业([一二三四])部$/.exec(f.receiving??'');
+      const receivingId=division?(await configured(m,tenant,'RECEIVING_DIVISION_'+('一二三四'.indexOf(division[1]!)+1)))?.department_id:null;
+      if(categories.some(c=>c.sub_category==='品质原因')&&!receivingId)throw new ConflictException('接单事业部未配置');
+      const application={historySample:true,historyNo:f.no,silentRun:true,aiPreview:h.preview,
+        initiator:f.initiator,initiatedOn:f.day,department:f.dept,receiving:f.receiving,receivingId,
+        customer_code:f.client,order_number:f.order,item_codes:f.item?[f.item]:[],quantity:f.count,reason:f.fact,
+        shop_name:f.shop,documentNo:f.delivery,shipping_on:f.shipped,product_files:[],evidence_files:[],categories,
+        loss,severity:expenseLevel(loss),historyChecks:h.source.checks};
+      const date=day();
+      const [counter]=await m.query(`INSERT INTO extra_logistics_daily_counters(tenant_id,business_date,last_number) VALUES($1,$2,1)
+        ON CONFLICT(tenant_id,business_date) DO UPDATE SET last_number=extra_logistics_daily_counters.last_number+1 WHERE extra_logistics_daily_counters.last_number<999 RETURNING last_number`,[tenant,date]);
+      if(!counter)throw new ConflictException('当天流水号已用完');
+      const number='YCWL'+date.replaceAll('-','')+String(counter.last_number).padStart(3,'0');
+      const [root]=await m.query(`INSERT INTO classified_expenses(tenant_id,initiator_id,loss,document_no,application,created_by,updated_by,test_batch_id)
+        VALUES($1,$2::uuid,$3,$4,$5::jsonb,$2::uuid,$2::text,$6::uuid) RETURNING *`,[tenant,actor.userId,loss,number,JSON.stringify(application),batch.id]);
+      for(const [i,c] of categories.entries()){
+        const role=expenseCenters[c.sub_category]!;
+        const route=role==='QUALITY_CENTER'?await qualityDestination(m,tenant,receivingId):null;
+        const unitId=route?route.unitId:(await configured(m,tenant,role))?.department_id;
+        const approver=unitId?await resolveFunctionalLeader(m,tenant,unitId):null;
+        await this.issue(m,actor,root,{kind:'DEPARTMENT',number:expenseChildNumber(number,i+1),unitId,assignee:approver?.id,
+          categoryId:c.id,amount:c.amount,ratio:c.ratio,payload:{category:c.sub_category,role,approver,functional:true,
+          ...(route?{qualityRoute:{...route,requiresDirector:qualityReviewRequired(c.amount)}}:{})}});
+      }
+      await m.query("UPDATE expense_history_run SET root_id=$1,stage='部门判定',updated_at=now(),version=version+1 WHERE id=$2 AND tenant_id=$3",[root.id,h.id,tenant]);
+      await this.basics.auditIn(m,actor,resource,root.id,'history.dispatched',null,{source:h.source_no,number,model:h.preview.model,count:categories.length});
+      return {id:root.id,number};
+    });
+  }
+
   async lifecycle(id:string,body:Row,key:unknown,actor:Actor){
     if(!expenseAdmin(actor))throw new ForbiddenException('仅获授权异常费用管理员可处理撤销、作废和改判');
     only(body,['expectedVersion','reason','action']);
@@ -563,9 +614,17 @@ export class ClassifiedApplication {
           await this.notify(m,actor,root,next);
         }
       }else if(task.kind==='DEPARTMENT'&&body.action==='DEPARTMENT'){
-        if(root.application.historyNo&&(!root.application.aiPreview||root.application.aiPreview.direction==='待核'))
-          throw new ConflictException('历史单据须先按补充后的申请预判并取得有效方向');
-        only(data,['ruleId','sopStatus','sop','sopFiles','supplier','shares',...materialKeys]);
+        if(root.application.historyNo&&!root.application.aiPreview)
+          throw new ConflictException('请先运行 AI 预判，待核时可补充事实并审核');
+        const historyReview=root.test_batch_id&&root.application.historySample;
+        only(data,['ruleId','sopStatus','sop','sopFiles','supplier','shares',...materialKeys,...(historyReview?['reviewBasis','discoveredOn','occurrenceId']:[])]);
+        if(historyReview){
+          const basis=expenseText(data.reviewBasis,'审核事实与依据',2000,true);
+          const discoveredOn=expenseDate(data.discoveredOn),occurrenceId=expenseUuid(data.occurrenceId);
+          await this.validUnit(m,occurrenceId);
+          if(discoveredOn>day())throw new BadRequestException('发现日期不能在未来');
+          task.payload.historyReview={basis,discoveredOn,occurrenceId,by:actor.userId,at:new Date().toISOString()};
+        }
         const [rule]=await m.query('SELECT id,rule_code,accident_type,conditions,policy_version,policy_clause,version,split_mode,shares FROM abnormal_department_responsibility_rules WHERE tenant_id=$1 AND id=$2 AND is_enabled AND deleted_at IS NULL FOR SHARE',[tenant,expenseUuid(data.ruleId)]);
         if(!rule)throw new ConflictException('未找到有效规则，请申请人工裁定');
         if(data.sopStatus&&!sopChoices.includes(data.sopStatus))throw new BadRequestException('SOP选项无效');
@@ -581,7 +640,7 @@ export class ClassifiedApplication {
           await m.query(`INSERT INTO classified_shares(tenant_id,root_id,department_id,role,unit_id,reference,ratio,amount,adjustment,created_by,updated_by)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::uuid,$10::text)`,[tenant,id,task.id,s.role,s.unitId,s.reference,s.ratio,s.amount,s.adjustment,actor.userId]);
         }
-        const fields={rule,sopStatus:data.sopStatus,sop,sopFiles,supplier,materials,submittedShares:shares};
+        const fields={...(historyReview?{historyReview:task.payload.historyReview}:{}),rule,sopStatus:data.sopStatus,sop,sopFiles,supplier,materials,submittedShares:shares};
         if(shares.some(s=>!s.unitId))await this.change(m,actor,task,'MAPPING',fields);
         else await this.finishDepartment(m,actor,root,task,fields);
       }else if(task.kind==='DEPARTMENT'&&task.status==='MAPPING'&&body.action==='MAP'){

@@ -9,6 +9,9 @@ type Session=Request&{user:any;requestId:string};
 @UseGuards(AuthGuard)
 export class ClassifiedController{
   constructor(private readonly commands:ClassifiedApplication,private readonly query:ClassifiedQuery){}
+  @Post('history/:id/dispatch') dispatch(@Param('id') id:string,@Body() body:{version:number},@Req() req:Session){
+    return this.commands.dispatchHistory(id,body.version,expenseActor(req));
+  }
   @Get('test-mode') testMode(@Req() req:Session){return this.commands.testMode(expenseActor(req));}
   @Post('test-batches') openTestBatch(@Req() req:Session){return this.commands.openTestBatch(expenseActor(req));}
   @Patch('test-batches/:id/clock') testClock(@Param('id') id:string,@Body() body:{testClockAt:string;expectedVersion:number},@Req() req:Session){return this.commands.setTestClock(id,body.testClockAt,body.expectedVersion,expenseActor(req));}

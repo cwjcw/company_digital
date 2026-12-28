@@ -1,3 +1,4 @@
+import {phase} from './expense-suggestion';
 import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { buildDataScopeClause } from '../../common/filtering/data-scope';
 import { expenseAdmin,type ExpenseActor as Actor,type ExpenseRow as Row } from './abnormal-expense.policy';
@@ -43,12 +44,15 @@ export class ClassifiedQuery {
           AND (t.assignee_id=$2::uuid OR t.payload->>'appellant'=$2::text OR t.payload->'firstOpinion'->>'by'=$2::text OR t.payload->'LIU_LIQIU'->>'actor'=$2::text)))`;
       }
       const rows:Row[]=await m.query(`SELECT record.id,record.document_no,record.status,record.loss,record.test_batch_id,batch.batch_code,
-        record.application->>'initiator' initiator,
+        record.application->>'initiator' initiator,record.application->>'historyNo' AS "historyNo",
+        ARRAY(SELECT t.kind FROM classified_tasks t WHERE t.tenant_id=record.tenant_id AND t.root_id=record.id AND t.revision=record.revision
+          AND t.status NOT IN ('DONE','SUPERSEDED','REJECTED','RESOLVED','EFFECTIVE')) pending,
         record.application->>'initiatedOn' AS "day",record.application->>'severity' severity,record.application->'item_codes' items,
         (SELECT jsonb_agg(DISTINCT t.kind) FROM classified_tasks t WHERE t.tenant_id=record.tenant_id AND t.root_id=record.id
           AND record.status='ACTIVE' AND t.revision=record.revision AND t.assignee_id=$2::uuid AND t.status IN ('PENDING','MAPPING','FAILED','PROPOSED','MANUAL','REJUDGE','VERIFY_SOURCE')) mine
         FROM classified_expenses record LEFT JOIN abnormal_expense_test_batches batch ON batch.tenant_id=record.tenant_id AND batch.id=record.test_batch_id
         WHERE record.tenant_id=$1 AND (${scope}) ORDER BY record.created_at DESC`,params);
+      for(const r of rows){r.phase=phase(r.status,r.pending);delete r.pending;}
       return actor.abnormalExpenseTestMode===true?rows:rows.map(r=>r.test_batch_id?{...r,mine:[]}:r);
     });
   }
@@ -81,7 +85,7 @@ export class ClassifiedQuery {
       // Formal submissions remain limited to the user's own organization paths.
       const own=actor.abnormalExpenseTestMode?units:units.filter(unit=>person.department_paths.some((path:string[])=>JSON.stringify(path)===JSON.stringify(unit.path)));
       const categories=await m.query("SELECT id,sub_category FROM abnormal_expense_categories WHERE tenant_id=$1 AND major_category_code='EXTRA_LOGISTICS' AND is_enabled AND deleted_at IS NULL AND sub_category=ANY($2::text[]) ORDER BY id",[tenant,Object.keys(expenseCenters)]);
-      const rules:Row[]=kind==='DEPARTMENT'?await m.query("SELECT id,conditions,accident_type,shares,split_mode FROM abnormal_department_responsibility_rules WHERE tenant_id=$1 AND is_enabled AND deleted_at IS NULL ORDER BY rule_code",[tenant]):[];
+      const rules:Row[]=kind==='DEPARTMENT'?await m.query("SELECT id,version,conditions,accident_type,shares,split_mode FROM abnormal_department_responsibility_rules WHERE tenant_id=$1 AND is_enabled AND deleted_at IS NULL ORDER BY rule_code",[tenant]):[];
       const users=kind==='PERSONAL'?await m.query(`SELECT id,display_name,username,employee_no,department_paths FROM users WHERE tenant_id=$1 AND enabled ORDER BY display_name`,[tenant]):[];
       const posts=kind==='PERSONAL'?await m.query("SELECT role_code,general_ratio,serious_ratio,major_ratio,catastrophic_ratio FROM abnormal_personnel_responsibility_rules WHERE tenant_id=$1 AND is_enabled AND deleted_at IS NULL",[tenant]):[];
       return {structuredMaterials:process.env.KDOS_ABNORMAL_MATERIALS_ENABLED==='true',units,own,approvers:Object.fromEntries(approvals.map(a=>[a.id,a.display_name])),initiator:person.display_name,bindings:Object.fromEntries(bindings.map(b=>[b.role_code,b.department_id])),categories,

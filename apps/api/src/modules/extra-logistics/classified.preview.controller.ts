@@ -1,3 +1,6 @@
+import {logisticsAssert,logisticsWriteFields} from './extra-logistics.policy';
+import {checkAdvice,ruleSql} from './expense-suggestion';
+import {expenseLevel} from '@kdos/contracts';
 import {Body, ConflictException, Controller, ForbiddenException, Header, Param, Post, Req, ServiceUnavailableException, UseGuards} from '@nestjs/common';
 import type {Request} from 'express';
 import {AuthGuard} from '../../auth';
@@ -6,7 +9,7 @@ import {expenseActor} from './abnormal-expense-basics.controller';
 import {expenseAdmin, type ExpenseActor, type ExpenseRow} from './abnormal-expense.policy';
 import {ClassifiedApplication} from './classified.application';
 import {ClassifiedQuery} from './classified.query';
-import { validate} from './classified.preview';
+import {checked,only} from './classified.domain';
 
 function maskedInput(a:ExpenseRow) {
   let fact = String(a.reason);
@@ -40,6 +43,31 @@ export class ClassifiedPreviewController {
     return doc;
   }
 
+  @Post('suggest')
+  @Header('Cache-Control','private, no-store')
+  async suggest(@Body() body:ExpenseRow,@Req() req:Request & {user:any;requestId:string}){
+    const actor=expenseActor(req);
+    logisticsAssert(actor,'create');
+    only(body,['reason','loss','fee','shop_name','customer_code','order_number','item_codes']);
+    logisticsWriteFields(actor,{description:body.reason,actual_amount:body.loss,subcategory_id:[]},true);
+    checked(()=>expenseLevel(body.loss));
+    if(typeof body.reason!=='string'||body.reason.trim().length<4||body.reason.length>4000||
+       !Array.isArray(body.item_codes)||body.item_codes.length>200||body.item_codes.some((v:unknown)=>typeof v!=='string'))
+      throw new ConflictException('请先核实异常描述及图号');
+    const key=actor.tenantId+'/'+actor.userId+'/suggest';
+    if(this.pending.has(key))throw new ConflictException('正在生成建议');
+    this.pending.add(key);
+    try{
+      const input=maskedInput({...body,initiator:req.user.display_name??req.user.displayName,categories:[],materials:{values:{fee:''}}});
+      if(input.fact==='描述不足')throw new ConflictException('请补充异常发生经过');
+      const call=await this.ai.complete(actor.tenantId,[input],false,true);
+      const rows=(call.content as {r?:unknown[]})?.r;
+      const rules=await this.app.basics.transaction(actor,m=>m.query(ruleSql,[actor.tenantId]));
+      const result=Array.isArray(rows)&&rows.length===1&&checkAdvice(input,rows[0],rules,body.loss);
+      if(!result||call.modelId!=='deepseek-flash')throw new ServiceUnavailableException('分类建议未通过校验，请重试');
+      return result;
+    }finally{this.pending.delete(key);}
+  }
   @Post(':id/preview')
   @Header('Cache-Control','private, no-store')
   async preview(@Param('id') id:string,@Body() body:{revision:number},
@@ -52,9 +80,10 @@ export class ClassifiedPreviewController {
     this.pending.add(key);
     try {
       const input=maskedInput(doc.application);
-      const call=await this.ai.complete(actor.tenantId,[input]);
+      const call=await this.ai.complete(actor.tenantId,[input],false,true);
       const rows=(call.content as {r?:unknown[]})?.r;
-      const result=Array.isArray(rows)&&rows.length===1&&validate(input,rows[0]);
+      const rules=await this.app.basics.transaction(actor,m=>m.query(ruleSql,[actor.tenantId]));
+      const result=Array.isArray(rows)&&rows.length===1&&checkAdvice(input,rows[0],rules,doc.loss);
       if (!result||call.modelId!=='deepseek-flash') throw new ServiceUnavailableException('预判结果校验失败，请重试');
       const snapshot={...result,model:call.modelId,at:call.finishedAt};
       await this.allowed(id,body.revision,actor);

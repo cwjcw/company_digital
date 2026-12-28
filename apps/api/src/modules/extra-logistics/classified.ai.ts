@@ -83,7 +83,8 @@ export class ClassifiedAiQuery {
           conditions:clean(s.payload.rule.conditions),accident_type:s.payload.rule.accident_type,policy_version:s.payload.rule.policy_version},
         localFact:[facts,supplement,...(multi?[]:[clean(s.payload.sop),clean(a.reason)])].filter(Boolean).join('\n'),
         hasSopFiles:!!s.payload.sopFiles?.length,reference:s.reference,adjustment:clean(s.adjustment),
-        amount:s.share,percentage:s.percentage,categoryAmount:s.amount,categoryRatio:s.ratio,sopStatus:s.payload.sopStatus,sop:clean(s.payload.sop),supplier:!!s.payload.supplier})),
+        amount:s.share,percentage:s.percentage,categoryAmount:s.amount,categoryRatio:s.ratio,...(s.payload.historyReview?{historyEvidence:clean(s.payload.historyReview.basis),discoveredOn:s.payload.historyReview.discoveredOn}:{}),
+        sopStatus:s.payload.sopStatus,sop:clean(s.payload.sop),supplier:!!s.payload.supplier})),
       shipping:sales?{actual:sales.shippingOn,checkedAt:sales.queriedAt}:'未知',production:await expenseProductionEvidence(m,{
         tenantId:tenant,userId:actor.userId,permissions:actor.permissions,username:actor.username??'',source:'system',
         requestId:actor.requestId??'',tableDataScopes:actor.tableDataScopes??[]

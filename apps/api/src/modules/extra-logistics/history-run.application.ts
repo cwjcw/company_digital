@@ -1,21 +1,22 @@
+import {checkAdvice,phase,ruleSql,routeProblem} from './expense-suggestion';
 import {BadRequestException, ConflictException, ForbiddenException, Injectable} from '@nestjs/common';
 import {createHash} from 'node:crypto';
 import type {EntityManager} from 'typeorm';
 import {PreviewRelay} from './preview-relay';
 import {AbnormalExpenseBasicsApplication} from './abnormal-expense-basics.application';
 import type {ExpenseActor as Actor,ExpenseRow as Row} from './abnormal-expense.policy';
-import {validate,type Preview} from './classified.preview';
+import {type Preview} from './classified.preview';
 import {qualityDestination,qualityDirector,qualityReviewRequired} from './classified.quality';
 import {resolveFunctionalLeader} from '../organization-directory/department-approval-resolver';
 import {sameApprover} from './approval-merge';
 
-export const historyBatch='HIST-20261218';
+export const historyBatch='HIST-20261218-R50';
 const digest=(text:string)=>createHash('sha256').update(text).digest('hex');
 // Only the reviewed source bundle and independently masked inputs can be ingested.
-const manifest='c27df0798d1d1b85b5805f5b00dc757f63d2e9d44f362b5110724d3d4890b826';
+const manifest='dc84164b4d7cd26c957a45f61c112b084d5a7cb38487547b624d972b0785b735';
 export function verifiedChunk(data:Row):Row[]{
   const {part,hashes,chunk}=data;
-  if(!Number.isInteger(part)||part<0||part>=144||!Array.isArray(hashes)||hashes.length!==144||
+  if(!Number.isInteger(part)||part<0||part>=10||!Array.isArray(hashes)||hashes.length!==10||
     !hashes.every(h=>typeof h==='string'&&/^[a-f0-9]{64}$/.test(h))||digest(hashes.join(''))!==manifest||
     typeof chunk!=='string'||digest(chunk)!==hashes[part])throw new BadRequestException('历史来源校验失败');
   return JSON.parse(chunk);
@@ -92,10 +93,12 @@ export class HistoryRunApplication{
   }
   list(actor:Actor){
     return this.tx(actor,async(m,args)=>{
-      const rows:Row[]=await m.query(`SELECT h.id,h.source,h.preview,h.stage,h.version,h.root_id,e.document_no,e.status,h.attempts,h.updated_at,h.runs
+      const rows:Row[]=await m.query(`SELECT h.id,h.source,h.preview,h.stage,h.version,h.root_id,e.document_no,e.status,h.attempts,h.updated_at,h.runs,
+        ARRAY(SELECT t.kind FROM classified_tasks t WHERE t.tenant_id=e.tenant_id AND t.root_id=e.id AND t.revision=e.revision AND t.status NOT IN ('DONE','SUPERSEDED','REJECTED','RESOLVED','EFFECTIVE')) pending
         FROM expense_history_run h LEFT JOIN classified_expenses e ON e.id=h.root_id AND e.tenant_id=h.tenant_id AND e.test_batch_id IS NOT NULL
         WHERE h.tenant_id=$1 AND h.owner_id=$2 AND h.batch=$3 ORDER BY h.source_no`,args);
-      return rows.map(({source,preview,...state})=>({...source,preview,run:state,
+      return rows.map(({source,preview,...state})=>({...source,preview,run:{...state,stage:state.root_id?phase(state.status,state.pending):state.stage,
+          block:preview&&!state.root_id?routeProblem(source,preview):null},
         analysis:{...source.analysis,verdict:preview?compareDirections(source,preview):state.stage}}));
     });
   }
@@ -111,12 +114,12 @@ export class HistoryRunApplication{
         AND attempts<3 AND (stage IN ('待预判','技术失败') OR (stage='预判中' AND updated_at<now()-interval '4 minutes'))
         ORDER BY seq FOR UPDATE SKIP LOCKED), claimed AS (
         UPDATE expense_history_run h SET stage='预判中',updated_at=now(),attempts=attempts+1,version=version+1 FROM picked
-        WHERE h.id=picked.id RETURNING h.seq,h.source->'input' input,h.version,h.attempts) SELECT * FROM claimed ORDER BY seq`,[...args,seqs]));
+        WHERE h.id=picked.id RETURNING h.seq,h.source->'input' input,h.source,h.version,h.attempts) SELECT * FROM claimed ORDER BY seq`,[...args,seqs]));
       if(!chosen.length)return [];
       const started=Date.now(),usage:Row={};let results:unknown[]=[];
       try{
         const fix=chosen.some(s=>s.attempts>1);
-        const call=await this.ai.complete(actor.tenantId,chosen.map(v=>v.input),fix);
+        const call=await this.ai.complete(actor.tenantId,chosen.map(v=>v.input),fix,true);
         if(call.modelId!=='deepseek-flash')throw new Error('model');
         Object.assign(usage,{provider:call.provider,model:call.modelId,input:call.inputTokens,output:call.outputTokens});
         const rows=(call.content as {r?:unknown[]})?.r;
@@ -128,11 +131,12 @@ export class HistoryRunApplication{
       const at=new Date().toISOString(),ms=Date.now()-started;
       return this.tx(actor,async(m,args)=>{
         const response:Row[]=[];
+        const rules=await m.query(ruleSql,[actor.tenantId]);
         for(const job of chosen){
           const found=results.filter(s=>Array.isArray(s)&&s[0]===job.seq);
-          const valid=found.length===1?validate(job.input,found[0]):undefined;
+          const valid=found.length===1?checkAdvice(job.input,found[0],rules,job.source.application.price):undefined;
           const result=valid&&valid.materials.length?{...valid,model:usage.model,at}:null;
-          const stage=stageOf(result??undefined);
+          const stage=result?'申请阶段':'技术失败';
           const record={...usage,at,ms,seqs:chosen.map(s=>s.seq),error:result?null:usage.error??'VALIDATION'};
           const [row]=await m.query(`WITH changed AS (UPDATE expense_history_run SET stage=$6,preview=$7::jsonb,version=version+1,
               updated_at=now(),runs=runs||jsonb_build_array($8::jsonb)
