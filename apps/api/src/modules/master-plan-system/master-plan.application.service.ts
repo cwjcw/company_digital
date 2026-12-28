@@ -1,3 +1,4 @@
+import { syncHeldEdits } from "./master-plan.held-quantity";
 import { mpsQuantityBatchFields } from '@kdos/contracts';
 import { demandLinksReady, linkNewDemandRecord } from "./master-plan.demand-links";
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, Optional } from "@nestjs/common";
@@ -183,6 +184,8 @@ export class MasterPlanApplicationService {
       || (input.groupPlanAliases !== undefined && !Array.isArray(input.groupPlanAliases))
       || (input.resolveStaleDemandExceptionIds !== undefined && !Array.isArray(input.resolveStaleDemandExceptionIds))) throw new BadRequestException("收尾命令参数格式无效");
     const allocations = input.allocationChanges, monthly = input.monthlyChanges, bases = input.baseChanges, zeroKeys = input.zeroQuantityBaseKeys;
+    if ([...monthly, ...bases].some(row => row.divisionId !== undefined))
+      throw new ConflictException("下游计划不能直接改派，请在订单分配表办理事业部变更");
     const requestedAliases = input.groupPlanAliases ?? [];
     const staleDemandExceptionIds = input.resolveStaleDemandExceptionIds ?? [];
     const rows = [...allocations, ...monthly, ...bases];
@@ -308,7 +311,6 @@ export class MasterPlanApplicationService {
       for(const change of monthly){
         const before=monthlyMap.get(change.id)!; const quantity=change.requiredQuantity===undefined?undefined:String(change.requiredQuantity);
         const sets:string[]=[];const params:unknown[]=[actor.tenantId,change.id,change.expectedVersion,actor.userId];
-        if(change.divisionId!==undefined){params.push(change.divisionId);sets.push(`division_id=$${params.length}::uuid`);}
         if(quantity!==undefined){params.push(quantity);const ix=params.length;sets.push(`required_quantity=$${ix}::numeric`,`pending_quantity=greatest($${ix}::numeric-cumulative_inbound_quantity,0)`,`completion_rate=CASE WHEN $${ix}::numeric<=0 THEN 0 ELSE round(least(greatest(cumulative_inbound_quantity,0)/$${ix}::numeric,1),4) END`);}
         sets.push("updated_at=now()","updated_by=$4::uuid","version=version+1");
         const [after]=await manager.query(`UPDATE mps_monthly_plans SET ${sets.join(",")} WHERE tenant_id=$1 AND id=$2::uuid AND version=$3 RETURNING *`,params);
@@ -317,7 +319,6 @@ export class MasterPlanApplicationService {
       }
       for(const change of bases){
         const before=baseMap.get(change.id)!;const sets:string[]=[];const params:unknown[]=[actor.tenantId,change.id,change.expectedVersion,actor.userId];
-        if(change.divisionId!==undefined){params.push(change.divisionId);sets.push(`division_id=$${params.length}::uuid`);}
         if(change.plannedQuantity!==undefined){params.push(String(change.plannedQuantity));sets.push(`planned_quantity=$${params.length}::numeric`);}
         sets.push("updated_at=now()","updated_by=$4::uuid","version=version+1");
         const [after]=await manager.query(`UPDATE mps_base_plans SET ${sets.join(",")} WHERE tenant_id=$1 AND id=$2::uuid AND version=$3 RETURNING *`,params);
@@ -431,7 +432,10 @@ export class MasterPlanApplicationService {
     const result = await this.translateDatabaseError(() => this.dataSource.transaction(async (manager) => {
       await manager.query("SELECT set_config('app.tenant_id',$1,true)", [actor.tenantId]);
       if(code==="mps-order-allocations")await this.assertAllocationVendorTarget(manager,values.supplierName,values.divisionId);
-      if (code === "mps-base-plans") await this.assertBasePlanAllocation(manager, values, actor.tenantId);
+      if (code === "mps-base-plans" || code === "mps-shipping-plans") {
+        await this.assertPlanAllocation(manager, values, actor.tenantId, code);
+        this.assertCreateScope(resource, this.toDatabaseRecord(resource, values), actor);
+      }
       const columns = columnsFor(resource);
       await this.assignDeliveryCode(resource, values, actor.tenantId, manager, actor.userId ?? MASTER_PLAN_SYSTEM_USER_ID);
       const actorId = actor.userId ?? MASTER_PLAN_SYSTEM_USER_ID;
@@ -550,14 +554,16 @@ export class MasterPlanApplicationService {
       await this.audit(manager, actor, code, id, correction ? `${code}.historical_corrected` : `${code}.updated`, current,
         correction ? { ...committedRow, correctionReason: String(body.correctionReason).trim() } : committedRow);
       if (resource.code === "mps-shipping-plans") await this.enqueueShippingPlanKeyFieldsChanged(manager, actor, current, committedRow);
-      if(code==='mps-order-allocations')await this.enqueueAllocationReconciliations(manager,actor,[{before:current,after:committedRow}]);
-      else await this.enqueueReconciliation(manager, resource, actor, id, committedRow);
+      const synchronized = code==='mps-order-allocations' && await this.enqueueAllocationReconciliations(manager,actor,[{before:current,after:committedRow}]);
+      if (code!=='mps-order-allocations') await this.enqueueReconciliation(manager, resource, actor, id, committedRow);
       return {
+        ...(synchronized ? { quantitySynchronized: true } : {}),
         id: committedRow.id,
         version: Number(committedRow.version),
         values: Object.fromEntries(entries.map(([field]) => [field, committedRow[columns[field]!]]))
       };
     }));
+    if ("quantitySynchronized" in result && result.quantitySynchronized) return result;
     const reconciliation = await this.completeReconciliation(resource);
     return reconciliation ? { ...result, reconciliation } : result;
   }
@@ -1085,12 +1091,15 @@ export class MasterPlanApplicationService {
       await manager.query("INSERT INTO idempotency_keys(key,request_hash,response_json,created_by,updated_by) VALUES($1,$2,$3::jsonb,$4::uuid,$5)", [storageKey, requestHash, JSON.stringify(response), actor.userId ?? MASTER_PLAN_SYSTEM_USER_ID, actor.userId ?? MASTER_PLAN_SYSTEM_USER_ID]);
       if (response.succeeded > 0) {
         if (resource.code === "mps-base-plans") await this.enqueueBasePlanReconciliation(manager, actor, allocationChanges.map(change => change.after));
-        else if(resource.code==='mps-order-allocations')await this.enqueueAllocationReconciliations(manager,actor,allocationChanges);
+        else if(resource.code==='mps-order-allocations') {
+          if (await this.enqueueAllocationReconciliations(manager,actor,allocationChanges)) return {...response, quantitySynchronized:true};
+        }
         else await this.enqueueReconciliation(manager, resource, actor);
       }
       return response;
     }));
     if (result.repeated || !result.succeeded) { void this.sync.processOutbox().catch(() => undefined); return result; }
+    if ("quantitySynchronized" in result && result.quantitySynchronized) return result;
     const reconciliation = await this.completeReconciliation(resource);
     return reconciliation ? { ...result, reconciliation } : result;
   }
@@ -1137,7 +1146,7 @@ export class MasterPlanApplicationService {
           const values = this.writable(resource, input.values, actor, "create");
           this.validateRequiredOnCreate(resource, values);
           if(code==="mps-order-allocations")await this.assertAllocationVendorTarget(manager,values.supplierName,values.divisionId);
-          if (code === "mps-base-plans") await this.assertBasePlanAllocation(manager, values, actor.tenantId);
+          if (code === "mps-base-plans" || code === "mps-shipping-plans") await this.assertPlanAllocation(manager, values, actor.tenantId, code);
           await this.fillReportSource(resource, values, actor.tenantId, manager, shippingMonthlyPlanIds);
           this.assertCreateScope(resource, this.toDatabaseRecord(resource, values), actor);
           this.validateCrossFields(resource, this.toDatabaseRecord(resource, values));
@@ -1165,7 +1174,7 @@ export class MasterPlanApplicationService {
         if (!this.recordAllowed(resource, current, actor, "import") || !this.recordAllowed(resource, current, actor, "read")
           || !this.recordAllowed(resource, current, actor, "update") || !this.recordAllowed(resource, current, actor, "batch_update")) throw new ForbiddenException(`当前数据范围不允许导入修改记录：${input.id}`);
         if (Number(current.version) !== input.expectedVersion) throw new ConflictException(`记录版本已变化，请重新导出后导入：${input.id}`);
-        const values = this.writable(resource, input.values, actor);
+        const values = this.writable(resource, this.importPatch(resource, input.values, current), actor);
         if(code==="mps-order-allocations" && Object.hasOwn(values,"divisionId")
           && String(values.divisionId??"")!==String(current.division_id??"")) throw new ConflictException("Excel更新不能直接变更承接事业部，请使用专用预览与确认操作");
         if(code==="mps-order-allocations")await this.assertAllocationVendorTarget(manager,values.supplierName??current.supplier_name,values.divisionId??current.division_id);
@@ -1207,7 +1216,9 @@ export class MasterPlanApplicationService {
       await manager.query("INSERT INTO idempotency_keys(key,request_hash,response_json,created_by,updated_by) VALUES($1,$2,$3::jsonb,$4::uuid,$4::uuid)", [storageKey, fileHash, JSON.stringify(response), actorId]);
       if (createdCount || updatedCount) {
         if (resource.code === "mps-base-plans") await this.enqueueBasePlanReconciliation(manager, actor, allocationChanges.map(change => change.after));
-        else if(resource.code==='mps-order-allocations')await this.enqueueAllocationReconciliations(manager,actor,allocationChanges);
+        else if(resource.code==='mps-order-allocations') {
+          if (await this.enqueueAllocationReconciliations(manager,actor,allocationChanges)) return {...response, quantitySynchronized:true};
+        }
         else await this.enqueueReconciliation(manager, resource, actor);
       }
       return response;
@@ -1215,6 +1226,7 @@ export class MasterPlanApplicationService {
     const result = await this.translateDatabaseError(() => transactionManager ? work(transactionManager) : this.dataSource.transaction(work));
     if (transactionManager) return result;
     if (result.repeated || !(result.created + result.updated)) { void this.sync.processOutbox().catch(() => undefined); return result; }
+    if ("quantitySynchronized" in result && result.quantitySynchronized) return result;
     const reconciliation = await this.completeReconciliation(resource);
     return reconciliation ? { ...result, reconciliation } : result;
   }
@@ -1237,6 +1249,7 @@ export class MasterPlanApplicationService {
           if (!resource.create || !hasMasterPlanPermission(actor, code, "create")) throw new ForbiddenException("当前权限组没有该表新增权限，不能导入新增记录");
           const values = this.writable(resource, input.values, actor, "create");
           this.validateRequiredOnCreate(resource, values);
+          if (code === "mps-shipping-plans") await this.assertPlanAllocation(this.dataSource.manager, values, actor.tenantId, code);
           await this.fillReportSource(resource, values, actor.tenantId);
           this.assertCreateScope(resource, this.toDatabaseRecord(resource, values), actor);
           this.validateCrossFields(resource, this.toDatabaseRecord(resource, values));
@@ -1257,7 +1270,7 @@ export class MasterPlanApplicationService {
         if (!this.recordAllowed(resource, current, actor, "import") || !this.recordAllowed(resource, current, actor, "read")
           || !this.recordAllowed(resource, current, actor, "update") || !this.recordAllowed(resource, current, actor, "batch_update")) throw new ForbiddenException("当前数据范围不允许修改该记录");
         if (Number(current.version) !== input.expectedVersion) throw new ConflictException("记录版本已变化，请重新导出");
-        const values = this.writable(resource, input.values, actor);
+        const values = this.writable(resource, this.importPatch(resource, input.values, current), actor);
         if(code==="mps-order-allocations" && Object.hasOwn(values,"divisionId")
           && String(values.divisionId??"")!==String(current.division_id??"")) throw new ConflictException("Excel更新不能直接变更承接事业部，请使用专用预览与确认操作");
         this.normalizeSystemSetting(resource, current, values);
@@ -1307,8 +1320,8 @@ export class MasterPlanApplicationService {
     return reconciliation ? { ...result, reconciliation } : result;
   }
 
-  async completeImportReconciliation(code:string,result:{created:number;updated:number;repeated?:boolean}) {
-    if(result.repeated || !(result.created+result.updated))return result;
+  async completeImportReconciliation(code:string,result:{created:number;updated:number;repeated?:boolean;quantitySynchronized?:boolean}) {
+    if(result.quantitySynchronized || result.repeated || !(result.created+result.updated))return result;
     const reconciliation=await this.completeReconciliation(this.resource(code));
     return reconciliation?{...result,reconciliation}:result;
   }
@@ -1342,6 +1355,21 @@ export class MasterPlanApplicationService {
   }
   private label(resource: MasterPlanResource, key: string) { return fieldsFor(resource).find((field) => field.key === key)?.label ?? key; }
 
+  // Unmodified create-only references may appear in old exports. Never write them back.
+  private importPatch(resource: MasterPlanResource, values: Record<string, unknown>, current: Record<string, unknown>) {
+    if (resource.code === "mps-material-reports" && values.weeklyPlanId && values.weeklyPlanId === current.weekly_plan_id) {
+      const patch = { ...values };
+      delete patch.weeklyPlanId;
+      return patch;
+    }
+    if (resource.createOnlyFields?.includes("divisionId") && values.divisionId && values.divisionId === current.division_id) {
+      const patch = { ...values };
+      delete patch.divisionId;
+      return patch;
+    }
+    return values;
+  }
+
   private writable(resource: MasterPlanResource, body: Record<string, unknown>, actor: MasterPlanActor, action: "create" | "update" = "update") {
     /* 身份字段（createOnlyFields）只在新增时可写，记录生成后不再接受普通修改。 */
     const allowed = new Map(fieldsFor(resource)
@@ -1351,6 +1379,8 @@ export class MasterPlanApplicationService {
     for (const [field, raw] of Object.entries(body)) {
       if (["expectedVersion", "id", "version", "createdBy", "createdAt", "updatedBy", "updatedAt", "tenantId"].includes(field)) continue;
       if (field==='correctionReason' && resource.code==='mps-process-reports' && action==='update') continue;
+      if (action === "update" && field === "divisionId" && ["mps-base-plans","mps-weekly-plans","mps-monthly-plans","mps-shipping-plans"].includes(resource.code))
+        throw new BadRequestException("承接事业部只读，请在订单分配表办理事业部变更");
       const definition = allowed.get(field); if (!definition) throw new BadRequestException(`字段 ${field} 不允许写入`);
       const canWrite = hasMasterPlanFieldPermission(actor, resource.code, field, "update")
         || (action === "create" && (hasMasterPlanFieldPermission(actor, resource.code, field, "read") || !hasMasterPlanPermission(actor, resource.code, "read")));
@@ -1369,11 +1399,12 @@ export class MasterPlanApplicationService {
     }
   }
 
-  /** New manual/imported base plans must originate from one active positive allocation.
+  /** New manual/imported base and shipping plans must originate from one active positive allocation.
    * Resolve a missing division only when the exact order+item has one unambiguous division.
    * The row lock keeps the allocation valid through the base-plan insert transaction.
    */
-  private async assertBasePlanAllocation(manager: EntityManager, values: Record<string, unknown>, tenantId: string) {
+  private async assertPlanAllocation(manager: EntityManager, values: Record<string, unknown>, tenantId: string, code: string) {
+    const label = code === "mps-shipping-plans" ? "出货计划" : "基础计划";
     const orderNumber = String(values.orderNumber ?? "").trim();
     const itemCode = String(values.itemCode ?? "").trim();
     const requestedDivision = values.divisionId == null || values.divisionId === "" ? null : String(values.divisionId);
@@ -1383,8 +1414,8 @@ export class MasterPlanApplicationService {
       ${requestedDivision ? "AND division_id=$4::uuid" : ""} ORDER BY id FOR SHARE`,
       requestedDivision ? [tenantId, orderNumber, itemCode, requestedDivision] : [tenantId, orderNumber, itemCode]);
     const divisions = [...new Set(allocations.map((row: Record<string, unknown>) => String(row.division_id ?? "")))].filter(Boolean);
-    if (!allocations.length || !divisions.length) throw new BadRequestException("基础计划必须关联同租户、同订单号和品项编码的有效订单分配");
-    if (requestedDivision && !divisions.includes(requestedDivision)) throw new BadRequestException("基础计划承接事业部与有效订单分配不一致");
+    if (!allocations.length || !divisions.length) throw new BadRequestException(label + "必须关联同租户、同订单号和品项编码的有效订单分配");
+    if (requestedDivision && !divisions.includes(requestedDivision)) throw new BadRequestException("计划承接事业部与有效订单分配不一致");
     if (!requestedDivision && divisions.length !== 1) throw new BadRequestException("该订单和品项存在多个承接事业部，请明确选择与订单分配一致的事业部");
     values.divisionId = requestedDivision ?? divisions[0];
   }
@@ -1507,6 +1538,7 @@ export class MasterPlanApplicationService {
     try { return await operation(); }
     catch (error) {
       const code = (error as { code?: string }).code;
+      if (code === "55P03") throw new ConflictException("相关计划正被其他操作占用，本次操作已撤销，请刷新后重试");
       if (code === "23505") throw new ConflictException("相同业务唯一键的记录已存在，请修改原记录");
       if (code === "23503") throw new BadRequestException("关联的上游记录不存在或已失效");
       if (code === "23001") throw new ConflictException("该记录已被下游业务引用，不能直接删除");
@@ -1659,9 +1691,12 @@ export class MasterPlanApplicationService {
   }
 
   private async enqueueAllocationReconciliations(manager:EntityManager,actor:MasterPlanActor,changes:Array<{before:Record<string,unknown>|null;after:Record<string,unknown>}>){
+    const synchronized = await syncHeldEdits(manager, actor, changes);
     const keys=new Map<string,Record<string,unknown>>();
     for(const change of changes)for(const row of [change.before,change.after])if(row&&row.order_number&&row.item_code&&uuidPattern.test(String(row.division_id??'')))keys.set(JSON.stringify([row.order_number,row.item_code,row.division_id]),row);
+    for (const k of synchronized.keys()) keys.delete(k);
     for(const row of keys.values())await this.enqueueReconciliation(manager,this.resource('mps-order-allocations'),actor,String(row.id),row);
+    return synchronized.size > 0 && keys.size === 0;
   }
 
   private async enqueueReconciliation(manager: EntityManager, resource: MasterPlanResource, actor: MasterPlanActor, recordId: string | null = null, record: Record<string, unknown> | null = null, scopeOverride?: Record<string, unknown>) {

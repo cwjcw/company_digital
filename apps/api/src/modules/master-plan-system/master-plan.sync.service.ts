@@ -948,22 +948,24 @@ export class MasterPlanSyncService {
         JOIN mps_base_plans base ON base.tenant_id=weekly.tenant_id AND base.id=weekly.base_plan_id
         WHERE weekly.tenant_id=$1 AND ($2::uuid[] IS NULL OR base.id=ANY($2::uuid[]))
           AND COALESCE(to_jsonb(weekly)->>'lifecycle_status','ACTIVE') IN ('ON_HOLD','CANCELLED')`,[tenantId,requestedBasePlanIds]);
-      // Filter already-executed weekly rows before the upsert. Migration119's
+      // Only the allocation transfer command may move an existing weekly plan.
+      // Filter division conflicts and already-executed weekly rows before the upsert. Migration119's
       // trigger remains authoritative; this prevents one protected row from
       // rolling back unrelated eligible rows in the same tenant-wide sync.
-      const protectedExisting=await manager.query(`${weeklyBlockedMonthlySql}SELECT base.id AS base_plan_id,weekly.id AS weekly_plan_id,
+      const protectedExisting=await manager.query(`${weeklyBlockedMonthlySql}SELECT base.id AS base_plan_id,weekly.id AS weekly_plan_id, weekly.division_id IS DISTINCT FROM base.division_id AS division_conflict,
           weekly.order_number,weekly.item_code
         FROM mps_base_plans base JOIN mps_weekly_plans weekly
           ON weekly.tenant_id=base.tenant_id AND weekly.base_plan_id=base.id
         WHERE base.tenant_id=$1 AND ($2::uuid[] IS NULL OR base.id=ANY($2::uuid[])) AND ${businessAdmission}
           AND COALESCE(to_jsonb(weekly)->>'lifecycle_status','ACTIVE') IN ('ACTIVE','LEGACY_RETAINED')
-          AND mps_weekly_has_execution(weekly.tenant_id,weekly.id)
+          AND (weekly.division_id IS DISTINCT FROM base.division_id OR
+            (mps_weekly_has_execution(weekly.tenant_id,weekly.id)
           AND ((NOT EXISTS(SELECT 1 FROM mps_weekly_process_plans p WHERE p.tenant_id=weekly.tenant_id AND p.weekly_plan_id=weekly.id)
                 AND (${weeklyHasProcessExecutionSql("weekly")} OR EXISTS(SELECT 1 FROM audit_logs a WHERE a.tenant_id=weekly.tenant_id
                   AND a.resource='mps-weekly-process-plans' AND a.record_id=weekly.id::text
                   AND a.action IN ('mps-weekly-plans.process_config_confirmed','mps-weekly-plans.process_config_initialized'))))
             OR (weekly.division_id,weekly.order_number,weekly.item_code,weekly.delivery_number,weekly.manufacturing_method)
-              IS DISTINCT FROM (base.division_id,base.order_number,base.item_code,base.delivery_number,${targetManufacturing}))
+              IS DISTINCT FROM (base.division_id,base.order_number,base.item_code,base.delivery_number,${targetManufacturing}))))
         ORDER BY base.id FOR UPDATE OF weekly`,[tenantId,basePlanIds]);
       const manualQuantity=await manager.query(`${weeklyBlockedMonthlySql}SELECT w.base_plan_id,w.id FROM mps_weekly_plans w JOIN mps_base_plans b ON b.tenant_id=w.tenant_id AND b.id=w.base_plan_id
         WHERE w.tenant_id=$1 AND ($2::uuid[] IS NULL OR b.id=ANY($2::uuid[])) AND ${businessAdmissionB} AND w.planned_quantity IS DISTINCT FROM b.planned_quantity
@@ -973,7 +975,7 @@ export class MasterPlanSyncService {
             AND coalesce(a.after_json->>'plannedQuantity',a.after_json->>'planned_quantity') IS NOT NULL
             AND coalesce(a.before_json->>'plannedQuantity',a.before_json->>'planned_quantity')::numeric IS DISTINCT FROM coalesce(a.after_json->>'plannedQuantity',a.after_json->>'planned_quantity')::numeric)`,[tenantId,basePlanIds]);
       const protectedBaseIds=[...new Set([...protectedExisting,...manualQuantity].map((row:any)=>String(row.base_plan_id)))];
-      for(const row of protectedExisting)await this.recordProcessSnapshotProtected(manager,tenantId,row.weekly_plan_id,row.order_number,row.item_code,userId);
+      for(const row of protectedExisting)await this.recordProcessSnapshotProtected(manager,tenantId,row.weekly_plan_id,row.order_number,row.item_code,userId,row.division_conflict);
       const rows = await manager.query(`${weeklyBlockedMonthlySql}
         INSERT INTO mps_weekly_plans(tenant_id,base_plan_id,division_id,customer_code,order_number,item_code,item_name,delivery_number,order_date,latest_customer_due_date,latest_review_due_date,model_age,image_refs,product_attribute,surface_nature,planned_quantity,pending_quantity,manufacturing_method,order_exception_info,inspection_required,inspection_quantity,remark,order_week_count,created_by,updated_by)
         SELECT base.tenant_id,base.id,base.division_id,base.customer_code,base.order_number,base.item_code,base.item_name,base.delivery_number,base.order_date,base.latest_customer_due_date,base.latest_review_due_date,
@@ -987,8 +989,9 @@ export class MasterPlanSyncService {
         LEFT JOIN mps_weekly_plans weekly ON weekly.tenant_id=base.tenant_id AND weekly.base_plan_id=base.id
         WHERE base.tenant_id=$1 AND ($4::uuid[] IS NULL OR base.id=ANY($4::uuid[])) AND ${businessAdmission}
           AND NOT(base.id=ANY($5::uuid[]))
-        ON CONFLICT ON CONSTRAINT uq_mps_weekly_base DO UPDATE SET division_id=excluded.division_id,customer_code=excluded.customer_code,order_number=excluded.order_number,item_code=excluded.item_code,item_name=excluded.item_name,delivery_number=excluded.delivery_number,order_date=excluded.order_date,latest_customer_due_date=excluded.latest_customer_due_date,latest_review_due_date=excluded.latest_review_due_date,model_age=excluded.model_age,image_refs=excluded.image_refs,product_attribute=excluded.product_attribute,surface_nature=excluded.surface_nature,planned_quantity=excluded.planned_quantity,pending_quantity=greatest(excluded.planned_quantity-mps_weekly_plans.allocated_inbound_quantity,0),manufacturing_method=excluded.manufacturing_method,updated_at=now(),updated_by=$3,version=mps_weekly_plans.version+1
-        WHERE (mps_weekly_plans.division_id,mps_weekly_plans.customer_code,mps_weekly_plans.order_number,mps_weekly_plans.item_code,mps_weekly_plans.item_name,mps_weekly_plans.delivery_number,mps_weekly_plans.order_date,mps_weekly_plans.latest_customer_due_date,mps_weekly_plans.latest_review_due_date,mps_weekly_plans.model_age,mps_weekly_plans.image_refs,mps_weekly_plans.product_attribute,mps_weekly_plans.surface_nature,mps_weekly_plans.planned_quantity,mps_weekly_plans.manufacturing_method)
+        ON CONFLICT ON CONSTRAINT uq_mps_weekly_base DO UPDATE SET customer_code=excluded.customer_code,order_number=excluded.order_number,item_code=excluded.item_code,item_name=excluded.item_name,delivery_number=excluded.delivery_number,order_date=excluded.order_date,latest_customer_due_date=excluded.latest_customer_due_date,latest_review_due_date=excluded.latest_review_due_date,model_age=excluded.model_age,image_refs=excluded.image_refs,product_attribute=excluded.product_attribute,surface_nature=excluded.surface_nature,planned_quantity=excluded.planned_quantity,pending_quantity=greatest(excluded.planned_quantity-mps_weekly_plans.allocated_inbound_quantity,0),manufacturing_method=excluded.manufacturing_method,updated_at=now(),updated_by=$3,version=mps_weekly_plans.version+1
+        WHERE mps_weekly_plans.division_id IS NOT DISTINCT FROM excluded.division_id
+          AND (mps_weekly_plans.division_id,mps_weekly_plans.customer_code,mps_weekly_plans.order_number,mps_weekly_plans.item_code,mps_weekly_plans.item_name,mps_weekly_plans.delivery_number,mps_weekly_plans.order_date,mps_weekly_plans.latest_customer_due_date,mps_weekly_plans.latest_review_due_date,mps_weekly_plans.model_age,mps_weekly_plans.image_refs,mps_weekly_plans.product_attribute,mps_weekly_plans.surface_nature,mps_weekly_plans.planned_quantity,mps_weekly_plans.manufacturing_method)
           IS DISTINCT FROM (excluded.division_id,excluded.customer_code,excluded.order_number,excluded.item_code,excluded.item_name,excluded.delivery_number,excluded.order_date,excluded.latest_customer_due_date,excluded.latest_review_due_date,excluded.model_age,excluded.image_refs,excluded.product_attribute,excluded.surface_nature,excluded.planned_quantity,excluded.manufacturing_method)
           AND COALESCE(to_jsonb(mps_weekly_plans)->>'lifecycle_status','ACTIVE') IN ('ACTIVE','LEGACY_RETAINED')
         RETURNING id`, [tenantId, userId, updatedBy, basePlanIds,protectedBaseIds]);
@@ -1160,8 +1163,8 @@ export class MasterPlanSyncService {
       [tenantId,`division-process-config-missing:${weekly.id}`,userId ?? MASTER_PLAN_SYSTEM_USER_ID]);
   }
 
-  private async recordProcessSnapshotProtected(manager:EntityManager,tenantId:string,weeklyId:string,orderNumber:string,itemCode:string,userId:string|null){
-    const reason='已有报工、入库或其他生产执行事实，保留当前计划并阻止自动新建工序任务；需按受控流程核实';
+  private async recordProcessSnapshotProtected(manager:EntityManager,tenantId:string,weeklyId:string,orderNumber:string,itemCode:string,userId:string|null,divisionConflict=false){
+    const reason=divisionConflict?'周计划事业部与基础计划不一致，保留原归属。如需改派请从订单分配表办理。':'已有报工、入库或其他生产执行事实，保留当前计划并阻止自动新建工序任务；需按受控流程核实';
     const actor=userId??MASTER_PLAN_SYSTEM_USER_ID;
     await manager.query(`INSERT INTO mps_data_exceptions(tenant_id,exception_key,resource,record_id,business_key,exception_type,severity,message,active,created_by,updated_by)
       VALUES($1,$2,'mps-weekly-plans',$3::uuid,$4,'PROCESS_SNAPSHOT_PROTECTED','WARNING',$5,true,$6::uuid,$6::uuid)

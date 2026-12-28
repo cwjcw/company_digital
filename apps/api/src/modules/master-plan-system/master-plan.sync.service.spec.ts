@@ -208,6 +208,8 @@ describe("MasterPlanSyncService execution matrix", () => {
     const sql = statements.filter(statement => !statement.includes("set_config('app.tenant_id'") && !statement.includes("lifecycle_rows") && !statement.includes('FROM pg_attribute'));
     const upsert=sql.find(statement=>statement.includes("INSERT INTO mps_weekly_plans"))!;
     expect(upsert).toContain("ON CONFLICT ON CONSTRAINT uq_mps_weekly_base");
+    expect(upsert).not.toContain("division_id=excluded.division_id");
+    expect(upsert).toContain("mps_weekly_plans.division_id IS NOT DISTINCT FROM excluded.division_id");
     expect(upsert).toContain("order_number=excluded.order_number");
     expect(upsert).toContain("item_code=excluded.item_code");
     expect(upsert).toContain("delivery_number=excluded.delivery_number");

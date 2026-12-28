@@ -1,5 +1,5 @@
 import ExcelJS from "exceljs";
-import { tablePermissionFieldsFor } from "@kdos/contracts";
+import { fieldsFor, MASTER_PLAN_RESOURCE_MAP } from "./master-plan.config";
 import { MasterPlanApplicationService } from "./master-plan.application.service";
 import { MasterPlanSpreadsheetService } from "./master-plan-spreadsheet.service";
 
@@ -16,6 +16,7 @@ const clearedRecord = { ...record, item_name: null, order_date: null, model_age:
 function harness() {
   let payload: unknown;
   const query = jest.fn(async (sql: string, params: unknown[] = []): Promise<any[]> => {
+    if (sql.includes("FROM mps_order_allocations")) return [{id,division_id:divisionId}];
     if (sql.startsWith("SELECT setting_key,value_json")) return [{ setting_key: "shipping_edit_weekday", value_json: "1,2,3,4,5,6,7" }];
     if (sql.includes("INSERT INTO mps_delivery_code_counters")) return [{ generated: "1" }];
     if (sql.startsWith("SELECT * FROM mps_shipping_plans")) return params[1] === id ? [record] : [];
@@ -36,7 +37,7 @@ function harness() {
 async function fileFor(values: Record<string, unknown> = {}, edit?: (sheet: ExcelJS.Worksheet, workbook: ExcelJS.Workbook) => void) {
   const workbook = new ExcelJS.Workbook();
   const sheet = workbook.addWorksheet(code);
-  const fields = [{ key: "id", label: "记录ID" }, { key: "version", label: "版本" }, ...tablePermissionFieldsFor(code).filter((field) => field.editable)];
+  const fields = [{ key: "id", label: "记录ID" }, { key: "version", label: "版本" }, ...fieldsFor(MASTER_PLAN_RESOURCE_MAP.get(code)!).filter((field) => field.editable || ("createOnly" in field && field.createOnly))];
   sheet.addRow(fields.map((field) => field.label));
   const schema = workbook.addWorksheet("_字段定义", { state: "veryHidden" });
   schema.addRow(["resource", code]); schema.addRow(["fieldKey", "column", "templateLabel"]);

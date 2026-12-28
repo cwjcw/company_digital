@@ -212,6 +212,7 @@ export class MasterPlanSpreadsheetService {
       const values: Record<string, unknown> = {};
       for (const field of includedFields) {
         const cell = row.getCell(columnsByKey.get(field.key)!);
+        if (idText && resource.createOnlyFields?.includes(field.key) && !cell.text.trim()) continue;
         if (cell.type === ExcelJS.ValueType.Formula || cell.type === ExcelJS.ValueType.Error) parseErrors.push({ row: number, reason: `${field.label}不能包含公式或错误值` });
         const raw = cell.value instanceof Date ? cell.value.toISOString().slice(0, 10) : cell.text.trim();
         if (blankIsUnchanged && raw === "") continue;
@@ -666,7 +667,8 @@ export class MasterPlanSpreadsheetService {
   private importFields(resource: ReturnType<MasterPlanSpreadsheetService["resource"]>, code: string, actor: MasterPlanActor) {
     const canCreate = resource.create && hasMasterPlanPermission(actor, code, "create");
     const canReadTable = hasMasterPlanPermission(actor, code, "read");
-    return fieldsFor(resource).filter((field) => field.editable && (
+    return fieldsFor(resource).filter((field) => (field.editable || (canCreate && (field.key === "divisionId" || code === "mps-material-reports")
+      && resource.createOnlyFields?.includes(field.key))) && (
       hasMasterPlanFieldPermission(actor, code, field.key, "update")
       || (canCreate && (hasMasterPlanFieldPermission(actor, code, field.key, "read") || !canReadTable))
     ));

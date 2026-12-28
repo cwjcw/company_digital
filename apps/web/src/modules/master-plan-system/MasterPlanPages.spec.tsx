@@ -119,7 +119,7 @@ describe("MasterPlanResourcePage create feedback", () => {
       if (path.startsWith("/master-plan-system/references/organizations") || path === "/directory/users") return [] as never;
       if (path.endsWith("/meta")) {
         const fields = tablePermissionFieldsFor("mps-shipping-plans");
-        return { resource: "mps-shipping-plans", fields, createFields: fields.filter((field) => field.editable), actions: { create: true, createTemplate: true, update: true, delete: true, import: true, updateTemplate: true, export: true, batchUpdate: true } } as never;
+        return { resource: "mps-shipping-plans", fields, createFields: fields.filter((field) => field.editable || field.key === "divisionId"), actions: { create: true, createTemplate: true, update: true, delete: true, import: true, updateTemplate: true, export: true, batchUpdate: true } } as never;
       }
       if (path.startsWith("/master-plan-system/resources/mps-shipping-plans/import-template")) return new Blob(["template"]) as never;
       if (path.startsWith("/master-plan-system/resources/mps-shipping-plans?")) return { rows: [], total: 0 } as never;
@@ -198,7 +198,7 @@ describe("MasterPlanResourcePage create feedback", () => {
       if (path.startsWith("/master-plan-system/references/organizations") || path === "/directory/users") return [] as never;
       if (path.endsWith("/meta")) {
         const fields = tablePermissionFieldsFor("mps-shipping-plans");
-        return { resource: "mps-shipping-plans", fields, createFields: fields.filter((field) => field.editable), actions: { create: true, update: true, delete: true, import: true, export: true, batchUpdate: true } } as never;
+        return { resource: "mps-shipping-plans", fields, createFields: fields.filter((field) => field.editable || field.key === "divisionId"), actions: { create: true, update: true, delete: true, import: true, export: true, batchUpdate: true } } as never;
       }
       if (path.startsWith("/master-plan-system/resources/mps-shipping-plans?") && !init) return { rows: [{ id: "row-1", version: 4, itemName: "旧品项名称", canUpdate: true }], total: 1 } as never;
       if (path === "/master-plan-system/resources/mps-shipping-plans/row-1" && init?.method === "PATCH") return { version: 5, values: { itemName: "新品项名称" } } as never;

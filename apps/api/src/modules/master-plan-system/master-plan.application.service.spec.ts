@@ -93,7 +93,7 @@ describe("MasterPlanApplicationService imports", () => {
 
   it.each(["自制", "自制+外协"])("allows report only for a selected internal process route: %s", async (manufacturingMethod) => {
     const weekly = { division_id: "22222222-2222-4222-8222-222222222222", order_number: "SO-1", item_code: "ITEM-1", item_name: "品项", delivery_number: 1, planned_quantity: "10", manufacturing_method: manufacturingMethod };
-    const query = jest.fn(async (sql: string) => sql.includes("FROM mps_weekly_plans") ? [weekly] : [{ id: "task" }]);
+    const query = jest.fn(async (sql: string) => sql.includes("FROM mps_weekly_plans") || sql.includes("FROM mps_order_allocations") ? [weekly] : [{ id: "task" }]);
     const service = new MasterPlanApplicationService({ query, manager: { query } } as never, { processOutbox: jest.fn() } as never);
     const values: Record<string, unknown> = { weeklyPlanId: "22222222-2222-4222-8222-222222222222", processCode: "cutting" };
     await expect((service as any).fillReportSource((service as any).resource("mps-process-reports"), values, actor.tenantId)).resolves.toBeUndefined();
@@ -140,7 +140,7 @@ describe("MasterPlanApplicationService imports", () => {
 
   it("accepts zero business quantities but still rejects negative values and version zero", async () => {
     const weekly = { division_id: "22222222-2222-4222-8222-222222222222", order_number: "SO-1", item_code: "ITEM-1", item_name: "品项", delivery_number: 0, planned_quantity: 0, manufacturing_method: "自制" };
-    const query = jest.fn(async (sql: string) => sql.includes("FROM mps_weekly_plans") ? [weekly] : [{ id: "task" }]);
+    const query = jest.fn(async (sql: string) => sql.includes("FROM mps_weekly_plans") || sql.includes("FROM mps_order_allocations") ? [weekly] : [{ id: "task" }]);
     const service = new MasterPlanApplicationService({ query, manager: { query } } as never, { processOutbox: jest.fn() } as never);
     await expect(service.validateImportUpdates("mps-shipping-plans", [{ row: 1, id: null, expectedVersion: null, values: { customerCode: "C1", orderNumber: "SO-1", itemCode: "ITEM-1", itemName: "品项", latestCustomerDueDate: "2026-10-01", plannedQuantity: 0, divisionId: "22222222-2222-4222-8222-222222222222" } }], actor)).resolves.toEqual([]);
     await expect(service.validateImportUpdates("mps-process-reports", [{ row: 2, id: null, expectedVersion: null, values: { weeklyPlanId: "22222222-2222-4222-8222-222222222222", processCode: "cutting", productionDate: "2026-09-15", productionQuantity: 0 } }], actor)).resolves.toEqual([]);
@@ -156,7 +156,7 @@ describe("MasterPlanApplicationService imports", () => {
     const current = { id: "22222222-2222-4222-8222-222222222222", version: 2, customer_code: "C1", order_number: "SO-1", item_code: "I1", item_name: "品项", delivery_number: 0, latest_customer_due_date: "2026-10-01", planned_quantity: 0, division_id: "33333333-3333-4333-8333-333333333333" };
     const query = jest.fn(async (sql: string) => sql.startsWith("SELECT * FROM mps_shipping_plans") ? [current] : []);
     const service = new MasterPlanApplicationService({ query, manager: { query } } as never, { processOutbox: jest.fn() } as never);
-    await expect(service.validateImportUpdates("mps-shipping-plans", [{ row: 38, id: current.id, expectedVersion: 2, values: { [field]: "" } }], actor)).resolves.toEqual([{ row: 38, reason: `${label}不能为空` }]);
+    await expect(service.validateImportUpdates("mps-shipping-plans", [{ row: 38, id: current.id, expectedVersion: 2, values: { [field]: "" } }], actor)).resolves.toEqual([{ row: 38, reason: field === "divisionId" ? "承接事业部只读，请在订单分配表办理事业部变更" : `${label}不能为空` }]);
   });
 
   it("detects a unique-key conflict from the complete updated record during preview", async () => {
@@ -511,10 +511,15 @@ describe("MasterPlanApplicationService imports", () => {
       ["plannedQuantity", { planned_quantity: "450.0000" }, "计划数量：500 → 450"],
       ["latestCustomerDueDate", { latest_customer_due_date: "2026-10-10" }, "最迟客户交期：2026-10-08 → 2026-10-10"],
       ["divisionId", { division_id: newDivision }, "承接事业部：事业三部 → 事业四部"]
-    ])("enqueues one event when %s changes", async (_field, change, summary) => {
+    ])("validates %s before notifying and disallows direct division transfer", async (_field, change, summary) => {
       const updated = { ...current, ...change, version: 5 };
       const { service, notifications, manager } = buildShippingService(updated);
-      const divisionChanged = _field === "divisionId";
+      if (_field === "divisionId") {
+        await expect(service.update("mps-shipping-plans", shippingId, {divisionId:newDivision,expectedVersion:4}, actor))
+          .rejects.toThrow("请在订单分配表办理事业部变更");
+        expect(notifications.enqueueEvent).not.toHaveBeenCalled();
+        return;
+      }
       await service.update("mps-shipping-plans", shippingId, { ...Object.fromEntries(Object.entries(change).map(([key, value]) => [
         key === "planned_quantity" ? "plannedQuantity" : key === "latest_customer_due_date" ? "latestCustomerDueDate" : "divisionId", value
       ])), expectedVersion: 4 }, actor);
@@ -525,7 +530,7 @@ describe("MasterPlanApplicationService imports", () => {
         eventType: "shipping_plan.key_fields_changed",
         channel: "WECHAT_WORK",
         dedupKey: `mps-shipping-plans:${shippingId}:5:shipping_plan.key_fields_changed`,
-        payload: expect.objectContaining({ recordId: shippingId, customerCode: "C1", orderNumber: "SO-1", itemCode: "ITEM-1", itemName: "品项", divisionName: divisionChanged ? "事业四部" : "事业三部", actorName: actor.username })
+        payload: expect.objectContaining({ recordId: shippingId, customerCode: "C1", orderNumber: "SO-1", itemCode: "ITEM-1", itemName: "品项", divisionName: "事业三部", actorName: actor.username })
       });
       expect(input.payload.changeSummary).toBe(summary);
       expect(eventManager).toBe(manager);
