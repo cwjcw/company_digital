@@ -218,8 +218,16 @@ integration("monthly to base on isolated PostgreSQL (no production settings)",()
     expect(await db.query("SELECT * FROM mps_weekly_plans WHERE tenant_id=$1 AND order_number='ORDER-NO-DEFAULT'",[tenant])).toHaveLength(0);
     expect(await db.query("SELECT * FROM mps_weekly_process_plans WHERE tenant_id=$1",[tenant])).toHaveLength(0);
   });
-  it("keeps shipping query/create/edit independent and never creates a base from a shipping-only item",async()=>{
-    const ship=await application.create("mps-shipping-plans",{orderNumber:"SHIP-ONLY",itemCode:"ITEM-S",customerCode:"C1",divisionId:division,plannedQuantity:3,latestCustomerDueDate:"2026-11-10"},{...actor,requestId:"ship-create"});
+  it("requires a matching allocation for shipping and never generates a base from shipping alone",async()=>{
+    const values={orderNumber:"SHIP-ONLY",itemCode:"ITEM-S",customerCode:"C1",divisionId:division,plannedQuantity:3,latestCustomerDueDate:"2026-11-10"};
+    await expect(application.create("mps-shipping-plans",values,{...actor,requestId:"ship-no-allocation"}))
+      .rejects.toThrow("出货计划必须关联同租户、同订单号和品项编码的有效订单分配");
+    await insert("mps_order_allocations",{order_number:values.orderNumber,item_code:values.itemCode,allocated_quantity:3,
+      division_id:division,customer_code:values.customerCode,order_status:"已审核",manually_maintained:true});
+    await expect(application.create("mps-shipping-plans",{...values,divisionId:other},{...actor,requestId:"ship-wrong-division"}))
+      .rejects.toThrow("出货计划必须关联同租户、同订单号和品项编码的有效订单分配");
+    const ship=await application.create("mps-shipping-plans",values,{...actor,requestId:"ship-create"});
+    expect(ship.division_id).toBe(division);
     await application.update("mps-shipping-plans",ship.id,{expectedVersion:ship.version,plannedQuantity:4},{...actor,requestId:"ship-edit"});
     const page=await queries.list("mps-shipping-plans",{},actor);expect(page.total).toBe(1);expect(page.rows[0].plannedQuantity).toBe("4.0000");
     await run();expect(await bases()).toHaveLength(0);expect((await db.query("SELECT * FROM mps_reconciliation_outbox")).length).toBe(0);
