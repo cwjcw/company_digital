@@ -29,7 +29,7 @@ function Forms({row:r}:{row:Row}){
     <div className="notice">历史原单 · 预估金额 · 核查件 · 不得扣款</div>
     <ReadonlyApplication root={buildApplication(r)}/>
     <section id="pre"><HistoryAssessment value={r.aiFlow}/>
-      {r.initialPreview&&<p>补充前预判　{r.initialPreview.raw[4]}</p>}<h3>本次 AI 预判</h3>
+      {r.initialPreview&&<p>补充前预判 {r.initialPreview.raw[4]}</p>}<h3>本次 AI 预判</h3>
       {r.run&&<><p><b>当前环节 {r.run.stage}</b> {r.run.document_no} 预判尝试 {r.run.attempts} 次</p>
         {r.run.stage==='技术失败'&&<p>模型调用或校验失败，未作业务判定。</p>}
         {r.run.stage==='预判待补证'&&<p>申请描述尚不足以定位责任，已停在预判，未创建部门待办。</p>}

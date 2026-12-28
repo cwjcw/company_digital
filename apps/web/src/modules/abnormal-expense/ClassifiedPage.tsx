@@ -210,7 +210,7 @@ function TaskDetails({root,task:t}:{root:Row;task:Row}){
   const p=t.payload;
   if(p.aiOnly)return <><p>{t.number} · AI 测试 · {status[t.status]}</p>
     <p>{p.aiAssessment.finding} · {p.aiAssessment.basis}</p>
-    {p.aiReview&&<p>复核　{p.aiReview.finding} · {p.aiReview.basis}</p>}
+    {p.aiReview&&<p>复核 {p.aiReview.finding} · {p.aiReview.basis}</p>}
     {p.personalAmount&&<p>个人承担 {p.personalAmount} 元</p>}</>;
   return <>
     <p>{[t.number,t.recipient??(t.kind==='FINAL'?'无':t.status==='CONFIG'?null:'待配置'),p.category,p.category?t.ratio+'%':null,p.unit,p.label,t.amount+' 元',status[t.status]].filter(Boolean).join(' · ')}</p>
