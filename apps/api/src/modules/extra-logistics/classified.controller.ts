@@ -9,6 +9,9 @@ type Session=Request&{user:any;requestId:string};
 @UseGuards(AuthGuard)
 export class ClassifiedController{
   constructor(private readonly commands:ClassifiedApplication,private readonly query:ClassifiedQuery){}
+  @Post('history/:id/assessment') assessment(@Param('id') id:string,@Body() body:Record<string,unknown>,@Req() req:Session){
+    return this.commands.historicalAssessment(id,body,expenseActor(req));
+  }
   @Post('history/:id/dispatch') dispatch(@Param('id') id:string,@Body() body:{version:number},@Req() req:Session){
     return this.commands.dispatchHistory(id,body.version,expenseActor(req));
   }

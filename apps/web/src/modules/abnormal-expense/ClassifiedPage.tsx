@@ -1,3 +1,4 @@
+import {HistoryAssessment} from './HistoryAssessment';
 import {materialContext} from './expense-material-context';
 import {MaterialHeader,MaterialItem,MaterialSources,MaterialSummary} from './ExpenseMaterials';
 import {materialInput} from '@kdos/contracts';
@@ -22,7 +23,7 @@ import './classified.css';
 type Row=Record<string,any>;
 const base='/abnormal-expense/classified',filesUrl='/abnormal-expense/extra-logistics/files';
 const labels:Record<string,string>={DEPARTMENT:'部门责任判定表',PERSONAL:'个人费用判定表',FINAL:'最终判定表',APPEAL:'申诉单',REVIEW:'整单责任汇总审批'};
-const status:Record<string,string>={RETURNED:'待重新提交',WITHDRAWN:'已撤销',VOID:'已作废',SUPERSEDED:'历史版本',VERIFY_SOURCE:'原部门待复核',CORRECTION_REQUIRED:'原判定需更正',ACTIVE:'处理中',ARCHIVED:'已归档',CONFIG:'待配置',PENDING:'待处理',PROPOSED:'拟判定',DONE:'已完成',MAPPING:'待匹配部门',AI_PENDING:'待分析',RUNNING:'分析中',MANUAL:'待人工核验',FAILED:'分析失败',APPEALING:'申诉中',REJUDGE:'待重新判定',REJECTED:'申诉驳回',EFFECTIVE:'已生效',RESOLVED:'已处理'};
+const status:Record<string,string>={AI_EVIDENCE:'AI 待补证',RETURNED:'待重新提交',WITHDRAWN:'已撤销',VOID:'已作废',SUPERSEDED:'历史版本',VERIFY_SOURCE:'原部门待复核',CORRECTION_REQUIRED:'原判定需更正',ACTIVE:'处理中',ARCHIVED:'已归档',CONFIG:'待配置',PENDING:'待处理',PROPOSED:'拟判定',DONE:'已完成',MAPPING:'待匹配部门',AI_PENDING:'待分析',RUNNING:'分析中',MANUAL:'待人工核验',FAILED:'分析失败',APPEALING:'申诉中',REJUDGE:'待重新判定',REJECTED:'申诉驳回',EFFECTIVE:'已生效',RESOLVED:'已处理'};
 const actions:Record<string,string>={QUALITY_REVIEW:'质量中心总监审批',VERIFY_SOURCE:'复核原部门责任',REASSESS:'补充证据重新判定',ASSIGN:'设置审批人',DEPARTMENT:'提交部门判定',MAP:'确认部门匹配',PERSONAL:'提交 AI 判定',APPEAL:'发起申诉流程',DECIDE:'提交审批意见',APPROVE:'整单审核通过',RETRY:'重试 AI 判定'};
 const roleName=(id:string)=>abnormalDepartmentRoleOptions.find(r=>r.value===id)?.label??id;
 const choices=(rows:Row[])=>rows.map(u=>({value:u.id,label:u.pathLabel}));
@@ -207,6 +208,10 @@ export function JudgmentReview({analysis}:{analysis:Row}){
 }
 function TaskDetails({root,task:t}:{root:Row;task:Row}){
   const p=t.payload;
+  if(p.aiOnly)return <><p>{t.number} · AI 测试 · {status[t.status]}</p>
+    <p>{p.aiAssessment.finding} · {p.aiAssessment.basis}</p>
+    {p.aiReview&&<p>复核　{p.aiReview.finding} · {p.aiReview.basis}</p>}
+    {p.personalAmount&&<p>个人承担 {p.personalAmount} 元</p>}</>;
   return <>
     <p>{[t.number,t.recipient??(t.kind==='FINAL'?'无':t.status==='CONFIG'?null:'待配置'),p.category,p.category?t.ratio+'%':null,p.unit,p.label,t.amount+' 元',status[t.status]].filter(Boolean).join(' · ')}</p>
     {p.role&&['APPEAL','REVIEW'].includes(t.kind)&&<p>审批环节 · {({LIU_LIQIU:'刘丽秋',ZHU_YONGYUAN:'朱永远',GENERAL_MANAGER:'总经理'} as Row)[p.role]}</p>}
@@ -416,7 +421,7 @@ export function ClassifiedPage(){
     <KdosDataTable<Row & {id:string}> simple systemFields={false} selectable={false} viewKey="classified" resource={hasResourcePermission('extra-logistics-expenses','read')?'extra-logistics-expenses':'extra-logistics-approval-tasks'} rowKey="id"  dataSource={list} loading={rows.isFetching} scroll={{x:1260}} columns={[
       {title:'异常单号',dataIndex:'document_no',render:(value:string,r:Row)=><Button type="link" onClick={()=>{if(r.draft){setArchivedNo(r.historyNo);setArchive(true);}else setId(r.id);}}>{value}</Button>},
       {title:'原单号',dataIndex:'historyNo',permissionField:'document_no'},
-      {title:'当前环节',dataIndex:'phase',render:(v:string,r:Row)=><span>{v}{r.block&&<div>{r.block}</div>}</span>},
+      {title:'当前环节',dataIndex:'phase',render:(v:string,r:Row)=><span>{v}{r.aiConclusion&&<div>AI 测试 · {r.aiConclusion}</div>}{r.block&&<div>{r.block}</div>}</span>},
       {title:'发起人',dataIndex:'initiator',permissionField:'initiator_id'},{title:'发起日期',dataIndex:'day',permissionField:'initiated_on'},{title:'损失金额（元）',dataIndex:'loss',permissionField:'actual_amount'},{title:'事故级别',dataIndex:'severity',permissionField:'severity_level_id'},
       {title:'状态',dataIndex:'status',render:(s:string,r:Row)=><Space>{r.draft?'待补充 · 历史测试':status[s]}{r.test_batch_id&&<Tag color="volcano">TEST · {r.batch_code}</Tag>}</Space>},{title:'我的任务',dataIndex:'mine',permissionField:'document_no',render:(items:string[])=>items?.map(k=><Tag key={k} color="blue">{labels[k]}</Tag>)}]}/>
     <Modal destroyOnHidden width={1240} className="classified-modal" title="异常费用详情" open={!!id} onCancel={()=>setId(null)} footer={<Space><Button onClick={()=>void detail.refetch()}>刷新</Button><Button onClick={()=>setId(null)}>关闭</Button></Space>}>
@@ -440,7 +445,8 @@ export function ClassifiedPage(){
         </Space>
       </nav>
       <ReadonlyApplication root={root}/>
-      {root.application.historySample&&root.status==='ACTIVE'&&root.tasks.some((t:Row)=>t.kind==='DEPARTMENT'&&['PENDING','CONFIG','MAPPING','VERIFY_SOURCE'].includes(t.status))&&
+      <HistoryAssessment value={root.application.aiFlow}/>
+      {root.application.historySample&&!root.application.aiFlow&&root.status==='ACTIVE'&&root.tasks.some((t:Row)=>t.kind==='DEPARTMENT'&&['PENDING','CONFIG','MAPPING','VERIFY_SOURCE'].includes(t.status))&&
         <Alert type="warning" message="部门表已生成，尚不能生成个人表" description="原单按预估金额核查。请核实发生部门、发现日期与订单信息，审核部门分摊。全部部门判定及必要加签通过后，才按实际部门生成个人表。"/>}
       {root.application.silentRun&&<Alert type="info" message={'静默验收 · 不发企微 · 不得扣款 '+(root.application.historyNo??'')}/>}
       <ExpensePreview key={root.id} root={root} refresh={()=>detail.refetch()}/>

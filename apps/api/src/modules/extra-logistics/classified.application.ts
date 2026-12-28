@@ -1,4 +1,4 @@
-import {routeProblem} from './expense-suggestion';
+import {historicalDivision,routeProblem} from './expense-suggestion';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import type { EntityManager as Manager } from 'typeorm';
 import { validateMaterials,expenseCenters,expenseChildNumber,expenseLevel,fixed,scaled,splitMoney,sumMoney,virtualExpense,sopChoices,requiresGeneralManager } from '@kdos/contracts';
@@ -14,6 +14,7 @@ import { NotificationService } from '../notifications/notification.service';
 import { EXTRA_LOGISTICS_EVENT } from '../notifications/notification-event.registry';
 import { appealAlreadyFiled,canAppeal,checked,departmentAmounts,humanAllocation,only,positions,reconcile } from './classified.domain';
 
+import {receiptFor} from './history-ai';
 import {scopeHistory} from './history-run.application';
 import {sameApprover} from './approval-merge';
 import {qualityDestination, qualityDirector, qualityReviewRequired} from './classified.quality';
@@ -138,7 +139,7 @@ export class ClassifiedApplication {
   async issue(m:Manager,actor:Actor,root:Row,input:Row){
     let testOwner:string|null=null;
     // An unstaffed FINAL is an unallocated amount, never an approval assignment.
-    const simulateMissingApprover=!input.payload?.functional&&!input.assignee&&input.kind!=='FINAL'&&Boolean(root.test_batch_id);
+    const simulateMissingApprover=!input.payload?.aiOnly&&!input.payload?.functional&&!input.assignee&&input.kind!=='FINAL'&&Boolean(root.test_batch_id);
     if(simulateMissingApprover){const [batch]=await m.query("SELECT created_by FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND id=$2::uuid",[actor.tenantId,root.test_batch_id]);testOwner=batch?.created_by??null;}
     const testAssigned=simulateMissingApprover&&Boolean(testOwner||actor.abnormalExpenseTestMode);
     const recipient=input.assignee??(testAssigned?testOwner??actor.userId:null);
@@ -193,7 +194,7 @@ export class ClassifiedApplication {
         if(!testBatch||revision||body.testAcceptance!==undefined||!Number.isSafeInteger(body.historyVersion))throw new ForbiddenException('仅限历史批次');
         const params=await scopeHistory(m,actor);
         [historical]=await m.query(`SELECT * FROM expense_history_run WHERE tenant_id=$1 AND owner_id=$2 AND batch=$3 AND id=$4
-          AND version=$5 AND root_id IS NULL AND stage IN ('预判待补证','申请待补充','申请阶段') FOR UPDATE`,[...params,expenseUuid(body.historyId),body.historyVersion]);
+          AND version=$5 AND root_id IS NULL AND NOT (source ? 'aiFlow') AND stage IN ('预判待补证','申请待补充','申请阶段') FOR UPDATE`,[...params,expenseUuid(body.historyId),body.historyVersion]);
         if(!historical?.preview)throw new ConflictException('记录已更新或尚未预判');
         if(historical.stage==='预判待补证'&&(!body.reason?.startsWith(historical.source.application.fact??'')||
           body.reason.trim().length<=String(historical.source.application.fact??'').trim().length))
@@ -301,6 +302,61 @@ export class ClassifiedApplication {
       return same as Row;
     });
   }
+  async historicalAssessment(id:string,body:Row,actor:Actor){
+    logisticsAssert(actor,'create');
+    return this.basics.transaction(actor,async m=>{
+      const args=await scopeHistory(m,actor);
+      const tenant=actor.tenantId;
+      const [h]=await m.query('SELECT * FROM expense_history_run WHERE tenant_id=$1 AND owner_id=$2 AND batch=$3 AND id=$4 FOR UPDATE',[...args,expenseUuid(id)]);
+      if(!h||h.preview?.model!=='deepseek-flash')throw new ConflictException('历史申请或预判不存在');
+      const flow=receiptFor(body,h.source);
+      if(h.source.aiFlow)return {id:h.root_id,stage:h.stage,duplicate:true};
+      if(h.version!==body.version)throw new ConflictException('原单版本已变化');
+      const [batch]=await m.query("SELECT id FROM abnormal_expense_test_batches WHERE tenant_id=$1 AND created_by=$2 AND status='OPEN' FOR SHARE",[tenant,actor.userId]);
+      if(!batch)throw new ForbiddenException('测试批次未开放');
+      let stage='申请阶段';
+      const block=routeProblem(h.source,h.preview);
+      if(!h.root_id){
+        if(!block||flow.closed)throw new ConflictException('请先分发部门表');
+        flow.missing=block+'。'+flow.review.need;
+      }else{
+        const [root]=await m.query('SELECT * FROM classified_expenses WHERE tenant_id=$1 AND id=$2 AND test_batch_id=$3 AND initiator_id=$4 FOR UPDATE',[tenant,h.root_id,batch.id,actor.userId]);
+        if(!root||!root.application.historySample||!root.application.silentRun||root.application.historyNo!==h.source_no||
+          root.application.aiFlow||root.status!=='ACTIVE'||root.revision!==1||root.version!==1||block||
+          root.loss!==h.source.application.price)throw new ConflictException('非本批原始静默单');
+        const tasks:Row[]=await m.query('SELECT * FROM classified_tasks WHERE tenant_id=$1 AND root_id=$2 FOR UPDATE',[tenant,root.id]);
+        const t=tasks[0];
+        if(tasks.length!==1||!t||t.kind!=='DEPARTMENT'||t.status!=='PENDING'||t.version!==1||t.amount!==root.loss||
+          t.payload.category!==h.preview.categories[0]?.name)throw new ConflictException('已处理或多分类，不覆盖');
+        const division=historicalDivision(root.application.receiving);
+        if(division){
+          const unit=(await configured(m,tenant,'RECEIVING_DIVISION_'+division))?.department_id;
+          if(!unit||root.application.receivingId&&unit!==root.application.receivingId)throw new ConflictException('接单配置已变化');
+          root.application.receivingId=unit;
+          flow.division='事业'+'一二三四'[division-1]+'部';
+        }
+        stage=flow.closed?'已完成':flow.clear?'个人判定':'部门判定';
+        const update=[tenant,t.id,flow.clear?'DONE':'AI_EVIDENCE',JSON.stringify({aiAssessment:flow.department,aiReview:flow.review}),actor.userId];
+        await m.query(`UPDATE classified_tasks SET status=$3,payload=payload||$4::jsonb,updated_at=now(),updated_by=$5,version=version+1 WHERE tenant_id=$1 AND id=$2`,update);
+        if(flow.clear){
+          const person=await this.issue(m,actor,root,{kind:'PERSONAL',parentId:t.id,number:root.document_no+'-P01',amount:root.loss,
+            status:flow.closed?'DONE':'AI_EVIDENCE',payload:{aiOnly:true,aiAssessment:flow.personal,aiReview:flow.verify,posts:[],personalAmount:flow.closed?'0.00':null}});
+          await this.issue(m,actor,root,{kind:'REVIEW',parentId:person.id,number:root.document_no+'-R01',amount:root.loss,
+            status:'DONE',payload:{aiOnly:true,aiAssessment:flow.decision,conclusion:flow.conclusion}});
+        }
+        root.application.aiFlow=flow;
+        await m.query(`UPDATE classified_expenses SET application=$3::jsonb,version=version+1,updated_by=$4,updated_at=now(),
+         status=CASE WHEN $5 THEN 'ARCHIVED' ELSE 'ACTIVE' END,archived_at=CASE WHEN $5 THEN now() ELSE NULL END
+         WHERE tenant_id=$1 AND id=$2`,[tenant,root.id,JSON.stringify(root.application),actor.userId,flow.closed]);
+      }
+      await m.query(`UPDATE expense_history_run SET stage=$3,version=version+1,updated_at=now(),source=source||$4::jsonb WHERE tenant_id=$1 AND id=$2`,
+        [tenant,h.id,stage,JSON.stringify({aiFlow:flow})]);
+      await this.basics.auditIn(m,actor,resource,h.root_id??h.id,'history.ai.assessment',null,
+        {source:h.source_no,stage,model:'deepseek-flash',closed:flow.closed,signatures:0});
+      return {id:h.root_id,stage};
+    });
+  }
+
   async dispatchHistory(id:string,version:number,actor:Actor){
     logisticsAssert(actor,'create');
     return this.basics.transaction(actor,async m=>{
@@ -321,8 +377,8 @@ export class ClassifiedApplication {
         if(found.length!==1||!Object.hasOwn(expenseCenters,part.name)||amounts[part.name]!==part.amount)throw new ConflictException('分类或金额需要重新核验');
         categories.push({...found[0],ratio:part.ratio,amount:part.amount});
       }
-      const division=/^事业([一二三四])部$/.exec(f.receiving??'');
-      const receivingId=division?(await configured(m,tenant,'RECEIVING_DIVISION_'+('一二三四'.indexOf(division[1]!)+1)))?.department_id:null;
+      const division=historicalDivision(f.receiving);
+      const receivingId=division?(await configured(m,tenant,'RECEIVING_DIVISION_'+division))?.department_id:null;
       if(categories.some(c=>c.sub_category==='品质原因')&&!receivingId)throw new ConflictException('接单事业部未配置');
       const application={historySample:true,historyNo:f.no,silentRun:true,aiPreview:h.preview,
         initiator:f.initiator,initiatedOn:f.day,department:f.dept,receiving:f.receiving,receivingId,
@@ -361,7 +417,7 @@ export class ClassifiedApplication {
       const [root]=await m.query('SELECT * FROM classified_expenses WHERE tenant_id=$1 AND id=$2 FOR UPDATE',args);
       if(root?.test_batch_id&&actor.abnormalExpenseTestMode!==true)throw new ForbiddenException('测试单仅限测试操作员管理');
       if(!root||root.version!==body.expectedVersion||!['ACTIVE','ARCHIVED','RETURNED'].includes(root.status))throw new ConflictException('状态或版本已变化');
-      if(station(root))throw new ConflictException('站内验收归档独立保留');
+      if(station(root)||root.test_batch_id&&root.application.aiFlow)throw new ConflictException('验收记录独立保留');
       const tasks:Row[]=await m.query(`SELECT t.*,CASE WHEN e.test_batch_id IS NOT NULL THEN COALESCE(t.test_deadline,t.deadline) ELSE t.deadline END AS deadline
         FROM classified_tasks t JOIN classified_expenses e ON e.tenant_id=t.tenant_id AND e.id=t.root_id
         WHERE t.tenant_id=$1 AND t.root_id=$2 AND t.revision=$3 ORDER BY t.number FOR UPDATE OF t`,[...args,root.revision]);
@@ -494,6 +550,7 @@ export class ClassifiedApplication {
       const tenant=actor.tenantId;
       const [root]=await m.query("SELECT * FROM classified_expenses WHERE tenant_id=$1 AND id=$2 AND status=$3 FOR UPDATE",[tenant,expenseUuid(id),body.action==='TEST_REPORT'?'ARCHIVED':'ACTIVE']);
       if(!root)throw new ConflictException('申请单不存在或已结束');
+      if(root.test_batch_id&&root.application.aiFlow)throw new ConflictException('AI 测试记录只读');
       const [task]=await m.query('SELECT t.*, '+appealAlreadyFiled+' AS appeal_used FROM classified_tasks t WHERE t.tenant_id=$1 AND t.root_id=$2 AND t.id=$3 AND t.revision=$4 FOR UPDATE',[tenant,id,expenseUuid(body.taskId),root.revision]);
       if(!task||task.version!==body.expectedVersion)throw new ConflictException('任务版本已变化，请刷新');
       const activeTestBatch=root.test_batch_id&&actor.abnormalExpenseTestMode

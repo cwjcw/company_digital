@@ -1,4 +1,5 @@
-import {checkAdvice,phase,ruleSql,routeProblem} from './expense-suggestion';
+import {extraDigest} from './history-ai';
+import {checkAdvice,phase,ruleSql,routeProblem,historicalDivision} from './expense-suggestion';
 import {BadRequestException, ConflictException, ForbiddenException, Injectable} from '@nestjs/common';
 import {createHash} from 'node:crypto';
 import type {EntityManager} from 'typeorm';
@@ -16,6 +17,7 @@ const digest=(text:string)=>createHash('sha256').update(text).digest('hex');
 const manifest='dc84164b4d7cd26c957a45f61c112b084d5a7cb38487547b624d972b0785b735';
 export function verifiedChunk(data:Row):Row[]{
   const {part,hashes,chunk}=data;
+  if(part==='extension'&&typeof chunk==='string'&&digest(chunk)===extraDigest)return JSON.parse(chunk);
   if(!Number.isInteger(part)||part<0||part>=10||!Array.isArray(hashes)||hashes.length!==10||
     !hashes.every(h=>typeof h==='string'&&/^[a-f0-9]{64}$/.test(h))||digest(hashes.join(''))!==manifest||
     typeof chunk!=='string'||digest(chunk)!==hashes[part])throw new BadRequestException('历史来源校验失败');
@@ -60,9 +62,12 @@ export class HistoryRunApplication{
       const routes=new Map<string,Row>();
       for(const doc of records){
         const {application:f,analysis:{route}}=doc;
+        const division=historicalDivision(f.receiving);
+        if(division&&route.blocked==='接单部门不在允许范围')route.blocked=null;
+        if(division&&f.kind==='品质')route.destination='一二三四'[division-1]+'部品管部';
         const key=f.kind+f.receiving;
         if(!route.blocked&&!routes.has(key)){
-          const division='一二三四'.indexOf(f.receiving?.[2])+1;
+
           const role=(name:string)=>roles.find(r=>r.role_code===name)?.department_id;
           const received=role('RECEIVING_DIVISION_'+division);
           const unit=f.kind==='品质'?(received?await qualityDestination(m,actor.tenantId,received):null)?.unitId:role('PLANNING_CENTER');
@@ -87,6 +92,18 @@ export class HistoryRunApplication{
       const saved=await m.query(`INSERT INTO expense_history_run(tenant_id,owner_id,batch,source_no,seq,source)
         SELECT $1,$2,$3,s->>'no',(s#>>'{input,x}')::int,s FROM jsonb_array_elements($4::jsonb) s
         ON CONFLICT(tenant_id,batch,seq) DO NOTHING RETURNING id`,[...args,JSON.stringify(records)]);
+      if(data.part==='extension'){
+        const rules=await m.query(ruleSql,[actor.tenantId]);
+        for(const doc of records){
+          const {raw,start,ms,model,attempts,input,output}=doc.autoPreview;
+          const preview=checkAdvice(doc.input,raw,rules,doc.application.price);
+          if(!preview||model!=='deepseek-flash')throw new BadRequestException('扩测预判不符');
+          const at=new Date(start+ms).toISOString();
+          await m.query(`UPDATE expense_history_run SET preview=$5::jsonb,runs=$6::jsonb,attempts=$7,stage='申请阶段',version=version+1,updated_at=now()
+            WHERE tenant_id=$1 AND owner_id=$2 AND batch=$3 AND seq=$4 AND preview IS NULL AND root_id IS NULL AND stage='待预判'`,
+            [...args,doc.input.x,JSON.stringify({...preview,at}),JSON.stringify([{at,ms,model,input,output,seqs:[doc.input.x]}]),attempts]);
+        }
+      }
       if(saved.length)await this.basics.auditIn(m,actor,'extra-logistics-expenses',saved[0].id,'history.import',null,{batch:historyBatch,part:data.part,count:saved.length},'import');
       return {added:saved.length};
     });

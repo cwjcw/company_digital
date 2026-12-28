@@ -1,4 +1,4 @@
-import {advicePrompt,checkAdvice,phase,routeProblem} from './expense-suggestion';
+import {historicalDivision,advicePrompt,checkAdvice,phase,routeProblem} from './expense-suggestion';
 const source={application:{kind:'交期',receiving:'事业一部'}};
 const i={x:1,kind:'交期',fee:'晚进场费',fact:'来不及入仓产生费用'};
 const r=[1,'待核','无','来不及入仓','无法判断延误环节','入仓记录和排程记录','待核',[['交期原因','100']],'无',[],[]];
@@ -23,4 +23,15 @@ it('verifies multiple departments and rejects unsupported splits',()=>{
   for(const patch of [{9:['70','30']},{7:[['交期原因','80']]},{7:[['品质原因','100']]},{3:'凭空推断'},{8:'FAKE'},{10:['admin']}]){
     expect(checkAdvice(item,Object.assign([...v],patch),rules,'700.00')).toBeUndefined();
   }
+});
+
+it('maps historical aliases exactly without changing the raw receiving name',()=>{
+  const v={categories:[{name:'品质原因'}]};
+  for(const [name,n] of [['科加智能',4],['科加',4],[' 凯南智能 ',3],['事业三部',3],['事业一部',1],['事业二部',2],['事业四部',4]]){
+    const record={application:{receiving:name,kind:'品质'}};
+    expect(historicalDivision(name)).toEqual(n);
+    expect(routeProblem(record,v)).toBe('');
+    expect(record.application.receiving).toEqual(name);
+  }
+  for(const name of [undefined,'','凯南','科加智能设备','测试事业三部'])expect(historicalDivision(name)).toBeNull();
 });

@@ -7,7 +7,7 @@ const stage:Record<string,string>={
   APPEAL:'申诉单',REVIEW:'整单责任汇总审批'
 };
 const state:Record<string,string>={
-  ARCHIVED:'已归档',ACTIVE:'处理中',RETURNED:'待重提',WITHDRAWN:'已撤销',VOID:'已作废',SUPERSEDED:'历史版本',
+  AI_EVIDENCE:'AI 待补证',ARCHIVED:'已归档',ACTIVE:'处理中',RETURNED:'待重提',WITHDRAWN:'已撤销',VOID:'已作废',SUPERSEDED:'历史版本',
   CONFIG:'待配置',MAPPING:'待匹配',PENDING:'待处理',PROPOSED:'拟判定',DONE:'已完成',FAILED:'技术失败',MANUAL:'待人工核验',
   AI_PENDING:'等待分析',RUNNING:'分析中',EFFECTIVE:'已生效',APPEALING:'申诉中',REJECTED:'申诉驳回',RESOLVED:'已处理',
   VERIFY_SOURCE:'原部门待核',CORRECTION_REQUIRED:'待更正',REJUDGE:'待重判'
@@ -63,6 +63,19 @@ export function expensePacket(root:Row,header:{printedBy:string;printedAt:string
   for(const k of Object.keys(stage))for(const t of kind(k)){
     const v=t.payload;
     const fields=pairs({'办理状态':state[t.status],单据金额:money(t.amount)});
+    if(test&&a.aiFlow){
+      const f=a.aiFlow;
+      fields.push(...pairs({模式:'DeepSeek Flash · 免人工签批 · 仅测试 · 预估金额',原单:a.historyNo,测试结论:f.conclusion}));
+      if(k==='DEPARTMENT')fields.push(...pairs({接单事业部:f.division,核查部门:v.qualityRoute?.name||v.approver?.departmentName,
+        预判依据:a.aiPreview?.reason,模型事实:f.fact}));
+      if(k==='PERSONAL')fields.push(...pairs({个人金额:f.closed?'0.00 元':'未定'}));
+      const rounds: [string,Row][] = k==='DEPARTMENT'?[['部门核查',f.department],['部门复核',f.review],...(!f.clear&&f.personal?
+        [['个人责任筛查',f.personal],['筛查复核',f.verify]] as [string,Row][]:[])]:
+        k==='PERSONAL'?[['个人判断',f.personal],['个人复核',f.verify]]:[['AI 终审',f.decision]];
+      for(const [name,r] of rounds)fields.push(...pairs({[name]:r.finding+' · '+date(r.at),原文:[r.quote,r.expense].filter(Boolean).join(' / '),依据:r.basis,核查事项:r.need}));
+      add(stage[k]!,t.number,t.status,fields);
+      continue;
+    }
     if(k==='DEPARTMENT'){
       if(v.functional){
         const first=v.qualityReview?.firstApprover??v.approver;

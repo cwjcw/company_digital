@@ -1,3 +1,4 @@
+import {HistoryAssessment} from './HistoryAssessment';
 import {useMemo,useState} from 'react';
 import {Button,ConfigProvider,App,Tag} from 'antd';
 import {ReadonlyApplication} from './ClassifiedPage';
@@ -27,14 +28,15 @@ function Forms({row:r}:{row:Row}){
     <strong>¥ {money(route.estimated)}</strong></div>
     <div className="notice">历史原单 · 预估金额 · 核查件 · 不得扣款</div>
     <ReadonlyApplication root={buildApplication(r)}/>
-    <section id="pre"><h3>本次 AI 预判</h3>
+    <section id="pre"><HistoryAssessment value={r.aiFlow}/>
+      {r.initialPreview&&<p>补充前预判　{r.initialPreview.raw[4]}</p>}<h3>本次 AI 预判</h3>
       {r.run&&<><p><b>当前环节 {r.run.stage}</b> {r.run.document_no} 预判尝试 {r.run.attempts} 次</p>
         {r.run.stage==='技术失败'&&<p>模型调用或校验失败，未作业务判定。</p>}
         {r.run.stage==='预判待补证'&&<p>申请描述尚不足以定位责任，已停在预判，未创建部门待办。</p>}
         {r.run.stage==='申请待补充'&&<p>已有核查方向，发生部门及发现日期等必填信息待核实，尚未提交审批。</p>}
         <p>订单与图号 {r.checks.orderVerified?'系统精确匹配':'未精确匹配，请核实原对应关系'}</p>
                 {r.run.block&&<p>无法生成部门表 {r.run.block}</p>}
-        {r.run.stage==='部门判定'&&<p>部门责任判定表已生成，等待核实及审核，个人表尚未生成。</p>}</>}
+        {!r.aiFlow&&r.run.stage==='部门判定'&&<p>部门责任判定表已生成，等待核实及审核，个人表尚未生成。</p>}</>}
       {r.preview?<PreviewCard value={r.preview}/>:<p>等待 DeepSeek Flash 预判</p>}
       {!r.run?.root_id&&!r.run?.block&&<><p><b>原分类预计审批路径</b> 仅供核查，实际流转以已生成的过程单为准。</p>
       <div className="process">
@@ -50,7 +52,7 @@ function Forms({row:r}:{row:Row}){
       {route.fields.length>0&&<p>分类材料 {route.fields.join('、')}</p>}
       <small>根据原接单单位和预估金额推演，新流程待补充资料。原审批记录见下方。</small></>}
     </section>
-    <section id="dep"><h3>部门责任判定表 <small>原记录 {r.departments.length} 行</small></h3>
+    <section id="dep"><h3>原部门责任判定表 <small>原记录 {r.departments.length} 行</small></h3>
       {r.departments.map((e:Row)=><div className="detail" key={e.id}>
         <div className="line"><b>{e.company||'责任部门未填'} / {e.team||'责任单位未填'}</b><small>{e.id} · 原表第 {e.row} 行</small></div>
         <p>原判定依据 {e.basis||'原表未填'}</p>
@@ -60,7 +62,7 @@ function Forms({row:r}:{row:Row}){
         <tr><th>原金额（元）</th>{e.sums.map((v:number,i:number)=><td key={i}>{money(v)}</td>)}</tr></tbody></table>
       </div>)}
     </section>
-    <section id="person"><h3>个人责任判定表</h3>
+    <section id="person"><h3>原个人责任判定表</h3>
       {r.personal.length?r.personal.map((e:Row)=><div key={e.id} className="detail">
         <div className="line"><b>{e.id} {e.unit||e.company}</b><strong>{e.ratio}% {money(e.amount)} 元</strong></div>
         <p>关联部门表 {e.department} · 原表第 {e.source} 行</p>
@@ -138,14 +140,14 @@ export function ExpenseHistory({records,onLeave,onResume,onRefresh,initialSearch
       <Button onClick={()=>{setQuery('');setPhase('');setDirection('');setMode(0);setType('');move()}}>重置</Button></div>
       <div className="case-list">{list.map(r=><button className={r===current&&!overview?'active':''} key={r.no} onClick={()=>{select(r.no);show(false);document.querySelector('.expense-history main')?.scrollTo(0,0)}}>
         <div className="line"><b>{r.no}</b><span>¥ {money(r.analysis.route.estimated)}</span></div>
-        <div className="line"><small>{r.application.kind} · {r.application.fee}</small><Tag>{r.analysis.verdict}</Tag></div>
+        <div className="line"><small>{r.application.kind} · {r.application.fee}</small><Tag>{r.aiFlow?r.run.stage:r.analysis.verdict}</Tag></div>
       </button>)}</div>
       <div className="line"><small>{rows.length} 张 · {rows.length?1+offset/25:0}/{Math.ceil(rows.length/25)}</small>
         <Button disabled={!offset} onClick={()=>move(offset-25)}>上页</Button><Button disabled={offset+25>=rows.length} onClick={()=>move(offset+25)}>下页</Button></div>
     </aside>
     <main>{overview?<Overview rows={records}/>:current?<><div className="anchors">{[['pre','预判与路径'],['dep','部门表'],['person','个人表'],['approval','审批流'],['comp','对照']].map(([key,label])=>
       <Button key={key} onClick={()=>document.querySelector('.expense-history #'+key)?.scrollIntoView()}>{label}</Button>)}</div>
-      {onResume&&current.preview&&<div className="continue"><Button type="primary" onClick={()=>onResume(current)}>{current.run.root_id?'查看现行过程单':'补充申请资料'}</Button> {current.run.stage}</div>}
+      {onResume&&current.preview&&(!current.aiFlow||current.run.root_id)&&<div className="continue"><Button type="primary" onClick={()=>onResume(current)}>{current.run.root_id?'查看现行过程单':'补充申请资料'}</Button> {current.run.stage}</div>}
       <Forms key={current.no} row={current}/></>:<p>未找到匹配单据</p>}</main>
     </div></div></App></ConfigProvider>;
 }

@@ -52,10 +52,18 @@ export function phase(status:string,pending:string[]){
   if(pending.includes('PERSONAL'))return '个人判定';
   return '后续审批';
 }
+export function historicalDivision(name:unknown):number|null{
+  if(typeof name!=='string')return null;
+  const unit=name.trim();
+  if(unit==='科加'||unit==='科加智能')return 4;
+  if(unit==='凯南智能')return 3;
+  const match=/^事业([一二三四])部$/.exec(unit);
+  return match?'一二三四'.indexOf(match[1]!)+1:null;
+}
 export function routeProblem(source:Row,preview:Row){
   if(!preview.categories?.length)return '分类或分项金额依据不足，请核实费用来源';
   const kind=source.application.kind;
   if(['交期','品质'].includes(kind)&&!preview.categories.some((c:Row)=>c.name===kind+'原因'))return 'AI 分类与原申请冲突，请核实';
-  if(preview.categories.some((c:Row)=>c.name==='品质原因')&&!/^事业[一二三四]部$/.test(source.application.receiving??''))return '请确认接单事业部，才能确定对应品管部';
+  if(preview.categories.some((c:Row)=>c.name==='品质原因')&&!historicalDivision(source.application.receiving))return '请确认接单事业部，才能确定对应品管部';
   return '';
 }
