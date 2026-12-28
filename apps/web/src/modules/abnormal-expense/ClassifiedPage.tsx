@@ -287,7 +287,7 @@ export function ClassifiedPage(){
   const [task,setTask]=useState<Row>(),[creating,setCreating]=useState(false),[busy,setBusy]=useState(false);
   const key=useRef(''),[error,setError]=useState('');
   const testMode=useQuery({queryKey:['classified-test-mode'],queryFn:()=>api<Row>(base+'/test-mode'),retry:false,refetchOnWindowFocus:true});
-  const rows=useQuery({queryKey:['classified'],queryFn:()=>api<Row[]>(base),refetchOnWindowFocus:true});
+  const rows=useQuery({queryKey:['classified'],queryFn:()=>api<Array<Row & {id:string}>>(base),refetchOnWindowFocus:true});
   const detail=useQuery({queryKey:['classified',id],enabled:!!id,queryFn:()=>api<Row>(base+'/'+id),refetchInterval:15000,staleTime:0});
   const options=useQuery({queryKey:['classified-options',task?.id??'create'],enabled:creating||['PERSONAL','DEPARTMENT','MAP'].includes(task?.action),
     queryFn:()=>api<Row>(base+'/options'+(task?'?task='+task.id:'')),staleTime:0});
