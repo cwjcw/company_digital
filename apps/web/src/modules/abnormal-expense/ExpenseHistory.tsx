@@ -1,3 +1,4 @@
+import {expenseDay} from '@kdos/contracts';
 import {HistoryAssessment} from './HistoryAssessment';
 import {useMemo,useState} from 'react';
 import {Button,ConfigProvider,App,Tag} from 'antd';
@@ -17,7 +18,7 @@ function buildApplication(r:Row){
   const f=r.application;
   return {id:r.no,document_no:r.no,loss:f.price+' 元（预估）',application:{
     initiator:f.initiator,initiatedOn:f.day,department:f.dept,receiving:f.receiving,customer_code:f.client,
-    order_number:f.order,documentNo:f.delivery,shipping_on:f.shipped,item_codes:[f.item],shop_name:f.shop,
+    order_number:f.order,documentNo:f.delivery,shipping_on:expenseDay(f.shipped,f.day),item_codes:[f.item],shop_name:f.shop,
     quantity:f.count,reason:f.fact,categories:r.preview?.categories?.map((c:Row)=>({sub_category:c.name,ratio:c.ratio,amount:c.amount}))??[{sub_category:f.kind,ratio:100,amount:f.price}],
   }};
 }
@@ -148,6 +149,7 @@ export function ExpenseHistory({records,onLeave,onResume,onRefresh,initialSearch
     <main>{overview?<Overview rows={records}/>:current?<><div className="anchors">{[['pre','预判与路径'],['dep','部门表'],['person','个人表'],['approval','审批流'],['comp','对照']].map(([key,label])=>
       <Button key={key} onClick={()=>document.querySelector('.expense-history #'+key)?.scrollIntoView()}>{label}</Button>)}</div>
       {onResume&&current.preview&&(!current.aiFlow||current.run.root_id)&&<div className="continue"><Button type="primary" onClick={()=>onResume(current)}>{current.run.root_id?'查看现行过程单':'补充申请资料'}</Button> {current.run.stage}</div>}
+      {onResume&&current.preview&&current.aiFlow&&!current.aiFlow.closed&&<Button onClick={()=>onResume({...current,historyCopy:true})}>按原单新建静默补证单</Button>}
       <Forms key={current.no} row={current}/></>:<p>未找到匹配单据</p>}</main>
     </div></div></App></ConfigProvider>;
 }

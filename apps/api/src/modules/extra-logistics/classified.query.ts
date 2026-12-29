@@ -1,3 +1,6 @@
+import {aiReadActor} from './extra-logistics-ai.authorization';
+import {supportIn} from './expense-support.query';
+import {actualDay} from './extra-logistics-sales.query';
 import {phase} from './expense-suggestion';
 import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { buildDataScopeClause } from '../../common/filtering/data-scope';
@@ -69,12 +72,13 @@ export class ClassifiedQuery {
   options(actor:Actor,taskId?:string){
     return this.service.basics.transaction(actor,async m=>{
       const tenant=actor.tenantId;
-      let kind='CREATE';
+      let kind='CREATE',support;
       if(taskId){
         taskAccess(actor);taskAccess(actor,true);
-        const [task]=await m.query("SELECT task.kind FROM classified_tasks task JOIN classified_expenses root ON root.tenant_id=task.tenant_id AND root.id=task.root_id WHERE task.tenant_id=$1 AND task.id=$2 AND task.status IN ('PENDING','MAPPING') AND (($4::boolean AND root.test_batch_id IS NOT NULL) OR (root.test_batch_id IS NULL AND task.assignee_id=$3::uuid))",[tenant,expenseUuid(taskId),actor.userId,actor.abnormalExpenseTestMode===true]);
+        const [task]=await m.query("SELECT task.kind,root.application FROM classified_tasks task JOIN classified_expenses root ON root.tenant_id=task.tenant_id AND root.id=task.root_id WHERE task.tenant_id=$1 AND task.id=$2 AND task.status IN ('PENDING','MAPPING') AND (($4::boolean AND root.test_batch_id IS NOT NULL) OR (root.test_batch_id IS NULL AND task.assignee_id=$3::uuid))",[tenant,expenseUuid(taskId),actor.userId,actor.abnormalExpenseTestMode===true]);
         if(!task)throw new ForbiddenException('任务无效');
         kind=task.kind;
+        if(task.application?.evidenceVersion===2&&['DEPARTMENT','PERSONAL'].includes(kind))support=await supportIn(m,aiReadActor(actor,true),task.application);
       }else if(!logisticsCan(actor,'create'))throw new ForbiddenException('没有申请权限');
       const units=(await this.service.app.organizationIn(m)).filter(u=>u.enabled).map(({id,name,parent_id,pathLabel,level,path})=>({id,name,parent_id,pathLabel,level,path}));
       const approvals:Row[]=kind==='DEPARTMENT'?await m.query(`SELECT d.id,u.display_name FROM organization_units d
@@ -88,7 +92,7 @@ export class ClassifiedQuery {
       const rules:Row[]=kind==='DEPARTMENT'?await m.query("SELECT id,version,conditions,accident_type,shares,split_mode FROM abnormal_department_responsibility_rules WHERE tenant_id=$1 AND is_enabled AND deleted_at IS NULL ORDER BY rule_code",[tenant]):[];
       const users=kind==='PERSONAL'?await m.query(`SELECT id,display_name,username,employee_no,department_paths FROM users WHERE tenant_id=$1 AND enabled ORDER BY display_name`,[tenant]):[];
       const posts=kind==='PERSONAL'?await m.query("SELECT role_code,general_ratio,serious_ratio,major_ratio,catastrophic_ratio FROM abnormal_personnel_responsibility_rules WHERE tenant_id=$1 AND is_enabled AND deleted_at IS NULL",[tenant]):[];
-      return {structuredMaterials:process.env.KDOS_ABNORMAL_MATERIALS_ENABLED==='true',units,own,approvers:Object.fromEntries(approvals.map(a=>[a.id,a.display_name])),initiator:person.display_name,bindings:Object.fromEntries(bindings.map(b=>[b.role_code,b.department_id])),categories,
+      return {support,structuredMaterials:process.env.KDOS_ABNORMAL_MATERIALS_ENABLED==='true',units,own,approvers:Object.fromEntries(approvals.map(a=>[a.id,a.display_name])),initiator:person.display_name,bindings:Object.fromEntries(bindings.map(b=>[b.role_code,b.department_id])),categories,
         rules:rules.map(rule=>({...rule,defaults:references(rule)})),users,posts};
     });
   }
@@ -101,6 +105,7 @@ export async function classifiedDetail(basics:ClassifiedApplication['basics'],id
         LEFT JOIN abnormal_expense_test_batches batch ON batch.tenant_id=record.tenant_id AND batch.id=record.test_batch_id
         WHERE record.tenant_id=$1 AND record.id=$2 AND (${classifiedReadFilter(actor,params)})`,params);
       if(!root)throw new NotFoundException('无权查看该单据');
+      if(root.application?.shipping_on)root.application.shipping_on=actualDay(root.application.shipping_on);
       const tasks:Row[]=await m.query(`SELECT t.*,
         CASE WHEN $4::boolean AND $5::uuid IS NOT NULL THEN t.test_delivered_at ELSE t.delivered_at END AS delivered_at,
         CASE WHEN $4::boolean AND $5::uuid IS NOT NULL THEN t.test_deadline ELSE t.deadline END AS deadline,
@@ -132,6 +137,7 @@ export async function classifiedDetail(basics:ClassifiedApplication['basics'],id
         const owned=t.assignee_id===actor.userId;
         const testCanAct=testCanActOnRoot;
         const action=!canWrite?null:t.status==='CONFIG'?(assignments.has(t.id)||testCanAct&&!t.payload.functional&&!t.payload.qualityRoute&&expenseAdmin(actor)?'ASSIGN':null):!owned&&!testCanAct?null:
+          t.kind==='PERSONAL'&&t.status==='PENDING'&&t.payload.proposal?'CONFIRM_AI':
           t.kind==='PERSONAL'&&t.status==='MANUAL'&&!t.payload.humanDecision?'REASSESS':
           t.kind==='DEPARTMENT'&&t.status==='VERIFY_SOURCE'?'VERIFY_SOURCE':
           t.kind==='FINAL'?canAppeal(t,testCanAct&&t.assignee_id?t.assignee_id:actor.userId!,testNow)?'APPEAL':null:
@@ -167,7 +173,7 @@ export async function classifiedDetail(basics:ClassifiedApplication['basics'],id
         }
         if(t.kind==='PERSONAL'&&!full&&!owned){
           delete payload.sopFiles;delete payload.materials;delete payload.supplement;delete payload.departmentFact;
-          delete payload.members;delete payload.posts;delete payload.analysis;delete payload.humanDecision;
+          delete payload.proposal;delete payload.proposalReview;delete payload.members;delete payload.posts;delete payload.analysis;delete payload.humanDecision;
         }
         const requiresDepartmentFact=t.kind==='PERSONAL'&&tasks.some(other=>other.kind==='PERSONAL'&&other.unit_id!==t.unit_id);
         return {...t,payload,action,assignment:assignments.get(t.id),humanReview,appealCheck,requiresDepartmentFact};

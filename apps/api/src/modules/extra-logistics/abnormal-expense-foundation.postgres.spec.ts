@@ -1,3 +1,6 @@
+import {ExpenseHistoryRun1798300000000} from '../../migrations/1798300000000-ExpenseHistoryRun';
+import {historyBatch,scopeHistory} from './history-run.application';
+import {supportIn} from './expense-support.query';
 import { approvedCases } from './classified.casebook';
 import { SystemFilterSourceProvider } from '../../common/filtering/system-filter-sources';
 import { expenseProductionEvidence } from '../master-plan-system/expense-production.query';
@@ -1256,21 +1259,41 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
       const quality=t.payload.category==='品质原因';
       const [rule]=await db.query('SELECT id FROM abnormal_department_responsibility_rules WHERE tenant_id=$1 AND rule_code=$2',[tenant,quality?'QUALITY_PROCESS_01':'DELIVERY_03']);
       const details=quality?{qstep:'首检工序',qstd:'标准A',qobs:'孔位不符合图纸',qtotal:'10',qbad:'2',qinspect:'首次巡检记录',qrework:'否'}:
-        {tplan:'2026-12-10T09:00',tend:'2026-12-10T12:00',tcut:'2026-12-10T10:00',tlink:'延误造成等待费',talert:'否',tno:'未记录预警'};
+        {tplan:'2026-12-10T09:00',tend:'2026-12-10T12:00',tcut:'2026-12-10T10:00',firstStep:'生产',tlink:'延误造成等待费',talert:'否',tno:'未记录预警'};
       const body={action:'DEPARTMENT',taskId:t.id,expectedVersion:t.version,data:{...(withMaterials?{materials:{extra:[],values:details}}:{}),ruleId:rule.id,shares:quality?[{role:'PRODUCTION',unitId:primary,ratio:'100'}]:[{role:'PRODUCTION',unitId:primary,ratio:'80'},{role:'PMC',unitId:secondary,ratio:'20'}]}};
       await expect(service.act(a.id,body,randomUUID(),{...actor,userId:randomUUID()})).rejects.toMatchObject({status:403});
       await service.act(a.id,body,randomUUID(),actor);
-      if(i===0)expect(await tasks()).toHaveLength(2);
+      if(i===0){
+        const early=await tasks();
+        if(withMaterials){
+          const branch=early.filter(r=>r.kind==='PERSONAL');
+          expect(branch.length).toBe(quality?1:2);
+          const first=branch.find(r=>r.unit_id===primary)!;
+          await service.act(a.id,{action:'PERSONAL',taskId:first.id,expectedVersion:first.version,data:{
+            people:{DIRECT:[user]},confirmed:true,materials:{extra:[],values:{duty:'工序检查',defence:'已核对记录',jobRef:'工单01',dutyKind:'基本技能',
+            trainingRef:'培训记录02',performance:'存在偏差',ability:'是',causality:'可以',statement:'已核无异议'}}}},randomUUID(),actor);
+          const jobs=new ClassifiedAiJobs(db,{} as never,service,{} as never);
+          await expect(jobs.process(tenant,async()=>actor)).resolves.toBe(false);
+        }else expect(early).toHaveLength(2);
+      }
     }
     const personal=(await tasks()).filter(t=>t.kind==='PERSONAL');
     expect(personal.map(t=>t.amount).sort()).toEqual(['11520.00','480.00']);
+    if(withMaterials){
+      const updated=personal.find(t=>t.unit_id===primary)!;
+      expect(updated.payload.sourcesChanged).toBe(true);
+      expect(updated.payload.members).toBeUndefined();
+      expect(updated.status).toBe('PENDING');
+      await expect(service.act(a.id,{action:'PERSONAL',taskId:updated.id,expectedVersion:1,data:{}},randomUUID(),actor)).rejects.toMatchObject({status:409});
+    }
     const peer=mode==='ANALYSIS'?randomUUID():null;
     if(peer)await db.query("INSERT INTO users(id,tenant_id,username,display_name,enabled,wechat_user_id) VALUES($1,$2,$3,'合成同岗影响人员',true,'TEST_PEER')",
       [peer,tenant,'impact_'+peer]);
     await expect(service.act(a.id,{action:'PERSONAL',taskId:personal[0]!.id,expectedVersion:personal[0]!.version,
       data:{people:{DIRECT:[user]},confirmed:true}},randomUUID(),actor)).rejects.toMatchObject({status:400});
     for(const t of personal)await service.act(a.id,{action:'PERSONAL',taskId:t.id,expectedVersion:t.version,
-      data:{...(withMaterials?{materials:{extra:[],values:{duty:'文件四第2条',defence:'已提交设备停机反证'}}}:{}),departmentFact:t.unit_id===primary?'合成生产首件检查遗漏':'合成生管未及时改约',people:{DIRECT:[user],...(peer&&t.unit_id===primary?{TEAM_LEAD:[peer]}:{})},confirmed:true}},randomUUID(),actor);
+      data:{...(withMaterials?{materials:{extra:[],values:{duty:'文件四第2条',defence:'已提交设备停机反证，经核不影响本岗操作',jobRef:'指令012',dutyKind:'基本技能',
+        trainingRef:'培训记录01',performance:'未执行',ability:'是',causality:'可以',statement:'已核无异议'}}}:{}),departmentFact:t.unit_id===primary?'合成生产首件检查遗漏':'合成生管未及时改约',people:{DIRECT:[user],...(peer&&t.unit_id===primary?{TEAM_LEAD:[peer]}:{})},confirmed:true}},randomUUID(),actor);
     expect((await tasks()).filter(t=>t.status==='AI_PENDING')).toHaveLength(2);
     const adminReader=aiReadActor(actor);
     const requests:ExpenseRow[]=[];
@@ -1288,6 +1311,11 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     if(withMaterials){
       const detail=await view.detail(a.id,actor);
       expect(detail.application.materials.values.fee).toBe('其他');
+      expect(detail.tasks.filter((t:ExpenseRow)=>t.kind==='FINAL')).toHaveLength(0);
+      for(const p of detail.tasks.filter((t:ExpenseRow)=>t.kind==='PERSONAL')){
+        expect(p.action).toBe('CONFIRM_AI');
+        await service.act(a.id,{action:'CONFIRM_AI',taskId:p.id,expectedVersion:p.version,data:{approve:true}},randomUUID(),actor);
+      }
       expect(detail.tasks.filter((t:ExpenseRow)=>t.kind==='PERSONAL').every((t:ExpenseRow)=>t.payload.materials.values.duty==='文件四第2条')).toBe(true);
       expect(requests).toHaveLength(4);
       expect(requests[0]).toEqual(requests[1]);expect(requests[2]).toEqual(requests[3]);
@@ -1586,6 +1614,27 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     expect(await db.query("SELECT id FROM notification_outbox WHERE tenant_id=$1 AND payload->>'taskId'=$2 AND payload->>'kind'='ASSIGNED'",[tenant,t.id])).toHaveLength(1);
     await expect(service.act(a.id,command,randomUUID(),actor)).rejects.toMatchObject({status:409});
   });
+  it('matches only exact authorized order, allocation, BOM and production facts at the business date',async()=>{
+    await db.transaction(async m=>{
+      await m.query(`CREATE TEMP TABLE sales_orders(item_number text,source_system text,source_database text,order_date date,planned_delivery_date date,review_due_date date,customer_code text,order_number text) ON COMMIT DROP;
+        CREATE TEMP TABLE sales_delivery_lines(tenant_id text,source_system text,source_database text) ON COMMIT DROP;
+        CREATE TEMP TABLE mps_order_allocations(id uuid,tenant_id text,item_code text,unit text,expected_shipping_date date,customer_code text,order_number text,archived_at date,order_date date) ON COMMIT DROP;
+        CREATE TEMP TABLE rd_allocation_bom_state(tenant_id text,allocation_id uuid,rd_expected_date date) ON COMMIT DROP;
+        CREATE TEMP TABLE mps_weekly_plans(id uuid,tenant_id text,customer_code text,order_number text,item_code text,latest_customer_due_date date,latest_review_due_date date,planned_quantity numeric,created_at timestamptz) ON COMMIT DROP;
+        CREATE TEMP TABLE mps_process_reports(id uuid DEFAULT uuidv7(),tenant_id text,weekly_plan_id uuid,order_number text,item_code text,process_code text,production_date date,production_quantity numeric) ON COMMIT DROP;
+        INSERT INTO sales_orders VALUES ('I','S','D','2026-01-01','2026-02-01','1900-01-01','C','O'),('I','S','D2','2026-01-01','2026-02-02',null,'C','O');
+      `);
+      const id=randomUUID();
+      await m.query("INSERT INTO sales_delivery_lines VALUES ($1,'S','D'),('OTHER','S','D2')",[tenant]);
+      await m.query("INSERT INTO mps_order_allocations VALUES ($1,$2,'I','个','2026-03-01','C','O',null,'2026-01-01')",[id,tenant]);
+      await m.query("INSERT INTO rd_allocation_bom_state VALUES ($1,$2,'2026-01-04')",[tenant,id]);
+      await m.query("INSERT INTO mps_weekly_plans VALUES ($1,$2,'C','O','I',null,null,10,'2026-01-01')",[id,tenant]);
+      await m.query("INSERT INTO mps_process_reports VALUES (DEFAULT,$1,$2,'O','I','cut','2026-01-02',2),(DEFAULT,$1,$2,'O','I','cut','2026-04-01',5)",[tenant,id]);
+      const s=await supportIn(m,aiReadActor(actor,true),{item_codes:['I'],order_number:'O',customer_code:'C',initiatedOn:'2026-01-03'});
+      expect(s.lines.map(l=>l.value)).toEqual(['2026-01-01','2026-02-01','2026-03-01','2026-01-04']);
+      expect(s.itemUnit).toBe('I / 个');expect(s.production?.reports).toHaveLength(1);
+    });
+  });
   it.each([false,true])('V6.2 test batch - one named person, five days, 5000 exactly, station receipt %s',async station=>{
     const {primary,secondary}=logisticsSetup,operator={...actor,abnormalExpenseTestMode:true};
     const notices=new NotificationService(db),service=new ClassifiedApplication(app,logistics,new ExtraLogisticsSalesQuery(),notices);
@@ -1619,7 +1668,8 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     expect(formal.worksheets[0]!.getSheetValues().flat()).not.toContain(a.number);
     const act=async(action:string,data:ExpenseRow)=>{const t=(await detail()).tasks.find((t:ExpenseRow)=>t.action===action)!;await service.act(a.id,{action,taskId:t.id,expectedVersion:t.version,data},randomUUID(),operator);};
     await act('DEPARTMENT',{...(station?{materials:{extra:[],values:{qstep:'工序一',qstd:'规范甲',qobs:'尺寸异常',qtotal:'3',qbad:'1',qinspect:'质检报告',qrework:'否'}}}:{}),ruleId:rule.id,shares:[{role:'PRODUCTION',unitId:primary,ratio:'100'}]});
-    await act('PERSONAL',{...(station?{materials:{extra:[],values:{duty:'首件复核岗位',defence:'对照记录'}}}:{}),departmentFact:'合成首件检查遗漏',people:{DIRECT:[testIds[0]]},confirmed:true});
+    await act('PERSONAL',{...(station?{materials:{extra:[],values:{duty:'首件复核岗位',defence:'对照记录',jobRef:'首件工单01',dutyKind:'基本技能',trainingRef:'培训记录01',
+      performance:'存在偏差',ability:'是',causality:'可以',statement:'已核无异议'}}}:{}),departmentFact:'合成首件检查遗漏',people:{DIRECT:[testIds[0]]},confirmed:true});
     let round=0;
     const ai=new ClassifiedAiJobs(db,new ClassifiedAiQuery(new ResponsibilityHistoryQuery(db),service),service,{
       complete:async(_alias:string,_system:string,evidence:ExpenseRow)=>({content:round++===0?{review:true,reason:'需补充验证'}:{
@@ -1631,6 +1681,16 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     } as never);
     const run=()=>withScheduled(async()=>{expect(await ai.process(tenant,async()=>aiReadActor(actor))).toBe(true);});
     await run();await act('REASSESS',{...(station?{materials:{extra:[],values:{verified:'已补齐',verifyRef:'检验报告'}}}:{}),confirmed:true,opinion:'隔离合成首件报告'});await run();
+    if(station){
+      const state=await detail();
+      expect(state.tasks.some((t:ExpenseRow)=>t.kind==='FINAL')).toBe(false);
+      const pending=state.tasks.find((t:ExpenseRow)=>t.kind==='PERSONAL');
+      expect(pending.action).toBe('CONFIRM_AI');
+      expect(pending.payload.analysis.assessment).toMatchObject({first:'B',second:'B'});
+      await expect(service.act(a.id,{taskId:pending.id,expectedVersion:pending.version,action:'PERSONAL',data:{}},randomUUID(),operator)).rejects.toMatchObject({status:409});
+      await act('CONFIRM_AI',{approve:true});
+      await expect(service.act(a.id,{taskId:pending.id,expectedVersion:pending.version,action:'CONFIRM_AI',data:{approve:true}},randomUUID(),operator)).rejects.toMatchObject({status:409});
+    }
     const final=(await detail()).tasks.filter((t:ExpenseRow)=>t.kind==='FINAL');
     expect(final).toHaveLength(4);
     expect(final.filter((f:ExpenseRow)=>!f.assignee_id)).toHaveLength(3);
@@ -1692,6 +1752,27 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     expect(Number(review.payload.unassigned)).toBeGreaterThan(0);
     expect(await db.query("SELECT id FROM abnormal_responsibility_facts WHERE document_id=$1 AND subject_type='PERSONNEL'",[a.id])).toHaveLength(1);
     expect(await db.query("SELECT id FROM abnormal_responsibility_documents WHERE id=$1 AND test_batch_id=$2",[a.id,batch.id])).toHaveLength(1);
+    if(station){
+      const sourceId=randomUUID();
+      await db.transaction(async m=>{
+        await new ExpenseHistoryRun1798300000000().up({query:(sql:string)=>m.query(sql)} as QueryRunner);
+        await m.query("SELECT set_config('app.tenant_id',$1,true)",[tenant]);
+        await scopeHistory(m,operator);
+        await m.query(`INSERT INTO expense_history_run(id,tenant_id,owner_id,batch,seq,source_no,source,root_id,stage,preview)
+          VALUES($1,$2,$3,$4,1,'LOCAL01',$5,$6,'部门判定','{}')`,[sourceId,tenant,user,historyBatch,
+          JSON.stringify({no:'LOCAL01',input:{x:1},aiFlow:{closed:false},application:{price:body.loss,fact:body.reason,day:'2026-12-12',
+            client:'H-C',order:'H-O',item:'H-I',shipped:'1900-01-01',delivery:'H-D'}}),a.id]);
+      });
+      const copy={...body,customer_code:'H-C',order_number:'H-O',item_codes:['H-I'],testAcceptance:undefined,historyCopy:true,historyId:sourceId,historyVersion:1,
+        materials:{extra:[],values:{fee:'其他',multi:'否',basis:'预估',conflict:'否',costRef:'估算记录02'}}};
+      await expect(service.submit({...copy,item_codes:['DIFFERENT']},randomUUID(),operator)).rejects.toMatchObject({status:400});
+      const created=await service.submit(copy,randomUUID(),operator);
+      expect(created.id).not.toBe(a.id);
+      expect((await view.detail(created.id,operator)).application).toMatchObject({evidenceVersion:2,evidenceSource:sourceId,silentRun:true,historyReference:{orderUnmatched:true,statedDay:null}});
+      await expect(service.submit(copy,randomUUID(),operator)).rejects.toMatchObject({status:409});
+      expect(await db.query("SELECT id FROM notification_outbox WHERE payload->>'expenseId'=$1",[created.id])).toHaveLength(0);
+      expect((await detail()).status).toBe('ARCHIVED');
+    }
     }finally{delete process.env.KDOS_ABNORMAL_ACCEPTANCE_RECEIPT;delete process.env.KDOS_ABNORMAL_MATERIALS_ENABLED;delete process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED;delete process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS;}
   },30000);
 });

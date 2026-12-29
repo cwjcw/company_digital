@@ -88,8 +88,9 @@ export function expensePacket(root:Row,header:{printedBy:string;printedAt:string
       }),...material(v.materials));
     }else if(k==='PERSONAL'){
       const ai=v.analysis;
-      fields.push(...pairs({部门:v.unit,职责事实:v.departmentFact,
-        初判:ai?.assessment?.first,二判:ai?.assessment?.second,判定依据:ai?.basis,核验事项:ai?.reason,补证说明:v.supplement?.opinion,
+      fields.push(...pairs({部门:v.unit,职责事实:v.automaticFact?'见下方岗位核查记录':v.departmentFact,
+        初判:ai?.assessment?.first,二判:ai?.assessment?.second,判定依据:ai?.basis,核验事项:ai?.reason,具体待核:ai?.questions?.join('\n'),建议审核:v.proposal?'待审核':v.proposalReview?(v.proposalReview.approved?'确认通过':'退回核岗'):undefined,
+        审核说明:v.proposalReview?.opinion,建议审核时间:v.proposalReview?date(v.proposalReview.at):undefined,补证说明:v.supplement?.opinion,
         人工调整:v.humanDecision?.opinion,确认时间:date(v.humanDecision?.at)
       }),...material(v.materials),...material(v.supplement?.materials));
     }else if(k==='FINAL'){

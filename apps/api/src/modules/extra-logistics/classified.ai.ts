@@ -1,4 +1,6 @@
-import { materialFields, type MaterialSnapshot } from '@kdos/contracts';
+import {supportIn} from './expense-support.query';
+import {actualDay} from './extra-logistics-sales.query';
+import { expenseDay,followUpValues,materialFields, type MaterialSnapshot } from '@kdos/contracts';
 import { expenseProductionEvidence } from '../master-plan-system/expense-production.query';
 import { systemJobIdentity } from '../../common/system-job-identity';
 import { Injectable } from '@nestjs/common';
@@ -34,7 +36,7 @@ export function materialEvidence(snapshot:MaterialSnapshot|undefined,clean:(v:un
     return [{key:f.id,label:f.label,value:text}];
   });
   return {version:snapshot.version,entries,unresolved:values.conflict==='是'||values.verified==='仍需核实'||
-    materialFields.some(f=>f.options&&values[f.id]==='待核'),compliance:values.xflag==='是'};
+    materialFields.some(f=>f.options&&followUpValues.has(String(values[f.id]))),compliance:values.xflag==='是'};
 }
 @Injectable()
 export class ClassifiedAiQuery {
@@ -69,11 +71,15 @@ export class ClassifiedAiQuery {
     const [{count:departmentCount}]=await m.query("SELECT count(*)::int AS count FROM classified_tasks WHERE tenant_id=$1 AND root_id=$2 AND revision=$3 AND kind='PERSONAL'",[tenant,root.id,root.revision]);
     const casebook=await approvedCases(m,tenant,task,history,sources);
     const multi=departmentCount>1;
-    const facts=clean(p.departmentFact);
+    const departmentMaterials=materialEvidence(p.materials,clean);
+    const facts=p.automaticFact?departmentMaterials?.entries.filter(r=>!['missing','conflict'].includes(r.key))
+      .map(r=>r.label+'：'+r.value).join('。'):clean(p.departmentFact);
     const supplement=clean(p.supplement?.opinion);
     const structured=a.materials?.version===1;
     if(structured&&(!p.materials||sources.some(s=>!s.payload.materials)))throw new AiCallError('AI_EVIDENCE_UNAVAILABLE');
-    const evidence={...(structured?{applicationMaterials:materialEvidence(a.materials,clean),departmentMaterials:materialEvidence(p.materials,clean),
+    const support=structured&&a.evidenceVersion===2?await supportIn(m,actor,a):null;
+    const evidence={...(support?{guided:true,linkedFacts:support.lines,linkNotes:support.notes,
+      ...(a.historyReference?{historicalOrderUnmatched:a.historyReference.orderUnmatched,claimedShippingDate:a.historyReference.statedDay}:{} )}:{}),...(structured?{applicationMaterials:materialEvidence(a.materials,clean),departmentMaterials,
       additionalMaterials:materialEvidence(p.supplement?.materials,clean)}:{}),departmentCount,department:clean(p.unit),testCase:!!root.test_batch_id,casebook,
       contextOnly:'整单原因及附件用于背景核对，只能以本部门来源和经确认的本部门事实界定职责。',
       supplement,loss:root.loss,severity:a.severity,reason:clean(a.reason),quantity:a.quantity,discoveredOn:a.discoveredOn,occurrence:clean(a.occurrence),
@@ -81,15 +87,15 @@ export class ClassifiedAiQuery {
       sources:sources.map((s,i)=>({id:'SOURCE_'+i,role:s.role,category:s.payload.category,
         ...(structured?{materials:materialEvidence(s.payload.materials,clean)}:{}),rule:{policy_clause:s.payload.rule.policy_clause,version:s.payload.rule.version,
           conditions:clean(s.payload.rule.conditions),accident_type:s.payload.rule.accident_type,policy_version:s.payload.rule.policy_version},
-        localFact:[facts,supplement,...(multi?[]:[clean(s.payload.sop),clean(a.reason)])].filter(Boolean).join('\n'),
-        hasSopFiles:!!s.payload.sopFiles?.length,reference:s.reference,adjustment:clean(s.adjustment),
+        localFact:[facts,supplement,...(multi||a.evidenceVersion===2?[]:[clean(s.payload.sop),clean(a.reason)])].filter(Boolean).join('\n'),
+        hasSopFiles:!!s.payload.sopFiles?.length,...(support?{sopReferences:s.payload.sopFiles?.map((file:Row)=>'FILE_'+files.findIndex(f=>f.id===file.id))}:{}),reference:s.reference,adjustment:clean(s.adjustment),
         amount:s.share,percentage:s.percentage,categoryAmount:s.amount,categoryRatio:s.ratio,...(s.payload.historyReview?{historyEvidence:clean(s.payload.historyReview.basis),discoveredOn:s.payload.historyReview.discoveredOn}:{}),
         sopStatus:s.payload.sopStatus,sop:clean(s.payload.sop),supplier:!!s.payload.supplier})),
-      shipping:sales?{actual:sales.shippingOn,checkedAt:sales.queriedAt}:'未知',production:await expenseProductionEvidence(m,{
+      shipping:sales?{actual:expenseDay(actualDay(sales.shippingOn),a.historyDay??a.initiatedOn),checkedAt:sales.queriedAt}:'未知',production:support?support.production:await expenseProductionEvidence(m,{
         tenantId:tenant,userId:actor.userId,permissions:actor.permissions,username:actor.username??'',source:'system',
         requestId:actor.requestId??'',tableDataScopes:actor.tableDataScopes??[]
       },{customer_code:a.customer_code,order_number:a.order_number,item_codes:a.item_codes}),
-      posts:p.posts.map((post:Row)=>({...post,users:post.users.map((id:string)=>{const i=p.members.findIndex((u:Row)=>u.id===id);return {person:i+1,position:root.test_batch_id?post.label:clean(p.members[i].position)};})})),
+      posts:p.posts.map((post:Row)=>({...post,users:post.users.map((id:string)=>{const i=p.members.findIndex((u:Row)=>u.id===id);return {person:i+1,position:root.test_batch_id?post.label:clean(p.members[i].position),...(support?{positionIsReferenceOnly:true}:{})};})})),
       history:historyProjection(history,p.members,p.posts,a.reason),
       files:files.map((f,i)=>({id:'FILE_'+i,text:clean(f.extracted_text)})),refs,rules};
     return {policy:'GL-ZJ-02 v1.0',configuration:judgmentVersion,evidence,history,refs,fingerprint:aiAuthorizationFingerprint(actor)};
@@ -104,7 +110,9 @@ export class ClassifiedAiJobs {
     });
     const job=await tx(async m=>{
       const [task]=await m.query(`SELECT t.* FROM classified_tasks t JOIN classified_expenses e ON e.tenant_id=t.tenant_id AND e.id=t.root_id AND e.revision=t.revision
-        WHERE t.tenant_id=$1 AND e.status='ACTIVE' AND t.kind='PERSONAL' AND NOT (t.payload ? 'humanDecision') AND NOT EXISTS (SELECT FROM classified_tasks f WHERE f.tenant_id=t.tenant_id AND f.parent_id=t.id AND f.kind='FINAL') AND NOT EXISTS (SELECT FROM extra_logistics_attachments file WHERE file.tenant_id=e.tenant_id AND file.classified_id=e.id AND file.extraction_status='PENDING') AND (t.status='AI_PENDING' OR (t.status='RUNNING' AND t.updated_at<now()-interval '10 minutes'))
+        WHERE t.tenant_id=$1 AND e.status='ACTIVE' AND t.kind='PERSONAL'
+          AND NOT EXISTS(SELECT 1 FROM classified_tasks d WHERE d.tenant_id=t.tenant_id AND d.root_id=t.root_id AND d.revision=t.revision AND d.kind='DEPARTMENT' AND d.status<>'DONE' AND e.application->>'evidenceVersion'='2')
+          AND NOT (t.payload ? 'humanDecision') AND NOT EXISTS (SELECT FROM classified_tasks f WHERE f.tenant_id=t.tenant_id AND f.parent_id=t.id AND f.kind='FINAL') AND NOT EXISTS (SELECT FROM extra_logistics_attachments file WHERE file.tenant_id=e.tenant_id AND file.classified_id=e.id AND file.extraction_status='PENDING') AND (t.status='AI_PENDING' OR (t.status='RUNNING' AND t.updated_at<now()-interval '10 minutes'))
         ORDER BY t.updated_at LIMIT 1 FOR UPDATE OF t SKIP LOCKED`,[tenant]);
       if(!task)return null;
       await m.query("UPDATE classified_ai_runs SET status='STALE',updated_at=now() WHERE tenant_id=$1 AND personal_id=$2 AND status='RUNNING'",[tenant,task.id]);
@@ -142,6 +150,12 @@ export class ClassifiedAiJobs {
         [tenant,job.id,state,JSON.stringify(output),JSON.stringify(usage??null)]);
       if(state==='STALE')return;
       const actor:Actor={...await systemJobIdentity(m,tenant),permissions:[],requestId:job.id};
+      if(state==='DONE'&&result&&root.application?.evidenceVersion===2){
+        const pending=await this.app.change(m,actor,current,'PENDING',{analysis:output,runId:job.id,
+          company:result.company,proposal:result,finalCount:0});
+        await this.app.notify(m,actor,root,pending);
+        return;
+      }
       const updated=await this.app.change(m,actor,current,state,{analysis:output,runId:job.id,company:result?.company,finalCount:result?.finals.length});
       if(['FAILED','MANUAL'].includes(state))await this.app.notify(m,actor,root,updated);
       if(result&&state==='DONE'){

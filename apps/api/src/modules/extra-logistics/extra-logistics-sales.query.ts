@@ -5,6 +5,8 @@ import { salesDeliveryCan, salesDeliveryField, salesDeliveryScope } from '../sal
 import { logisticsCan, logisticsField } from './extra-logistics.policy';
 import type { ExpenseActor,ExpenseRow } from './abnormal-expense.policy';
 
+import {expenseDay} from '@kdos/contracts';
+export const actualDay=(value:unknown)=>expenseDay(value,new Date(Date.now()+8*3600000).toISOString().slice(0,10));
 type Context={customer_code:string;order_number:string;item_codes:string[]};
 const uuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const labelSql=`record.document_no||'｜'||CASE record.source_key WHEN 'e10-main' THEN '鼎捷E10' WHEN 'tplus-kainan' THEN 'T+凯南智能' WHEN 'tplus-kejia' THEN 'T+科加智能' END||'｜'||COALESCE(record.item_code,'未标注图号')||'｜行'||COALESCE(record.line_number,'未标注')||'｜'||record.document_on::text`;
@@ -50,7 +52,7 @@ export class ExtraLogisticsSalesQuery {
     params.push((page-1)*50);
     const rows:ExpenseRow[]=await m.query(`SELECT record.id,${labelSql} label,record.shipping_on::text shipping_on FROM ${this.from()} WHERE ${clauses.join(' AND ')} ORDER BY record.document_on DESC,record.document_no,record.source_key,record.source_line_id LIMIT 51 OFFSET $${params.length}`,params);
     const health:ExpenseRow[]=await m.query('SELECT source_key,state FROM sales_delivery_source_health WHERE tenant_id=$1',[actor.tenantId]);
-    return {options:rows.slice(0,50).map(row=>({value:row.id,label:row.label,...(this.shippingAllowed(actor)?{shippingOn:row.shipping_on?new Date(row.shipping_on).toISOString().slice(0,10):null}:{})})),hasMore:rows.length>50,page,
+    return {options:rows.slice(0,50).map(row=>({value:row.id,label:row.label,...(this.shippingAllowed(actor)?{shippingOn:actualDay(row.shipping_on)}:{})})),hasMore:rows.length>50,page,
       incompleteSources:salesDeliverySourceOptions.filter(source=>!available.includes(source.value)||health.find(row=>row.source_key===source.value)?.state!=='READY').map(source=>source.label)};
   }
   async currentIn(m:EntityManager,id:string,rawContext:ExpenseRow,actor:ExpenseActor,selecting=true,lockRecord=true){
@@ -64,7 +66,7 @@ export class ExtraLogisticsSalesQuery {
     const params:unknown[]=[actor.tenantId],clauses=this.clauses(context,actor,params);params.push(id);clauses.push(`record.id=$${params.length}::uuid`);
     const [row]=await m.query(`SELECT record.*,record.shipping_on::text shipping_on,record.document_on::text document_on,${labelSql} label FROM ${this.from()} WHERE ${clauses.join(' AND ')}`,params);
     if(!row)throw new ConflictException('销货关联的客户、订单、图号、正式状态或核验范围已失效，请清空或重新选择');
-    const shippingOn=this.shippingAllowed(actor)&&row.shipping_on?new Date(row.shipping_on).toISOString().slice(0,10):null;
+    const shippingOn=this.shippingAllowed(actor)?actualDay(row.shipping_on):null;
     return {id:row.id,label:row.label,sourceKey:row.source_key,documentNo:row.document_no,lineNumber:row.line_number,itemCode:row.item_code,orderNumber:row.order_number,
       documentOn:new Date(row.document_on).toISOString().slice(0,10),shippingOn,shippingPermission:this.shippingAllowed(actor)?'ALLOWED':'DENIED',version:row.version,contentHash:row.content_hash,queriedAt:new Date().toISOString(),
       ...(salesDeliveryCan(actor)?Object.fromEntries([['quantity','quantity'],['nativeQuantity','native_quantity'],['customerName','customer_name']].filter(([field])=>salesDeliveryField(actor,field!)).map(([field,column])=>[field,row[column!]])):{})};

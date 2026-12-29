@@ -5,6 +5,12 @@ import { api } from '../../api';
 vi.mock('../../api',()=>({api:vi.fn()}));
 beforeEach(()=>{vi.mocked(api).mockReset();});afterEach(cleanup);
 const id='019b0000-0000-7000-8000-000000000001',label='合成销货｜T+科加智能｜ITEM｜行0001｜2026-12-01';
+it('matches the exact original document only on a complete unambiguous result',async()=>{
+  const selected=vi.fn();
+  vi.mocked(api).mockResolvedValue({options:[{label,value:id,shippingOn:'2026-12-02'}],hasMore:false,incompleteSources:[]});
+  render(<LogisticsSalesSelect customerCode="C" orderNumber="O" itemCodes={['ITEM']} originalDocument="合成销货" onSelected={selected}/>);
+  await waitFor(()=>expect(selected).toHaveBeenCalledWith(id,'2026-12-02'));
+});
 describe('verified sales reference selector',()=>{
   it('uses the actual customer/order/items and passes the selected actual date without displaying its UUID',async()=>{
     vi.mocked(api).mockResolvedValue({options:[{value:id,label,shippingOn:'2026-12-02'}],hasMore:false,incompleteSources:[]});const selected=vi.fn();

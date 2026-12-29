@@ -6,6 +6,18 @@ import { materialContext } from './expense-material-context';
 
 afterEach(cleanup);
 describe('异常费用补充材料',()=>{
+  it('shows only applicable evidence and reuses an exact item',()=>{
+    render(<Form><MaterialItem ctx={{stage:'department',category:'品质原因',guided:true,reason:'漏发配件',itemUnit:'W / 个'}}/></Form>);
+    expect(screen.queryByLabelText('物料编码与计量单位')).toBeNull();
+    fireEvent.click(screen.getByRole('button',{name:/按描述补充.*缺件/}));
+    expect(screen.getByDisplayValue('W / 个')).toBeTruthy();
+    expect(screen.getByLabelText('实际装箱数量')).toHaveValue('');
+  });
+  it('shows a separate job verification path when no person has been confirmed',()=>{
+    render(<Form><MaterialItem ctx={{stage:'personal',guided:true,named:false}}/></Form>);
+    expect(screen.getByRole('combobox',{name:'没有具名人员的原因'})).toBeTruthy();
+    expect(screen.queryByLabelText('岗位义务及依据')).toBeNull();
+  });
   it('申请沿用凭证，冲突只标出需要补填的字段',async()=>{
     const form=(file:boolean)=><Form initialValues={{materials:{values:{fee:'国内运费',basis:'实际',multi:'否',feeProof:'是',conflict:'是'},extra:[]}}}>
       <MaterialItem ctx={{stage:'application',hasFile:file}}/><button type="submit">检查</button>

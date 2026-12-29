@@ -1,6 +1,8 @@
-import { materialFields, materialGroups } from './expense-material-fields';
-import { scaled } from './classified-expense';
-export { materialFields, materialGroups };
+import {factFields,followUpValues,expenseDay} from './expense-assist';
+import { materialFields as baseFields, materialGroups as baseGroups } from './expense-material-fields';
+import { fixed as amountText, scaled } from './classified-expense';
+export const materialFields:readonly MaterialField[]=[...baseFields,...factFields];
+export const materialGroups:Record<string,string>={...baseGroups,vacant:'岗位与外部原因'};
 export type MaterialField = {
   id:string; group:string; label:string; type:string; rule:string; hint:string; options?:string[];
 };
@@ -9,7 +11,7 @@ export type MaterialDraft = { extra?:string[]; values?:MaterialValues };
 export type MaterialSnapshot = {version:1; extra:string[]; groups:string[]; values:MaterialValues};
 export type MaterialContext = {
   stage:'application'|'department'|'personal'|'more';
-  category?:string; categories?:string[]; fee?:string; condition?:string; supplier?:string;
+  guided?:boolean;asOf?:string;itemUnit?:string;reason?:string;category?:string; categories?:string[]; fee?:string; condition?:string; supplier?:string;
   amount?:string; loss?:string; singleCharge?:boolean; named?:boolean; hasFile?:boolean; fact?:string;
 };
 export const extraScenes=['P','D','H','V','X','L','Q','T','C'];
@@ -43,10 +45,11 @@ export function materialPlan(c:MaterialContext,d:MaterialDraft={}){
   const split=(c.categories?.length??0)>1;
   const groups=c.stage==='application'?['base',...(v.multi==='是'||split?['M']:[])]:
     c.stage==='department'?[...new Set([...fixed,...(d.extra??[])])]:
-    c.stage==='personal'?(c.named?['personal']:[]):['more'];
+    c.stage==='personal'?(c.named?['personal']:c.guided?['vacant']:[]):['more'];
   const fields:MaterialField[]=[];
   for(const g of groups){
-    for(const f of materialFields.filter(x=>x.group===g)){
+    for(const f of materialFields.filter(x=>x.group===g&&(c.guided||!factFields.includes(x)))){
+      if(c.guided&&f.id==='defence'&&['尚未取得','待核'].includes(String(v.statement)))continue;
       if(g==='M'&&v.multi!=='是'&&f.id!=='mreason')continue;
       if(f.rule==='confirmProof'){
         if(c.hasFile&&v.basis==='实际'&&v.multi!=='是')fields.push(f);
@@ -61,7 +64,7 @@ export function materialPlan(c:MaterialContext,d:MaterialDraft={}){
       }else fields.push(f);
     }
   }
-  const unresolved=fields.some(f=>f.type==='select'&&v[f.id]==='待核')||v.verified==='仍需核实';
+  const unresolved=fields.some(f=>f.type==='select'&&followUpValues.has(String(v[f.id])))||v.verified==='仍需核实';
   const gap=unresolved||v.conflict==='是';
   for(const f of materialFields.filter(f=>f.group==='gap')){
     if(f.id==='conflict'){
@@ -75,15 +78,21 @@ export function materialPlan(c:MaterialContext,d:MaterialDraft={}){
 export function materialInput(c:MaterialContext,d:MaterialDraft={}):MaterialDraft{
   const {fixed,fields}=materialPlan(c,d);
   const active=new Set(fields.map(f=>f.id));
+  const values={...d.values};
+  if(c.guided&&c.stage==='department'){
+    if(active.has('pitem')&&c.itemUnit&&!values.pitem)values.pitem=c.itemUnit;
+    const normal=money(values.lnormal),loss=money(c.loss);
+    if(active.has('lnormal')&&active.has('lprice')&&c.singleCharge&&normal!==null&&loss!==null&&!values.lprice)values.lprice=amountText(normal+loss);
+  }
   return {extra:c.stage==='department'?(d.extra??[]).filter(k=>!fixed.includes(k)):[],
-    values:Object.fromEntries(Object.entries(d.values??{}).filter(([k,v])=>active.has(k)&&v!=null&&v!==''))};
+    values:Object.fromEntries(Object.entries(values).filter(([k,v])=>active.has(k)&&v!=null&&v!==''))};
 }
 export function materialIssues(c:MaterialContext,d:MaterialDraft){
   const errors:Record<string,string>={},v=d.values??{};
   const {fields,groups}=materialPlan(c,d);
   const has=(k:string)=>fields.some(f=>f.id===k);
   if(groups.includes('V')&&!c.supplier?.trim())errors.supplier='请在上方选择或填写涉事供应商';
-  if(c.stage==='personal'&&c.named&&(!c.fact||blank(c.fact)||c.fact.trim().length<4))errors.departmentFact='请在原栏填写本部门职责、履职及可控条件';
+  if(!c.guided&&c.stage==='personal'&&c.named&&(!c.fact||blank(c.fact)||c.fact.trim().length<4))errors.departmentFact='请在原栏填写本部门职责、履职及可控条件';
   for(const f of fields){
     const k=f.id,x=v[k];
     if(f.type==='rows'){
@@ -110,9 +119,12 @@ export function materialIssues(c:MaterialContext,d:MaterialDraft){
     if(['datetime','date'].includes(f.type)){
       const stamp=x+(f.type==='date'?'T00:00': '')+':00.000Z';
       const date=new Date(stamp);
-      if(!/^\d{4}-\d\d-\d\dT\d\d:\d\d:00\.000Z$/.test(stamp)||isNaN(date.valueOf())||date.toISOString()!==stamp)errors[k]='请核对北京时间';
+      if(!expenseDay(x.slice(0,10))||!/^\d{4}-\d\d-\d\dT\d\d:\d\d:00\.000Z$/.test(stamp)||isNaN(date.valueOf())||date.toISOString()!==stamp)errors[k]='请核对北京时间';
     }
   }
+  if(c.guided&&has('validFrom')&&c.asOf&&v.validFrom&&v.validFrom>c.asOf)errors.validFrom='制度晚于发现日期，请核对事发版本';
+  if(c.guided&&has('twarn')&&v.twarn&&v.tend&&v.twarn>v.tend)errors.twarn='预警晚于实际完成，请核对来源或改为待核';
+  if(c.guided&&has('ability')&&v.performance==='客观受限'&&v.ability==='是')errors.ability='实际履职与执行条件冲突，请核实';
   if(has('qbad')&&Number(v.qbad)>Number(v.qtotal))errors.qbad='不良数不能超过核查量';
   if(has('hfirst')&&v.hfirst&&v.hlast&&v.hfirst<v.hlast)errors.hfirst='不得早于最后完好时间';
   const a=money(c.amount),b=money(v.vaccept),p=money(v.vpaid);
@@ -122,6 +134,10 @@ export function materialIssues(c:MaterialContext,d:MaterialDraft){
   if(has('lprice')&&c.singleCharge&&actual!==null&&normal!==null&&loss!==null&&actual-normal!==loss)
     errors.lprice='本次费用减正常成本须等于单笔损失，请核对费用范围';
   return errors;
+}
+export function localDutySummary(snapshot:MaterialSnapshot){
+  return materialFields.filter(f=>['personal','vacant'].includes(f.group)&&snapshot.values[f.id])
+    .map(f=>f.label+'：'+snapshot.values[f.id]).join('。');
 }
 export function validateMaterials(c:MaterialContext,input:unknown):MaterialSnapshot{
   if(!plain(input)||Object.keys(input).some(k=>!['values','extra'].includes(k))||

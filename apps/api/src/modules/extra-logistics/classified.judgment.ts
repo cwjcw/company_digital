@@ -1,4 +1,4 @@
-import { expensePosts,scaled } from '@kdos/contracts';
+import { followUpValues,expensePosts,scaled } from '@kdos/contracts';
 import { AiCallError, type AiCompletion, type AiModelClient } from '../../integrations/ai/ai-model.client';
 import { decodeClassified, failureTypes, fields, fixedSlots, InvalidJudgment, postRatio, verify } from './classified.validation';
 import { proposedDecisions } from './classified.domain';
@@ -21,6 +21,7 @@ const text=(value:unknown)=>typeof value==='string'&&value.trim().length>0&&valu
 function requireReview(reason:string):never{throw new NeedsReview(reason);}
 export const reviewReasons=(e:Row,judgment?:Row)=>{
   const triggers:string[]=[];
+  if(e.guided)triggers.push('岗位依据及因果独立复核');
   if(judgment?.nature==='A')triggers.push('A 类责任');
   if(e.departmentCount>1)triggers.push('多部门');
   if(e.sources.length>1||e.categories.length>1)triggers.push('多来源');
@@ -109,6 +110,23 @@ export function checkJudgment(raw:unknown,e:Row,task:Row){
     basis:'GL-ZJ-02 第5条 '+base.nature+'类，来源 '+sources+'。'+base.basis} as Row};
 }
 type Result=ReturnType<typeof checkJudgment>;
+const guidedPrompt='linkedFacts 是经权限校验的订单日期线索，非履职证明。claimedShippingDate 是历史申请陈述，非核实发货日。historicalOrderUnmatched 表示未匹配订单分配，不得据此定责。计划不等于完成，报工不等于交接，不可从岗位名称推断当事人。逐项核对事发时授权、制度版本、告知记录、履职条件、偏差、反证与可避免损失。两类原因应逐项对应来源，不得重复计入。未确定人员不可推断为无个人责任。若证据不足，在 reason 写明须由哪个岗位补哪份记录及待核事实。';
+export function questionsFor(e:Row,differences:string[],why:string){
+  const questions=new Set<string>();
+  for(const d of differences){
+    if(d==='责任性质')questions.add('责任部门核对事故性质、可避免损失和第 5 条适用依据，哪项事实区分两种性质？');
+    else if(d.startsWith('基本技能'))questions.add('请提供事发时岗位要求、培训或告知记录，说明是否属于基本技能。');
+    else questions.add(d.split('岗位比例')[0]+'的实际操作、授权和因果占比有何凭据？如调整比例，请引用第 8.1 条。');
+  }
+  for(const part of [e.applicationMaterials,e.departmentMaterials,...e.sources.map((s:Row)=>s.materials)]){
+    for(const row of part?.entries??[]){
+      if(followUpValues.has(row.value)||row.key==='conflict'&&row.value==='是')questions.add('核实“'+row.label+'”并提供对应凭证。');
+      if(row.key==='missing')questions.add('取证事项 · '+String(row.value).slice(0,240));
+    }
+  }
+  if(!questions.size)questions.add(why.slice(0,500));
+  return [...questions];
+}
 export type FlashResult={state:'DONE'|'MANUAL'|'FAILED';output:Row;usage:Row;allocation?:Result['allocation']};
 const skillLabel=(code:string)=>({YES:'是',NO:'否',NOT_APPLICABLE:'不适用'} as Record<string,string>)[code];
 function disagreement(a:Row,b:Row){
@@ -142,7 +160,7 @@ export async function assessFlash(task:Row,e:Row,client:Pick<AiModelClient,'comp
     calls.push(record);
     let received:unknown;
     try{
-      const system=(stage==='INITIAL'?classifiedPrompt:secondPrompt)+(e.applicationMaterials?materialPrompt:'')+hint;
+      const system=(stage==='INITIAL'?classifiedPrompt:secondPrompt)+(e.applicationMaterials?materialPrompt:'')+(e.guided?guidedPrompt:'')+hint;
       const c=await client.complete('kdos-abnormal-judge',system,structuredClone({...e,outputSlots:fixedSlots(e)}),decodeClassified);
       Object.assign(record,metadata(c));
       if(c.normalizedFields?.length)record.normalizedFields=c.normalizedFields;
@@ -183,6 +201,16 @@ export async function assessFlash(task:Row,e:Row,client:Pick<AiModelClient,'comp
       const pieces=[e.applicationMaterials,e.departmentMaterials,...e.sources.map((s:Row)=>s.materials)];
       if(pieces.some(part=>!part))throw new AiCallError('AI_EVIDENCE_UNAVAILABLE');
       if(pieces.some(part=>part.compliance))requireReview('涉及监管或授权事项，须依据正式文书人工核验。');
+      if(e.guided){
+        const entries:Row[]=e.departmentMaterials.entries;
+        if(entries.some(r=>['ability','causality','performance','statement','dutyKind','vacancy'].includes(r.key)&&r.value==='待核'))
+          requireReview('请返回岗位核查确认履职事实。不能用补证完成标记代替岗位核实。');
+        if(!entries.some(r=>r.key==='vacancy'||r.key==='jobRef'))requireReview('缺少当班岗位、操作记录或已核实的空岗依据。');
+        if(entries.some(r=>r.key==='vacancy'&&r.value==='人员尚未确认'||r.key==='statement'&&['尚未取得','待核'].includes(r.value)))
+          requireReview('请返回岗位核查，确认实际经办人并取得当事人陈述。');
+        if(e.linkNotes?.some((n:string)=>/不唯一|跨账套|匹配过多/.test(n))&&!e.supplement)
+          requireReview('请核对订单来源及冲突日期，补充对应账套和凭证行号。');
+      }
       const resolved=e.additionalMaterials?.entries.some((r:Row)=>r.key==='verified'&&r.value==='已补齐')&&e.supplement;
       if(e.additionalMaterials?.unresolved||(!resolved&&pieces.some(part=>part.unresolved)))
         requireReview('材料标有待核或冲突，请按待核事项补齐证据，并在原个人费用任务中确认核查结果。');
@@ -223,9 +251,16 @@ export async function assessFlash(task:Row,e:Row,client:Pick<AiModelClient,'comp
     if(!first||(reasons.length&&!second))throw new AiCallError('AI_WORKFLOW_UNAVAILABLE');
     if(second&&disagreement(first.answer,second.answer).length)
       requireReview('两次独立判定的性质、技能判断或岗位比例不一致，请核实本部门职责、偏差和制度条款，补证后再评估。');
+    if(e.guided&&first.allocation.personalRatio>0){
+      const rows:Row[]=e.departmentMaterials.entries;
+      if(!e.posts.some((p:Row)=>p.users.length)||rows.some(r=>r.key==='ability'&&r.value!=='是'||
+        r.key==='causality'&&!['可以','部分可以'].includes(r.value)||r.key==='performance'&&!['未执行','存在偏差'].includes(r.value)||
+        r.key==='dutyKind'&&r.value==='无明确制度'&&first!.answer.skill!=='YES'))
+        requireReview('个人承担建议与具名岗位、履职条件、可控偏差或因果依据不符，请返回核岗并核实。');
+    }
     return {state:'DONE',allocation:first.allocation,usage,output:{...first.answer,assessment:trace()}};
   }catch(err){
-    if(err instanceof NeedsReview)return {state:'MANUAL',usage,output:{review:true,reason:err.message,assessment:trace()}};
+    if(err instanceof NeedsReview)return {state:'MANUAL',usage,output:{review:true,reason:err.message,assessment:trace(),...(e.guided?{questions:questionsFor(e,trace().differences,err.message)}:{})}};
     const code=err instanceof AiCallError?err.code:'AI_WORKFLOW_UNAVAILABLE';
     return {state:'FAILED',usage,output:{error:code,assessment:trace()}};
   }finally{

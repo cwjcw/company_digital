@@ -7,7 +7,7 @@ import { ResponsibilityHistoryQuery } from '../abnormal-responsibility/responsib
 import { ExtraLogisticsApplication } from './extra-logistics.application';
 import { expenseBasicDefinition, expenseBasicFields, expenseBasicScope, expenseCan, expenseField, type ExpenseActor, type ExpenseRow } from './abnormal-expense.policy';
 import { logisticsCrop, logisticsField } from './extra-logistics.policy';
-import { ExtraLogisticsSalesQuery } from './extra-logistics-sales.query';
+import { actualDay, ExtraLogisticsSalesQuery } from './extra-logistics-sales.query';
 
 export type LogisticsAiCapture={authorization:{userId:string;fingerprint:string};input:LogisticsAiEvidence;policyReferences:Array<{resource:string;id:string;version:number}>};
 const ruleResources=['abnormal-cost-bearing-rules','abnormal-department-responsibility-rules','abnormal-personnel-responsibility-rules','abnormal-judgment-factors'];
@@ -57,6 +57,7 @@ export class ExtraLogisticsAiQuery {
         }
       }
       const incident:ExpenseRow={};for(const field of extraLogisticsFields.filter(f=>!f.key.endsWith('_responsibility_count')&&!['product_files','evidence_files','sop_files'].includes(f.key)))if(Object.hasOwn(row,field.key))incident[field.key]=row[field.key];
+      if(Object.hasOwn(incident,'shipping_on'))incident.shipping_on=actualDay(incident.shipping_on);
       incident.majorCategory={code:'EXTRA_LOGISTICS',name:'额外运杂费'};
       if(Object.hasOwn(row,'subcategory_id')&&raw.subcategory_id){const [subcategory]=await m.query('SELECT id,major_category_code,sub_category name FROM abnormal_expense_categories WHERE tenant_id=$1 AND id=$2::uuid',[actor.tenantId,raw.subcategory_id]);incident.subcategory=subcategory??{id:raw.subcategory_id,status:'UNAVAILABLE'};}
       if(Object.hasOwn(row,'stage_ids'))incident.occurrenceStages=raw.stage_ids.length?await m.query('SELECT id,stage_code code,stage_name name FROM abnormal_occurrence_stages WHERE tenant_id=$1 AND id=ANY($2::uuid[]) ORDER BY sort_order,id',[actor.tenantId,raw.stage_ids]):[];
@@ -67,8 +68,8 @@ export class ExtraLogisticsAiQuery {
         try{
           const current=await this.sales.currentIn(m,raw.sales_delivery_id,raw,actor,true,false);
           if(!logisticsField(actor,'shipping_on')||current.shippingPermission==='DENIED')delete (current as ExpenseRow).shippingOn;
-          incident.salesDelivery={status:'VERIFIED_REFERENCE',current,originalReference:Object.fromEntries(Object.entries(raw.sales_delivery_snapshot??{}).filter(([key])=>Object.hasOwn(current,key)))};
-          if(logisticsField(actor,'shipping_on'))incident.shippingDateEvidence={claimed:row.shipping_on??null,erpActual:current.shippingOn??null,origin:current.shippingOn&&String(row.shipping_on).slice(0,10)===current.shippingOn?'ERP_ACTUAL':'INITIATOR_ASSERTION_OR_UNKNOWN'};
+          incident.salesDelivery={status:'VERIFIED_REFERENCE',current,originalReference:Object.fromEntries(Object.entries({...raw.sales_delivery_snapshot,shippingOn:actualDay(raw.sales_delivery_snapshot?.shippingOn)}).filter(([key])=>Object.hasOwn(current,key)))};
+          if(logisticsField(actor,'shipping_on'))incident.shippingDateEvidence={claimed:actualDay(row.shipping_on),erpActual:current.shippingOn??null,origin:current.shippingOn&&String(row.shipping_on).slice(0,10)===current.shippingOn?'ERP_ACTUAL':'INITIATOR_ASSERTION_OR_UNKNOWN'};
           salesStatus='已通过受控Query读取当前获权销货事实，引用快照为原选择时点，发货日期仅采用实际来源';
         }catch{incident.salesDelivery={status:'UNAVAILABLE',reason:'关联失效、正在更新、核验过期或无权限，不能据此认定已发货'};salesStatus='当前销货事实不可核实，禁止以空值或原快照冒充有效现状';}
       }

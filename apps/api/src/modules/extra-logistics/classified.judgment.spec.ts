@@ -30,6 +30,32 @@ function sample(){
   return {task,evidence,answer,severe,run};
 }
 describe('classified expense Flash review',()=>{
+  function guided(){
+    const fixture=sample(),e=fixture.evidence;
+    e.guided=true;e.applicationMaterials={entries:[]};
+    e.sources[0].materials={entries:[]};
+    e.departmentMaterials={entries:[{key:'jobRef',value:'任务 #01'},{key:'ability',value:'是'},
+      {key:'performance',value:'存在偏差'},{key:'causality',value:'可以'}]};
+    return fixture;
+  }
+  it('always independently verifies the named proposal and conserves the pool',async()=>{
+    const {answer,run}=guided(),r=await run([answer,answer]);
+    expect(r.state).toBe('DONE');expect(r.sent).toHaveLength(2);expect(r.allocation!.company).toBe('336.00');
+    expect(r.allocation!.finals.some(f=>f.userId&&Number(f.amount)>0)).toBe(true);
+  });
+  it('requires the specific difference and denies attribution against contrary job evidence',async()=>{
+    const a=guided(),b=guided();
+    const mismatch=await a.run([a.answer,a.severe]);
+    expect(mismatch.state).toBe('MANUAL');expect(mismatch.output.questions[0]).toContain('第 5 条');
+    b.evidence.departmentMaterials.entries[1].value='否';
+    expect((await b.run([b.answer,b.answer])).state).toBe('MANUAL');
+  });
+  it('does not resolve unverified staff with a generic verification checkbox',async()=>{
+    const {evidence:e,run}=guided();
+    e.departmentMaterials={entries:[{key:'vacancy',label:'岗位',value:'人员尚未确认'}],unresolved:true};
+    e.supplement='补充材料';e.additionalMaterials={entries:[{key:'verified',value:'已补齐'}]};
+    const result=await run([]);expect(result.state).toBe('MANUAL');expect(result.sent).toHaveLength(0);
+  });
   it('blocks unresolved material, then sends the same supplement and scoped facts to both independent passes',async()=>{
     const {answer,run,evidence}=sample();
     evidence.applicationMaterials={entries:[{key:'multi',value:'是'}]};
