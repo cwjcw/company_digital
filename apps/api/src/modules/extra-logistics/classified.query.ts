@@ -1,3 +1,5 @@
+import {historyBatch} from './history-run.application';
+import {researchDestination} from './classified.quality';
 import {applicableDuties} from './expense-duties';
 import {expenseAssert} from './abnormal-expense.policy';
 import {aiReadActor} from './extra-logistics-ai.authorization';
@@ -35,6 +37,45 @@ async function testClockIn(manager:import('typeorm').EntityManager,tenant:string
 @Injectable()
 export class ClassifiedQuery {
   constructor(private readonly service:ClassifiedApplication){}
+  // A sample grant is bound to one immutable historical input, never to the whole test batch.
+  async sampleReview(actor:Actor){
+    if(!actor.tenantId||!actor.userId)throw new ForbiddenException('无查看权限');
+    return this.service.basics.transaction(actor,async m=>{
+      const [batch]=await m.query(`SELECT b.id,b.created_by FROM abnormal_expense_test_batches b
+        JOIN users u ON u.tenant_id=b.tenant_id AND u.id=$2 AND u.enabled
+        WHERE b.tenant_id=$1 AND b.status='OPEN'`,[actor.tenantId,actor.userId]);
+      if(!batch)throw new ForbiddenException('无可查看的测试单');
+      await m.query("SELECT set_config('app.history_operator',$1,true)",[batch.created_by]);
+      const rows:Row[]=await m.query(`SELECT h.source_no AS original,h.source->'application' AS f,
+          h.preview,e.document_no AS number,e.application->'aiPreview' AS advice,
+          COALESCE((SELECT jsonb_agg(jsonb_build_object('number',t.number,'kind',t.kind,'status',t.status,
+            'category',t.payload->>'category','unit',o.name,'recipient',usernames.display_name,'amount',t.amount)
+            ORDER BY t.number) FROM classified_tasks t
+            LEFT JOIN organization_units o ON o.id=t.unit_id
+            LEFT JOIN users usernames ON usernames.id=t.assignee_id AND usernames.tenant_id=t.tenant_id
+            WHERE t.tenant_id=h.tenant_id AND t.root_id=e.id AND t.revision=e.revision),'[]') AS tasks
+        FROM expense_history_run h
+        LEFT JOIN classified_expenses e ON e.tenant_id=h.tenant_id AND e.id=h.root_id AND e.test_batch_id=$3::uuid
+          AND e.application->>'historyNo'=h.source_no AND e.application->>'silentRun'='true'
+          AND e.application->>'evidenceSource'=h.id::text
+        WHERE h.tenant_id=$1 AND h.owner_id=$2 AND h.batch=$5
+          AND h.source#>>'{sampleReview,batch}'=$3::uuid::text AND h.source#>>'{sampleReview,id}'=h.id::text
+          AND jsonb_typeof(h.source#>'{sampleReview,readers}')='array'
+          AND ((h.source#>'{sampleReview,readers}') @> jsonb_build_array($4::uuid::text) OR ($6::boolean AND h.owner_id=$4::uuid))
+          AND (h.root_id IS NULL OR e.id IS NOT NULL)
+        ORDER BY h.seq`,[actor.tenantId,batch.created_by,batch.id,actor.userId,historyBatch,
+          actor.isSystemAdmin===true&&actor.abnormalExpenseTestMode===true]);
+      if(!rows.length)throw new ForbiddenException('未获本批测试单查看权限');
+      return rows.map(({original,f,preview,number,advice,tasks})=>{
+        const v=advice??preview;
+        return {original,number,tasks,application:{date:f.day,initiator:f.initiator,department:f.dept,receiving:f.receiving,
+          order:f.order,item:f.item,customer:f.client,quantity:f.count,loss:f.price,fact:f.fact},
+          ai:v?{category:v.categories?.[0]?.name,direction:v.direction,reason:v.reason,evidence:v.evidence,
+            materials:v.materials,at:v.at,condition:v.rule?.condition,
+            shares:v.rule?.shares?.map((s:Row)=>({role:s.role,ratio:s.ratio,amount:s.amount}))}:null};
+      });
+    });
+  }
   async dutyFiles(actor:Actor){
     expenseAssert(actor,'abnormal-department-responsibility-rules');
     if(!expenseAdmin(actor))throw new ForbiddenException('仅异常费用管理员可查阅职能目录');
@@ -98,6 +139,10 @@ export class ClassifiedQuery {
       const approvals:Row[]=kind==='DEPARTMENT'?await m.query(`SELECT d.id,u.display_name FROM organization_units d
         JOIN users u ON u.tenant_id=$1 AND u.id=d.approval_user_id AND u.enabled WHERE d.enabled`,[tenant]):[];
       const bindings:Row[]=await m.query('SELECT role_code,department_id FROM abnormal_workflow_roles WHERE tenant_id=$1 AND is_enabled AND deleted_at IS NULL AND department_id IS NOT NULL',[tenant]);
+      if(kind==='DEPARTMENT'){
+        const rd=await researchDestination(m,tenant);
+        if(rd)bindings.push({role_code:'RD_CENTER',department_id:rd});
+      }
       const [person]=await m.query('SELECT display_name,department_paths FROM users WHERE tenant_id=$1 AND id=$2',[tenant,actor.userId]);
       // Test-mode operators may create clearly marked synthetic cases for any enabled unit.
       // Formal submissions remain limited to the user's own organization paths.

@@ -1,3 +1,5 @@
+import {ManualReviewBook} from './manual-expense-review';
+import {ClassifiedPreviewController} from './classified.preview.controller';
 import {ExpenseHistoryRun1798300000000} from '../../migrations/1798300000000-ExpenseHistoryRun';
 import {historyBatch,scopeHistory} from './history-run.application';
 import {supportIn} from './expense-support.query';
@@ -1230,7 +1232,7 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     await db.query(`INSERT INTO abnormal_workflow_roles(tenant_id,role_code,department_id) SELECT $1,code,$2 FROM unnest(ARRAY['QUALITY_CENTER','PLANNING_CENTER']) code ON CONFLICT DO NOTHING`,[tenant,primary]);
     const code='RECEIVING_DIVISION_1';
     await db.query('UPDATE abnormal_workflow_roles SET is_enabled=true,department_id=$3 WHERE role_code=$2 AND tenant_id=$1',[tenant,code,primary]);
-    const service=new ClassifiedApplication(app,logistics,new ExtraLogisticsSalesQuery(),new NotificationService(db));
+    const service=new ClassifiedApplication(app,logistics,new ExtraLogisticsSalesQuery(),new NotificationService(db),undefined,offlinePreview());
     const categories=await db.query("SELECT id,sub_category FROM abnormal_expense_categories WHERE tenant_id=$1 AND major_category_code='EXTRA_LOGISTICS' AND sub_category IN ('品质原因','交期原因') AND deleted_at IS NULL",[tenant]);
     expect(categories).toHaveLength(2);
     const input={...(withMaterials?{materials:{extra:[],values:{fee:'其他',basis:'实际',multi:'否',costRef:'合成账单第 3 行',conflict:'否',mreason:'合成工时记录按四比一分摊'}}}:{}),departmentId:secondary,receivingId:primary,occurrenceId:primary,discoveredOn:'2026-12-12',loss:'12000.00',quantity:0,reason:'合成测试',customer_code:'@NEW_CUSTOMER',order_number:'@VIRTUAL_ORDER',item_codes:['@VIRTUAL_ITEM'],categories:categories.map((c:ExpenseRow)=>({id:c.id,ratio:c.sub_category==='品质原因'?'80':'20'}))};
@@ -1263,6 +1265,7 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
       const created=await read.detail(submitted.id,actor);
       expect(created.application).toMatchObject({estimatedLoss:'8000.00',loss:'12000.00',receivingId:secondary,intake:fresh.intake});
       expect(created.tasks).toHaveLength(2);
+      expect(created.application.aiPreview).toMatchObject({stage:'BEFORE_DISPATCH',model:'deepseek-flash',strength:'待核'});
       const rules=await db.query('SELECT id,rule_code FROM abnormal_department_responsibility_rules WHERE tenant_id=$1',[tenant]);
       for(const t of created.tasks){
         const quality=t.payload.category==='品质原因';
@@ -1289,7 +1292,8 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
       const {requests:captured}=await runJobs(jobs);
       expect(captured).toHaveLength(2);
       expect(captured[0]).toEqual(captured[1]);
-      expect(captured[0]!.incident).toMatchObject({event:'延误',stage:'生产装配',estimatedLoss:'8000.00',amountVerified:false});
+      expect(captured[0]!.incident).toMatchObject({event:'延误',stage:'生产装配',estimatedLoss:'8000.00'});
+      expect(captured[0]!.incident.amountVerified).toBeUndefined();
       expect(captured[0]!.jobChecks).toEqual([expect.objectContaining({role:'DIRECT',performance:'未执行',ability:'是'})]);
       const result=(await read.detail(submitted.id,actor)).tasks.filter((r:ExpenseRow)=>r.kind==='PERSONAL');
       expect(result.find((t:ExpenseRow)=>t.unit_id===primary)?.action).toBe('CONFIRM_AI');
@@ -1401,6 +1405,9 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     expect(delivered.deadline.getTime()-delivered.delivered_at.getTime()).toBe(432000000);
     const appealKey=randomUUID();
     appeal.expectedVersion=delivered.version;
+    // A DB timestamp may be a few milliseconds ahead of the local application clock.
+    const skew=delivered.delivered_at.getTime()-Date.now();
+    if(skew>=0&&skew<100)await new Promise(resolve=>setTimeout(resolve,skew+2));
     const visibleFinal=(await view.detail(a.id,actor)).tasks.find((t:ExpenseRow)=>t.id===final.id);
     expect(visibleFinal.action).toBe('APPEAL');
     await service.act(a.id,appeal,appealKey,actor);await service.act(a.id,appeal,appealKey,actor);
@@ -1537,7 +1544,7 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     const {primary,secondary}=logisticsSetup;
     await db.query("UPDATE users SET department_paths='[]'::jsonb WHERE tenant_id=$1 AND id=$2::uuid",[tenant,user]);
     const testActor={...actor,abnormalExpenseTestMode:true};
-    const service=new ClassifiedApplication(app,logistics,new ExtraLogisticsSalesQuery(),new NotificationService(db));
+    const service=new ClassifiedApplication(app,logistics,new ExtraLogisticsSalesQuery(),new NotificationService(db),undefined,offlinePreview());
     const view=new ClassifiedQuery(service),options=await view.options(testActor);
     expect(options.own.map((unit:ExpenseRow)=>unit.id).sort()).toEqual(options.units.map((unit:ExpenseRow)=>unit.id).sort());
     const [category]=await db.query("SELECT id FROM abnormal_expense_categories WHERE tenant_id=$1 AND major_category_code='EXTRA_LOGISTICS' AND sub_category='品质原因' AND is_enabled AND deleted_at IS NULL",[tenant]);
@@ -1627,7 +1634,7 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
 
   it('V6.2 diagnostic - unconfigured functional leaders ignore explicit approver until leadership is restored',async()=>{
     const {primary,secondary}=logisticsSetup;
-    const service=new ClassifiedApplication(app,logistics,new ExtraLogisticsSalesQuery(),new NotificationService(db));
+    const service=new ClassifiedApplication(app,logistics,new ExtraLogisticsSalesQuery(),new NotificationService(db),undefined,offlinePreview());
     const view=new ClassifiedQuery(service);
     const [c]=await db.query("SELECT id FROM abnormal_expense_categories WHERE tenant_id=$1 AND sub_category='品质原因' AND is_enabled AND deleted_at IS NULL",[tenant]);
     await db.query("UPDATE users SET department_paths=$2::jsonb WHERE id=$1",[user,JSON.stringify([['合成公司','合成一级部门','合成二级部门']])]);
@@ -1682,7 +1689,7 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
   });
   it.each([false,true])('V6.2 test batch - one named person, five days, 5000 exactly, station receipt %s',async station=>{
     const {primary,secondary}=logisticsSetup,operator={...actor,abnormalExpenseTestMode:true};
-    const notices=new NotificationService(db),service=new ClassifiedApplication(app,logistics,new ExtraLogisticsSalesQuery(),notices);
+    const notices=new NotificationService(db),service=new ClassifiedApplication(app,logistics,new ExtraLogisticsSalesQuery(),notices,undefined,offlinePreview());
     const view=new ClassifiedQuery(service);
     const testIds=[randomUUID(),randomUUID()];
     for(const [i,id] of testIds.entries())await db.query("INSERT INTO users(id,tenant_id,username,display_name,wechat_user_id,enabled) VALUES($1,$2,$3,$4,$5,true)",[id,tenant,'simulated_'+i,['刘丽秋','崔玮杰'][i],'LOCAL_ONLY_'+i]);
@@ -1816,8 +1823,91 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
       expect((await view.detail(created.id,operator)).application).toMatchObject({evidenceVersion:2,evidenceSource:sourceId,silentRun:true,historyReference:{orderUnmatched:true,statedDay:null}});
       await expect(service.submit(copy,randomUUID(),operator)).rejects.toMatchObject({status:409});
       expect(await db.query("SELECT id FROM notification_outbox WHERE payload->>'expenseId'=$1",[created.id])).toHaveLength(0);
+      const rd=randomUUID(),firstKey=randomUUID(),reason='定制冰箱模块图号错误，导致现场改切产生费用';
+      process.env.KDOS_ABNORMAL_ACCEPTANCE_RECEIPT=firstKey;
+      await db.query("INSERT INTO organization_units(id,name,level,parent_id,leader_user_ids) VALUES($1,'研发中心',2,$2,$3::jsonb)",[rd,logisticsSetup.root,JSON.stringify([testIds[0]])]);
+      await db.query("UPDATE abnormal_workflow_roles SET department_id=$2,is_enabled=true WHERE tenant_id=$1 AND role_code='QUALITY_CENTER'",[tenant,primary]);
+      const design={...body,materials:undefined,reason,estimatedLoss:body.loss,intake:{stage:'待核',event:'错漏'},categories:[]};
+      const count=()=>db.query("SELECT id FROM classified_expenses WHERE application->>'reason'=$1",[reason]);
+      let calls=0;
+      const manual={reviews:new ManualReviewBook(),complete:async()=>{
+        calls++;
+        expect(await count()).toHaveLength(0);
+        if(calls===1)throw Error('provider unavailable');
+        return {modelId:'deepseek-flash',finishedAt:new Date().toISOString(),
+          content:{r:[[1,'设计','无','冰箱模块图号错误','图号错误导致现场改切','原图及实际生产版本记录','明确','品质原因','无','无']]}};
+      }};
+      const testApp=new ClassifiedApplication(app,logistics,new ExtraLogisticsSalesQuery(),notices,undefined,manual as never);
+      const preview=new ClassifiedPreviewController(testApp,view,manual as never);
+      const req={user:{...operator,sub:operator.userId},requestId:operator.requestId} as never;
+      const draftOf=(d:ExpenseRow)=>({loss:d.loss,estimatedLoss:d.estimatedLoss,reason:d.reason,intake:d.intake,quantity:d.quantity,
+        item_codes:d.item_codes,customer_code:d.customer_code,order_number:d.order_number,discoveredOn:d.discoveredOn});
+      await expect(testApp.submit(design,firstKey,operator)).rejects.toMatchObject({status:409});
+      expect(calls).toBe(0);
+      await expect(preview.suggest(draftOf(design),req)).rejects.toThrow();
+      expect(await count()).toHaveLength(0);
+      const suggestion=await preview.suggest(draftOf(design),req);
+      Object.assign(design,{manualReview:suggestion.manualReview});
+      await expect(testApp.submit({...design,reason:reason+'变更'},firstKey,operator)).rejects.toMatchObject({status:409});
+      expect(await count()).toHaveLength(0);
+      const saved=await testApp.submit(design,firstKey,operator);
+      expect((await testApp.submit(design,firstKey,operator)).id).toBe(saved.id);
+      expect(calls).toBe(2);
+      const result=await view.detail(saved.id,operator);
+      expect(result.application.aiPreview).toMatchObject({categorySource:'AUTO',research:true,stage:'BEFORE_DISPATCH'});
+      expect(result.tasks).toHaveLength(1);
+      expect(result.tasks[0]).toMatchObject({unit_id:rd,assignee_id:testIds[0],payload:{category:'品质原因',research:true}});
+      expect(await db.query("SELECT id FROM notification_outbox WHERE payload->>'expenseId'=$1",[saved.id])).toHaveLength(0);
+      const batchKey=randomUUID(),batchFact='批量出货后发现源头设计不符合客户要求，造成整批产品尺寸不符并批量退货';
+      process.env.KDOS_ABNORMAL_ACCEPTANCE_RECEIPT=batchKey;
+      const batchManual={reviews:new ManualReviewBook(),
+        complete:async()=>({modelId:'deepseek-flash',finishedAt:new Date().toISOString(),
+          content:{r:[[1,'设计','无','源头设计不符合客户要求','设计不符合要求造成批量退货','出货记录及客户验收标准','明确','品质原因','QUALITY_DESIGN_03',batchFact]]}})
+      };
+      const multiple=new ClassifiedApplication(app,logistics,new ExtraLogisticsSalesQuery(),notices,undefined,batchManual as never);
+      const batchController=new ClassifiedPreviewController(multiple,view,batchManual as never);
+      const multiBody={...design,reason:batchFact,loss:'213.37',estimatedLoss:'213.37'};
+      const multiToken=await batchController.suggest(draftOf(multiBody),req);
+      const multi=await multiple.submit({...multiBody,manualReview:multiToken.manualReview},batchKey,operator);
+      const review=await view.detail(multi.id,operator);
+      expect(review.tasks).toHaveLength(1);
+      expect(review.tasks[0]).toMatchObject({unit_id:rd,kind:'DEPARTMENT',status:'PENDING'});
+      expect(review.application.aiPreview.rule).toMatchObject({code:'QUALITY_DESIGN_03',shares:[
+        {role:'DESIGN',amount:'106.69'},{role:'QUALITY',amount:'106.68'}]});
+      expect(review.shares).toHaveLength(0);
+      const requestAdvice={taskId:review.tasks[0].id,version:review.tasks[0].version,revision:review.revision,facts:{qobs:'已核对批量出货记录'}};
+      const spy=jest.spyOn(batchManual,'complete');
+      await expect(batchController.department(multi.id,{...requestAdvice,version:-1},req)).rejects.toMatchObject({status:403});
+      expect(spy).not.toHaveBeenCalled();
+      const advice=await batchController.department(multi.id,requestAdvice,req);
+      expect(advice).toMatchObject({stage:'DEPARTMENT',rule:{code:'QUALITY_DESIGN_03'}});
+      expect(spy).toHaveBeenCalledTimes(1);
+      const unchanged=await view.detail(multi.id,operator);
+      expect(unchanged.tasks[0]).toMatchObject({status:'PENDING',version:requestAdvice.version});
+      expect(unchanged.shares).toHaveLength(0);
+      const reviewer={...operator,userId:testIds[0],isSystemAdmin:false,abnormalExpenseTestMode:false};
+      await expect(view.sampleReview(reviewer)).rejects.toMatchObject({status:403});
+      const reviewId=randomUUID();
+      const sample={no:'SAMPLE-ACL',input:{x:1150},application:{fact:batchFact},sampleReview:{
+        batch:review.test_batch_id,id:reviewId,readers:[reviewer.userId]}};
+      await db.query("INSERT INTO expense_history_run(id,tenant_id,owner_id,batch,source_no,seq,source) VALUES ($1,$2,$3,'HIST-20261218-R50',$4,1150,$5)",
+        [reviewId,tenant,operator.userId,sample.no,JSON.stringify(sample)]);
+      const visible=await view.sampleReview(reviewer);
+      expect(visible).toHaveLength(1);
+      expect(visible[0]).toMatchObject({original:sample.no,tasks:[],application:{fact:batchFact}});
+      expect(visible[0]).not.toHaveProperty('sampleReview');
+      await expect(view.sampleReview({...reviewer,userId:randomUUID()})).rejects.toMatchObject({status:403});
+      await db.query('DELETE FROM expense_history_run WHERE id=$1 AND tenant_id=$2',[reviewId,tenant]);
+      expect(await db.query("SELECT id FROM notification_outbox WHERE payload->>'expenseId'=$1",[multi.id])).toHaveLength(0);
       expect((await detail()).status).toBe('ARCHIVED');
     }
     }finally{delete process.env.KDOS_ABNORMAL_ACCEPTANCE_RECEIPT;delete process.env.KDOS_ABNORMAL_MATERIALS_ENABLED;delete process.env.KDOS_ABNORMAL_TEST_MODE_ENABLED;delete process.env.KDOS_ABNORMAL_TEST_RECIPIENT_IDS;}
   },30000);
 });
+
+// Only for isolated DB regression fixtures. Real provider acceptance uses the production client separately.
+function offlinePreview(){
+  return {reviews:{get:(_actor:unknown,_body:unknown,input:{fact:string})=>({
+    at:new Date().toISOString(),row:[1,'待核','无',input.fact.slice(0,12),'合成单据需补齐交接记录','原始交接明细及发生环节','待核','无','无','无']
+  })}} as never;
+}

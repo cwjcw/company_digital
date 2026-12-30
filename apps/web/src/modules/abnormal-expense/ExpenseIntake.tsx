@@ -12,13 +12,12 @@ export function LossFields({locked=false}:{locked?:boolean}){
     <Form.Item name="followEstimate" hidden valuePropName="checked"><Checkbox/></Form.Item>
     <Form.Item name="estimatedLoss" label="预估损失（元）" rules={needed('预估损失')}>
       <InputNumber disabled={locked} stringMode min="0.01" step="0.01" onChange={value=>{
-        if(follow||!form.getFieldValue('loss'))form.setFieldsValue({loss:value,followEstimate:true,amountVerified:false});
+        if(follow||!form.getFieldValue('loss'))form.setFieldsValue({loss:value,followEstimate:true});
       }}/>
     </Form.Item>
     <Form.Item name="loss" label="实际损失（元）" rules={needed('实际损失')} extra={follow?'默认沿用预估金额':'按实际金额分摊'}>
-      <InputNumber disabled={locked} stringMode min="0.01" step="0.01" onChange={value=>form.setFieldsValue({followEstimate:value==null,amountVerified:false})}/>
+      <InputNumber disabled={locked} stringMode min="0.01" step="0.01" onChange={value=>form.setFieldsValue({followEstimate:value==null})}/>
     </Form.Item>
-    {!locked&&<Form.Item name="amountVerified" valuePropName="checked" label="金额核实（选填）"><Checkbox>已核实实际损失</Checkbox></Form.Item>}
   </>;
 }
 

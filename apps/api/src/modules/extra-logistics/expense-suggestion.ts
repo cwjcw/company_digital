@@ -1,3 +1,4 @@
+import {isDesignReview} from './expense-design-routing';
 import {expenseCenters,expensePosts,scaled,splitMoney} from '@kdos/contracts';
 import {references,departmentAmounts} from './classified.domain';
 import {instructions,validate,type PreviewInput} from './classified.preview';
@@ -64,6 +65,6 @@ export function routeProblem(source:Row,preview:Row){
   if(!preview.categories?.length)return '分类或分项金额依据不足，请核实费用来源';
   const kind=source.application.kind;
   if(['交期','品质'].includes(kind)&&!preview.categories.some((c:Row)=>c.name===kind+'原因'))return 'AI 分类与原申请冲突，请核实';
-  if(preview.categories.some((c:Row)=>c.name==='品质原因')&&!historicalDivision(source.application.receiving))return '请确认接单事业部，才能确定对应品管部';
+  if(preview.categories.some((c:Row)=>c.name==='品质原因')&&!isDesignReview(preview,String(source.application.fact??''))&&!historicalDivision(source.application.receiving))return '请确认接单事业部，才能确定对应品管部';
   return '';
 }

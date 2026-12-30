@@ -68,6 +68,7 @@ export function MaterialEditor({ctx,checked,value={},onChange,stored=0}:Props){
           <Input {...attrs} type={f.type==='datetime'?'datetime-local':f.type==='date'?'date':'text'} maxLength={240}
             inputMode={['money','count','integer'].includes(f.type)?'decimal':undefined} value={data} title={f.hint} placeholder={f.hint} onChange={e=>change(k,e.target.value)}/>}
           </>}
+          {ctx.guided&&ctx.stage==='department'&&data&&ctx.reason?.includes(data)&&['qobs','tlink','qinspect','qjob','qstep'].includes(k)&&<small>取自申请原文，请核对后使用</small>}
           {ctx.guided&&k==='lprice'&&ctx.singleCharge&&v.lnormal&&<small>由正常成本及申请损失计算，请核对账单后提交</small>}
           {ctx.guided&&k==='pitem'&&ctx.itemUnit===data&&<small>带自唯一的订单物料与单位，请核对批次</small>}
           {err&&<div className="mat-err" role="alert">{err}</div>}

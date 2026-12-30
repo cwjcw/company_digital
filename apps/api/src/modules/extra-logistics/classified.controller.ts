@@ -15,6 +15,8 @@ export class ClassifiedController{
   @Post('history/:id/dispatch') dispatch(@Param('id') id:string,@Body() body:{version:number},@Req() req:Session){
     return this.commands.dispatchHistory(id,body.version,expenseActor(req));
   }
+  @Get('sample-review') @Header('Cache-Control','private, no-store')
+  sampleReview(@Req() req:Session){return this.query.sampleReview(expenseActor(req));}
   @Get('duty-files') @Header('Cache-Control','private, no-store')
   dutyFiles(@Req() req:Session){return this.query.dutyFiles(expenseActor(req));}
   @Get('test-mode') testMode(@Req() req:Session){return this.commands.testMode(expenseActor(req));}

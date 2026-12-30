@@ -1,9 +1,10 @@
-import {Inject,Optional} from '@nestjs/common';
+import {PreviewRelay} from './preview-relay';
+import {firstAdvice,isDesignReview,maskedInput} from './expense-first-review';
 import {OBJECT_STORAGE,type ObjectStorage} from '../../storage/object-storage';
 import {applicableDuties,dutyCatalog,dutyReport} from './expense-duties';
 import {expenseAmounts,intakeValue} from '@kdos/contracts';
-import {historicalDivision,routeProblem} from './expense-suggestion';
-import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import {historicalDivision,routeProblem,ruleSql} from './expense-suggestion';
+import { Inject, Optional, BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import type { EntityManager as Manager } from 'typeorm';
 import { expenseDay,evidenceVersion,localDutySummary,validateMaterials,expenseCenters,expenseChildNumber,expenseLevel,fixed,scaled,splitMoney,sumMoney,virtualExpense,sopChoices,requiresGeneralManager } from '@kdos/contracts';
 import { AbnormalExpenseBasicsApplication } from './abnormal-expense-basics.application';
@@ -21,7 +22,7 @@ import { allocatePersonnel,appealAlreadyFiled,canAppeal,checked,departmentAmount
 import {receiptFor} from './history-ai';
 import {scopeHistory} from './history-run.application';
 import {sameApprover} from './approval-merge';
-import {qualityDestination, qualityDirector, qualityReviewRequired} from './classified.quality';
+import {researchDestination,qualityDestination, qualityDirector, qualityReviewRequired} from './classified.quality';
 
 const day=(at:Date=new Date())=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(at);
 // Single operator, one pre-authorized idempotency receipt, isolated from the shared batch clock.
@@ -51,7 +52,7 @@ export async function assignmentTarget(m:Manager,tenant:string,task:Row,lock=fal
   const pendingDirector=task.payload.qualityReview?.pending;
   const functional=task.kind==='DEPARTMENT'&&!!(route||task.payload.functional);
   const destination=route&&!pendingDirector?await qualityDestination(m,tenant,route.receivingId):null;
-  const unit=destination?destination.unitId:task.kind==='DEPARTMENT'?binding?.department_id:task.kind==='PERSONAL'?task.unit_id:null;
+  const unit=task.payload.research?await researchDestination(m,tenant):destination?destination.unitId:task.kind==='DEPARTMENT'?binding?.department_id:task.kind==='PERSONAL'?task.unit_id:null;
   const [department]=unit?await m.query('SELECT name FROM organization_units WHERE id=$1 AND enabled',[unit]):[];
   const approver=pendingDirector?await qualityDirector(m,tenant)
     :functional?await resolveFunctionalLeader(m,tenant,unit)
@@ -74,7 +75,8 @@ const label:Record<string,string>={DEPARTMENT:'部门责任判定',PERSONAL:'个
 @Injectable()
 export class ClassifiedApplication {
   constructor(readonly basics:AbnormalExpenseBasicsApplication,readonly app:ExtraLogisticsApplication,
-    readonly sales:ExtraLogisticsSalesQuery,readonly notices:NotificationService,@Optional() @Inject(OBJECT_STORAGE) private readonly dutyStore?:ObjectStorage){}
+    readonly sales:ExtraLogisticsSalesQuery,readonly notices:NotificationService,@Optional() @Inject(OBJECT_STORAGE) private readonly dutyStore?:ObjectStorage,
+    @Optional() @Inject(PreviewRelay) private readonly relay?:PreviewRelay){}
   catalog(tenant:string){return dutyCatalog(this.dutyStore,tenant);}
   async testMode(actor:Actor){
     if(!actor.abnormalExpenseTestMode||!actor.userId)throw new ForbiddenException('当前账号未启用异常费用测试模式');
@@ -175,10 +177,11 @@ export class ClassifiedApplication {
     if(rows.length!==ids.length)throw new ForbiddenException('附件用途或归属不符');
     return rows;
   }
-  submit(body:Row,key:unknown,actor:Actor,revision?:{id:string;version:number}){
+  async submit(request:Row,key:unknown,actor:Actor,revision?:{id:string;version:number}){
+    const body:Row=JSON.parse(JSON.stringify(request));
     logisticsAssert(actor,'create');
     if(revision&&!Number.isSafeInteger(revision.version))throw new BadRequestException('缺少原申请版本');
-    only(body,['departmentId','receivingId','occurrenceId','discoveredOn','loss','estimatedLoss','amountVerified','intake','quantity','reason','customer_code','order_number','item_codes','sales_delivery_id','shop_name','product_files','evidence_files','categories','materials','testAcceptance','historyId','historyVersion','historyCopy']);
+    only(body,['departmentId','receivingId','occurrenceId','discoveredOn','loss','estimatedLoss','manualReview','intake','quantity','reason','customer_code','order_number','item_codes','sales_delivery_id','shop_name','product_files','evidence_files','categories','materials','testAcceptance','historyId','historyVersion','historyCopy']);
     logisticsWriteFields(actor,{initiator_department_id:body.departmentId,receiving_department_id:body.receivingId,actual_amount:body.loss,...(body.intake?{estimated_amount:body.estimatedLoss}:{}),
       description:body.reason,customer_code:body.customer_code,order_number:body.order_number,item_codes:body.item_codes,quantity:body.quantity,subcategory_id:body.categories,
       ...Object.fromEntries(['sales_delivery_id','shop_name','product_files','evidence_files'].filter(k=>body[k]!=null).map(k=>[k,body[k]]))},true);
@@ -201,9 +204,12 @@ export class ClassifiedApplication {
         if(!testBatch||revision||body.testAcceptance!==undefined||!Number.isSafeInteger(body.historyVersion))throw new ForbiddenException('仅限历史批次');
         const params=await scopeHistory(m,actor);
         [historical]=await m.query(`SELECT * FROM expense_history_run WHERE tenant_id=$1 AND owner_id=$2 AND batch=$3 AND id=$4
-          AND version=$5 AND (($6::boolean AND source ? 'aiFlow' AND stage IN ('申请阶段','部门判定','个人判定'))
+          AND version=$5 AND (($6::boolean AND (source ? 'aiFlow' OR source ? 'sampleReview') AND stage IN ('申请阶段','部门判定','个人判定'))
           OR (NOT $6::boolean AND root_id IS NULL AND NOT (source ? 'aiFlow') AND stage IN ('预判待补证','申请待补充','申请阶段'))) FOR UPDATE`,[...params,expenseUuid(body.historyId),body.historyVersion,copy]);
         if(!historical?.preview)throw new ConflictException('记录已更新或尚未预判');
+        if(historical.source.sampleReview&&(!copy||historical.source.sampleReview.id!==historical.id||
+          historical.source.sampleReview.batch!==testBatch.id||historical.root_id||body.reason!==historical.source.application.fact))
+          throw new ConflictException('仅允许按核对的原始资料创建一次测试申请');
         if(copy){
           const f=historical.source.application;
           if(process.env.KDOS_ABNORMAL_MATERIALS_ENABLED!=='true'||!body.reason?.startsWith(f.fact??'')||
@@ -220,8 +226,6 @@ export class ClassifiedApplication {
       if(!testBatch&&!user.department_paths.some((path:string[])=>JSON.stringify(path)===JSON.stringify(unit(body.departmentId).path)))throw new ForbiddenException('请选择本人所属部门');
       const receiving=unit(body.receivingId),occurrence=unit(body.occurrenceId);
       const intake=body.intake!==undefined?checked(()=>intakeValue(body.intake)):undefined;
-      if(body.amountVerified!==undefined&&(!intake||typeof body.amountVerified!=='boolean'||(historical&&body.amountVerified)))
-        throw new BadRequestException('实际金额核实标记无效');
       if(!intake&&body.estimatedLoss!==undefined)throw new BadRequestException('请填写异常环节和偏差');
       if(intake&&body.materials!==undefined)throw new BadRequestException('新版申请无需提交旧版费用凭证字段');
       const amountsInput=intake?checked(()=>expenseAmounts(body.estimatedLoss,body.loss)):undefined;
@@ -252,17 +256,39 @@ export class ClassifiedApplication {
         }
       }
       const delivery=body.sales_delivery_id?await this.sales.currentIn(m,body.sales_delivery_id,body,actor):null;
-      if(!Array.isArray(body.categories)||body.categories.length<1||body.categories.length>4)throw new BadRequestException('请选择1至4个分类');
-      const parts=body.categories.map((c:Row)=>{only(c,['id','ratio']);return {id:expenseUuid(c.id),ratio:c.ratio??(body.categories.length===1?'100':null)};});
+      if(revision){
+        const [record]=await m.query("SELECT test_batch_id,application->>'acceptanceAt' AS station FROM classified_expenses WHERE tenant_id=$1 AND id=$2 AND initiator_id=$3 AND status='RETURNED' AND version=$4",[tenant,expenseUuid(revision.id),actor.userId,revision.version]);
+        if(!record||record.station||record.test_batch_id&&!actor.abnormalExpenseTestMode)throw new ConflictException('请核对原申请及退回版本');
+      }
+      if(!expenseDay(expenseDate(body.discoveredOn),day()))throw new BadRequestException('请核对发现日期，不能使用占位日期或未来日期');
+      if(!Array.isArray(body.categories)||body.categories.length>4||(!intake&&!body.categories.length))
+        throw new BadRequestException('请核对分类');
+      const input=maskedInput({reason:expenseText(body.reason,'异常发生原因',4000,true),initiator:user.display_name,
+        customer_code:customer,order_number:order,item_codes:items,shop_name:body.shop_name,documentNo:delivery?.documentNo,
+        quantity,loss,estimatedLoss:amountsInput?.estimatedLoss,intake,discoveredOn:body.discoveredOn,shipping_on:delivery?.shippingOn,categories:[]});
+      const captured=this.relay?.reviews.get(actor,body,input);
+      if(!captured)throw new ConflictException('请先点击“AI 判定”。资料已变更或结果过期时请重新判定，尚未派单');
+      const rules=await m.query(ruleSql+' FOR SHARE',[tenant]);
+      const advice=firstAdvice(input,captured.row,rules,loss);
+      if(!advice)throw new ConflictException('AI 预判未通过事实校验，未派单，请重试');
+      const automatic=intake&&Array.isArray(body.categories)&&!body.categories.length;
+      let selection=body.categories;
+      if(automatic){
+        if(!advice.categories.length)throw new BadRequestException('AI 无法确定分类，请选择核查类别或补充异常经过');
+        const [category]=await m.query("SELECT id FROM abnormal_expense_categories WHERE tenant_id=$1 AND major_category_code='EXTRA_LOGISTICS' AND sub_category=$2 AND is_enabled AND deleted_at IS NULL FOR SHARE",[tenant,advice.categories[0]!.name]);
+        if(!category)throw new ConflictException('建议分类未启用，请核对');
+        selection=[{id:category.id,ratio:'100'}];
+      }
+      if(!Array.isArray(selection)||selection.length<1||selection.length>4)throw new BadRequestException('请选择1至4个分类');
+      const parts=selection.map((c:Row)=>{only(c,['id','ratio']);return {id:expenseUuid(c.id),ratio:c.ratio??(selection.length===1?'100':null)};});
       const amounts=checked(()=>splitMoney(loss,parts,2,true));
       const categories:Row[]=await m.query("SELECT id,sub_category,version FROM abnormal_expense_categories WHERE tenant_id=$1 AND id=ANY($2::uuid[]) AND is_enabled AND deleted_at IS NULL AND major_category_code='EXTRA_LOGISTICS' ORDER BY id FOR SHARE",[tenant,parts.map((c:Row)=>c.id)]);
       if(categories.length!==parts.length||categories.some(c=>!Object.hasOwn(expenseCenters,c.sub_category)))throw new BadRequestException('异常分类无效');
       const application:Row={initiator:user.display_name,initiatedOn:date,departmentId:body.departmentId,department:unit(body.departmentId).pathLabel,
         receivingId:receiving.id,receiving:receiving.pathLabel,occurrenceId:occurrence.id,occurrence:occurrence.pathLabel,discoveredOn:expenseDate(body.discoveredOn),
-        loss,...(intake?{intake,amountVerified:body.amountVerified===true,estimatedLoss:amountsInput!.estimatedLoss}:{}),severity,quantity,reason:expenseText(body.reason,'异常发生原因',4000,true),customer_code:customer,order_number:order,item_codes:items,
+        loss,...(intake?{intake,estimatedLoss:amountsInput!.estimatedLoss}:{}),severity,quantity,reason:expenseText(body.reason,'异常发生原因',4000,true),customer_code:customer,order_number:order,item_codes:items,
         shop_name:expenseText(body.shop_name,'店铺名称',200),sales_delivery_id:delivery?.id,documentNo:delivery?.documentNo,shipping_on:delivery?.shippingOn??null,
         categories:categories.map(c=>({...c,ratio:parts.find((p:Row)=>p.id===c.id)!.ratio,amount:amounts[c.id]}))};
-      if(!expenseDay(application.discoveredOn,day()))throw new BadRequestException('请核对发现日期，不能使用占位日期或未来日期');
       if(body.testAcceptance===true||historical){
         application.acceptanceAt=new Date(testBatch!.test_clock_at).toISOString();
         application.silentRun=true;
@@ -278,6 +304,11 @@ export class ClassifiedApplication {
           if(delivery&&delivery.documentNo!==f.delivery)throw new BadRequestException('请核对历史销货单号，不得关联其他单据');
         }
       }
+      const sameCategory=categories.length===1&&advice.categories[0]?.name===categories[0].sub_category;
+      const research=isDesignReview(advice,input.fact,intake?.stage);
+      if(research&&!categories.some(c=>c.sub_category==='品质原因'))throw new ConflictException('设计源头异常请核对品质原因分类，未派单');
+      application.aiPreview={...advice,at:captured.at,rule:sameCategory?advice.rule:undefined,
+        categorySource:automatic?'AUTO':'CONFIRMED',research};
       let useMaterials=!revision&&process.env.KDOS_ABNORMAL_MATERIALS_ENABLED==='true';
       let root!:Row;
       if(revision){
@@ -303,7 +334,7 @@ export class ClassifiedApplication {
         [root]=await m.query(`INSERT INTO classified_expenses(tenant_id,initiator_id,loss,document_no,application,created_by,updated_by,test_batch_id)
         VALUES($1,$2::uuid,$3,$4,$5::jsonb,$2::uuid,$2::text,$6::uuid) RETURNING *`,[tenant,actor.userId,loss,number,JSON.stringify(application),testBatch?.id??null]);
       }
-      if(historical&&!copy){
+      if(historical&&(!copy||historical.source.sampleReview)){
         await m.query("UPDATE expense_history_run SET root_id=$1,stage='已转申请',updated_at=now(),version=version+1 WHERE id=$2 AND tenant_id=$3",
           [root.id,historical.id,tenant]);
       }
@@ -312,7 +343,7 @@ export class ClassifiedApplication {
       application.evidence_files=await this.files(m,body.evidence_files??[],'EVIDENCE',actor,root.id);
       if(useMaterials){
         if(!revision)application.evidenceVersion=evidenceVersion;
-        const materials:ReturnType<typeof validateMaterials>=intake?{version:1,groups:[],extra:[],values:{basis:application.amountVerified?'实际':'预估'}}:
+        const materials:ReturnType<typeof validateMaterials>=intake?{version:1,groups:[],extra:[],values:{basis:!historical&&loss!==application.estimatedLoss?'实际':'预估'}}:
           checked(()=>validateMaterials({stage:'application',amount:loss,categories:categories.map(c=>c.sub_category),hasFile:application.evidence_files.length>0},body.materials));
         if(revision){
           const [previous]=await m.query('SELECT application FROM classified_expenses WHERE tenant_id=$1 AND id=$2',[tenant,root.id]);
@@ -323,14 +354,15 @@ export class ClassifiedApplication {
       }else if(body.materials!==undefined)throw new BadRequestException('该版本未启用补充材料');
       await m.query('UPDATE classified_expenses SET application=$3::jsonb WHERE tenant_id=$1 AND id=$2',[tenant,root.id,JSON.stringify(application)]);
       for(const [i,c] of application.categories.entries()){
-        const role=expenseCenters[c.sub_category]!;
+        const rd=research&&c.sub_category==='品质原因';
+        const role=rd?'RD_CENTER':expenseCenters[c.sub_category]!;
         const binding=await configured(m,tenant,role);
         const route=role==='QUALITY_CENTER' && process.env.KDOS_QUALITY_DIVISION_ROUTING==='true'
           ?await qualityDestination(m,tenant,receiving.id):null;
-        const unitId=route?.division?route.unitId:binding?.department_id;
+        const unitId=rd?await researchDestination(m,tenant):route?.division?route.unitId:binding?.department_id;
         const approver=await resolveFunctionalLeader(m,tenant,unitId);
         await this.issue(m,actor,root,{kind:'DEPARTMENT',number:expenseChildNumber(number,i+1),unitId,assignee:approver?.id,
-          categoryId:c.id,amount:c.amount,ratio:c.ratio,payload:{category:c.sub_category,role,approver,functional:true,
+          categoryId:c.id,amount:c.amount,ratio:c.ratio,payload:{category:c.sub_category,role,approver,functional:true,...(rd?{research:true}:{}),
             ...(route?.division?{qualityRoute:{...route,requiresDirector:qualityReviewRequired(c.amount)}}:{})}});
       }
       await this.basics.auditIn(m,actor,resource,root.id,'classified.submitted',null,application);
@@ -419,7 +451,8 @@ export class ClassifiedApplication {
       }
       const division=historicalDivision(f.receiving);
       const receivingId=division?(await configured(m,tenant,'RECEIVING_DIVISION_'+division))?.department_id:null;
-      if(categories.some(c=>c.sub_category==='品质原因')&&!receivingId)throw new ConflictException('接单事业部未配置');
+      const research=isDesignReview(h.preview,f.fact);
+      if(!research&&categories.some(c=>c.sub_category==='品质原因')&&!receivingId)throw new ConflictException('接单事业部未配置');
       const application={historySample:true,historyNo:f.no,silentRun:true,aiPreview:h.preview,
         initiator:f.initiator,initiatedOn:f.day,department:f.dept,receiving:f.receiving,receivingId,
         customer_code:f.client,order_number:f.order,item_codes:f.item?[f.item]:[],quantity:f.count,reason:f.fact,
@@ -433,12 +466,13 @@ export class ClassifiedApplication {
       const [root]=await m.query(`INSERT INTO classified_expenses(tenant_id,initiator_id,loss,document_no,application,created_by,updated_by,test_batch_id)
         VALUES($1,$2::uuid,$3,$4,$5::jsonb,$2::uuid,$2::text,$6::uuid) RETURNING *`,[tenant,actor.userId,loss,number,JSON.stringify(application),batch.id]);
       for(const [i,c] of categories.entries()){
-        const role=expenseCenters[c.sub_category]!;
+        const rd=research&&c.sub_category==='品质原因';
+        const role=rd?'RD_CENTER':expenseCenters[c.sub_category]!;
         const route=role==='QUALITY_CENTER'?await qualityDestination(m,tenant,receivingId):null;
-        const unitId=route?route.unitId:(await configured(m,tenant,role))?.department_id;
+        const unitId=rd?await researchDestination(m,tenant):route?route.unitId:(await configured(m,tenant,role))?.department_id;
         const approver=unitId?await resolveFunctionalLeader(m,tenant,unitId):null;
         await this.issue(m,actor,root,{kind:'DEPARTMENT',number:expenseChildNumber(number,i+1),unitId,assignee:approver?.id,
-          categoryId:c.id,amount:c.amount,ratio:c.ratio,payload:{category:c.sub_category,role,approver,functional:true,
+          categoryId:c.id,amount:c.amount,ratio:c.ratio,payload:{category:c.sub_category,role,approver,functional:true,...(rd?{research:true}:{}),
           ...(route?{qualityRoute:{...route,requiresDirector:qualityReviewRequired(c.amount)}}:{})}});
       }
       await m.query("UPDATE expense_history_run SET root_id=$1,stage='部门判定',updated_at=now(),version=version+1 WHERE id=$2 AND tenant_id=$3",[root.id,h.id,tenant]);

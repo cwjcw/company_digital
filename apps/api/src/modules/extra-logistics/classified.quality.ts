@@ -36,3 +36,14 @@ export async function qualityDirector(m: EntityManager, tenant: string) {
   const target = await resolveFunctionalLeader(m, tenant, role?.department_id);
   return target;
 }
+
+export async function researchDestination(m:EntityManager,tenant:string){
+  // The operating company is derived from its quality-center binding, never from user text.
+  const rows=await m.query(`SELECT rd.id FROM organization_units rd
+    JOIN organization_units q ON q.parent_id=rd.parent_id AND q.enabled
+    JOIN abnormal_workflow_roles b ON b.department_id=q.id AND b.tenant_id=$1
+      AND b.role_code='QUALITY_CENTER' AND b.is_enabled AND b.deleted_at IS NULL
+    WHERE rd.level=2 AND rd.enabled AND rd.name='研发中心'
+    FOR SHARE OF rd,q,b`,[tenant]);
+  return rows.length===1?rows[0].id as string:null;
+}

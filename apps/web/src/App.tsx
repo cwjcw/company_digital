@@ -1,3 +1,4 @@
+import { SampleReview } from './modules/abnormal-expense/SampleReview';
 import { ClassifiedPage } from './modules/abnormal-expense/ClassifiedPage';
 import { isAbnormalExpenseLoginTarget } from './modules/abnormal-expense/abnormal-expense-links';
 import { abnormalExpenseNavigation } from './modules/abnormal-expense/abnormal-expense-navigation';
@@ -201,6 +202,7 @@ function Shell({ logout }: { logout: () => void }) {
   const canReadRdDuplicates = hasSessionResourcePermission(user, "rd-material-duplicates", "read");
   const canReadPlm = hasSessionResourcePermission(user, "rd-plm-project-progress", "read");
   const canReadRdOrderBom = hasSessionResourcePermission(user, "rd-order-bom-report", "read");
+  if (location.pathname === "/abnormal-expense/sample-review") return <SampleReview key={user.sub}/>;
   if (location.pathname === "/") return <ModulePortal user={user} onOpen={(module) => {
     if (module.id !== "system" || isSystemAdmin) navigate(module.path);
     else navigate(canReadOrganization ? "/organization" : "/administrators");

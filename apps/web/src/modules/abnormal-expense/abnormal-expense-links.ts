@@ -11,6 +11,7 @@ export function isAbnormalExpenseLoginTarget(pathname:string,search=''){
   const match=current.exec(pathname),params=new URLSearchParams(search);
   if(match){const entries=[...params.entries()];return entries.length===0||!match[1]&&entries.length===1&&entries[0]![0]==='case'&&idPattern.test(entries[0]![1])||Boolean(match[1])&&entries.length===1&&['task','copy'].includes(entries[0]![0])&&idPattern.test(entries[0]![1]);}
   if(params.size)return false;
+  if(pathname==='/abnormal-expense/sample-review')return true;
   if(old.test(pathname))return true;
   const basic=new RegExp(`^/abnormal-expense/basics/([a-z-]+)(?:/${uuid})?/?$`,'i').exec(pathname);
   return Boolean(basic&&basicKinds.has(basic[1]!));

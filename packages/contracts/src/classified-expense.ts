@@ -42,6 +42,15 @@ export function expenseChildNumber(parent:string,index:number){
   return parent+String(index).padStart(2,'0');
 }
 export function mappedUnit(role:string,receivingId:string,units:{id:string;parent_id:string|null;name:string}[],bindings:Record<string,string>){
+  if(role==='DESIGN'&&bindings.RD_CENTER&&units.some(u=>u.id===bindings.RD_CENTER))return bindings.RD_CENTER;
+  if(role==='QUALITY'&&bindings.QUALITY_CENTER){
+    const index=[1,2,3,4].find(i=>bindings['RECEIVING_DIVISION_'+i]===receivingId);
+    if(index){
+      const name='一二三四'[index-1]+'部品管';
+      const direct=units.filter(u=>u.parent_id===bindings.QUALITY_CENTER&&(u.name===name||u.name===name+'部'));
+      return direct.length===1?direct[0]!.id:null;
+    }
+  }
   const department:Record<string,string>={PMC:'生管部',PRODUCTION:'生产部',MATERIALS:'资材部',TECHNOLOGY:'生技部'};
   if(!Object.hasOwn(department,role))return bindings['DEPARTMENT_ROLE_'+role]??null;
   const receiving=units.find(unit=>unit.id===receivingId);

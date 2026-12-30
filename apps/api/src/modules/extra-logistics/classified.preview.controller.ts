@@ -1,6 +1,7 @@
+import {firstAdvice,maskedInput} from './expense-first-review';
 import {logisticsAssert,logisticsWriteFields} from './extra-logistics.policy';
 import {checkAdvice,ruleSql} from './expense-suggestion';
-import {expenseLevel,expenseDay,intakeValue} from '@kdos/contracts';
+import {expenseAmounts,expenseLevel,intakeValue} from '@kdos/contracts';
 import {Body, ConflictException, Controller, ForbiddenException, Header, Param, Post, Req, ServiceUnavailableException, UseGuards} from '@nestjs/common';
 import type {Request} from 'express';
 import {AuthGuard} from '../../auth';
@@ -10,25 +11,6 @@ import {expenseAdmin, type ExpenseActor, type ExpenseRow} from './abnormal-expen
 import {ClassifiedApplication} from './classified.application';
 import {ClassifiedQuery} from './classified.query';
 import {checked,only} from './classified.domain';
-
-function maskedInput(a:ExpenseRow) {
-  let fact = String(a.reason);
-  if(a.intake?.impact)fact+='，'+a.intake.impact;
-  for (const token of [a.initiator,a.shop_name,a.customer_code,a.order_number,a.documentNo,...(a.item_codes??[])]) {
-    if (token) fact = fact.split(String(token)).join('□');
-  }
-  const cleaned = fact.replace(/(?:https?:\/\/|www\.)\S+|\S+@\S+/gi,'□')
-    .replace(/[^，。；,;\n]{0,30}(?:有限公司|公司|专卖店|先生|女士|总监|经理)/g,'□')
-    .split(/[，。；,;\n]/).filter(s=>!/(承担|扣罚|分摊|判责|电话|姓名|地址|判定为)/.test(s))
-    .join('，').replace(/[^一-龥，。、；：（）！？]+/g,'□');
-  const factText = cleaned.replace(/□+/g,'□');
-  const kind = a.categories.map((item:ExpenseRow)=>item.sub_category).join('、');
-  const fee = String(a.materials?.values?.fee??'').replace(/[^一-龥]/g,'').slice(0,24);
-  const context=a.intake?{stage:a.intake.stage,event:a.intake.event,quantity:Number.isSafeInteger(a.quantity)?a.quantity:undefined,
-    discovered:expenseDay(a.discoveredOn),shipped:expenseDay(a.shipping_on),itemCount:a.item_codes?.length,
-    loss:a.loss,estimated:a.estimatedLoss}:undefined;
-  return {x:1,kind,fee,...(context?{context}:{}),fact:factText.replace(/[^一-龥]/g,'').length>=4?factText:'描述不足'};
-}
 
 @Controller('abnormal-expense/classified')
 @UseGuards(AuthGuard)
@@ -52,12 +34,12 @@ export class ClassifiedPreviewController {
   async suggest(@Body() body:ExpenseRow,@Req() req:Request & {user:any;requestId:string}){
     const actor=expenseActor(req);
     logisticsAssert(actor,'create');
-    only(body,['reason','loss','fee','shop_name','customer_code','order_number','item_codes','intake','quantity','discoveredOn','shipping_on','estimatedLoss']);
+    only(body,['reason','loss','fee','shop_name','customer_code','order_number','item_codes','sales_delivery_id','intake','quantity','discoveredOn','shipping_on','estimatedLoss']);
     logisticsWriteFields(actor,{description:body.reason,actual_amount:body.loss,subcategory_id:[]},true);
     checked(()=>expenseLevel(body.loss));
     if(body.intake){
       body.intake=checked(()=>intakeValue(body.intake));
-      checked(()=>expenseLevel(body.estimatedLoss));
+      Object.assign(body,checked(()=>expenseAmounts(body.estimatedLoss,body.loss)));
     }
     if(typeof body.reason!=='string'||body.reason.trim().length<4||body.reason.length>4000||
        !Array.isArray(body.item_codes)||body.item_codes.length>200||body.item_codes.some((v:unknown)=>typeof v!=='string'))
@@ -66,17 +48,69 @@ export class ClassifiedPreviewController {
     if(this.pending.has(key))throw new ConflictException('正在生成建议');
     this.pending.add(key);
     try{
-      const input=maskedInput({...body,initiator:req.user.display_name??req.user.displayName,categories:[],materials:{values:{fee:''}}});
+      // Resolve the same source fields as submission, releasing the transaction before inference.
+      const input=await this.app.basics.transaction(actor,async m=>{
+        const [user]=await m.query('SELECT display_name FROM users WHERE id=$1 AND tenant_id=$2',[actor.userId,actor.tenantId]);
+        if(!user)throw new ForbiddenException('当前申请人不可用');
+        const delivery=body.sales_delivery_id?await this.app.sales.currentIn(m,body.sales_delivery_id,body,actor,true,false):null;
+        return maskedInput({...body,quantity:body.quantity??0,reason:body.reason.trim(),initiator:user.display_name,
+          documentNo:delivery?.documentNo,shipping_on:delivery?.shippingOn,categories:[],materials:{values:{fee:''}}});
+      });
       if(input.fact==='描述不足')throw new ConflictException('请补充异常发生经过');
-      const call=await this.ai.complete(actor.tenantId,[input],false,true);
+      const call=await this.ai.complete(actor.tenantId,[input],false,true,true);
       const rows=(call.content as {r?:unknown[]})?.r;
       const rules=await this.app.basics.transaction(actor,m=>m.query(ruleSql,[actor.tenantId]));
-      const result=Array.isArray(rows)&&rows.length===1&&checkAdvice(input,rows[0],rules,body.loss);
+      const result=Array.isArray(rows)&&rows.length===1&&firstAdvice(input,rows[0],rules,body.loss);
       if(!result||call.modelId!=='deepseek-flash')throw new ServiceUnavailableException('分类建议未通过校验，请重试');
-      if(body.intake)return {...result,rule:undefined,posts:undefined};
-      return result;
+      const manualReview=this.ai.reviews.save(actor,body,input,rows[0],call.finishedAt);
+      return {...result,manualReview,rule:undefined,posts:undefined,policyEvidence:undefined,basis:undefined};
     }finally{this.pending.delete(key);}
   }
+  @Post(':id/department-advice')
+  @Header('Cache-Control','private, no-store')
+  async department(@Param('id') id:string,@Body() body:ExpenseRow,@Req() req:Request & {user:any;requestId:string}){
+    const actor=expenseActor(req);
+    only(body,['taskId','revision','version','facts']);
+    const load=async()=>{
+      const doc=await this.allowed(id,body.revision,actor);
+      const task=doc.tasks.find((t:ExpenseRow)=>t.id===body.taskId&&t.kind==='DEPARTMENT'&&t.action==='DEPARTMENT'&&
+        t.version===body.version&&t.status==='PENDING'&&!t.payload.qualityReview?.pending);
+      if(!doc.canPreview||!task)throw new ForbiddenException('当前任务不可判定，请刷新后核对经办人及版本');
+      return {doc,task};
+    };
+    const {doc,task}=await load();
+    const facts=body.facts??{};
+    if(typeof facts!=='object'||Array.isArray(facts))throw new ConflictException('补充材料格式无效');
+    const labels:Record<string,string>={qstep:'工序批次',qobs:'缺陷记录',qinspect:'检验记录',qjob:'返工记录',qrework:'返工情况',
+      tlink:'交接与增费',reviewBasis:'核实事实',supplier:'涉及外部单位'};
+    only(facts,Object.keys(labels));
+    const additions:string[]=[];
+    for(const [k,label] of Object.entries(labels)){
+      const v=facts[k];
+      if(v==null||v==='')continue;
+      if(typeof v!=='string'||v.length>2000||k==='supplier'&&v!=='是')throw new ConflictException('请核对补充材料');
+      if(v.trim()&&(k==='supplier'||!doc.application.reason.includes(v.trim())))additions.push(label+'：'+(k==='supplier'?'供应商':v.trim()));
+    }
+    const input=maskedInput({...doc.application,reason:[doc.application.reason,...additions].join('，'),
+      categories:[{sub_category:task.payload.category}],loss:task.amount});
+    if(input.fact==='描述不足'||input.fact.length>4096)throw new ConflictException('请简要补充实际经过、检验或交接记录后再判定');
+    const key=[actor.tenantId,actor.userId,task.id,'department'].join('/');
+    if(this.pending.has(key))throw new ConflictException('本任务正在判定');
+    this.pending.add(key);
+    try{
+      const call=await this.ai.complete(actor.tenantId,[input],false,true,true);
+      const rows=(call.content as {r?:unknown[]})?.r;
+      await load();
+      const rules=await this.app.basics.transaction(actor,m=>m.query(ruleSql,[actor.tenantId]));
+      const result=Array.isArray(rows)&&rows.length===1&&firstAdvice(input,rows[0],rules,task.amount);
+      if(!result||call.modelId!=='deepseek-flash')throw new ServiceUnavailableException('本次未通过原文校验，请核对事实后再判定');
+      const same=doc.application.categories.length===1&&result.categories[0]?.name===task.payload.category;
+      const safe=same&&!facts.supplier;
+      return {...result,stage:'DEPARTMENT',rule:safe?result.rule:undefined,
+        materials:facts.supplier?['已填写供应商，请核对合同、维修承接与追偿依据，暂不采用内部比例']:same?result.materials:['请先核对本分类的独立费用及发生经过',...result.materials]};
+    }finally{this.pending.delete(key);}
+  }
+
   @Post(':id/preview')
   @Header('Cache-Control','private, no-store')
   async preview(@Param('id') id:string,@Body() body:{revision:number},
