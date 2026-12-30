@@ -1,3 +1,7 @@
+import {Inject,Optional} from '@nestjs/common';
+import {OBJECT_STORAGE,type ObjectStorage} from '../../storage/object-storage';
+import {applicableDuties,dutyCatalog,dutyReport} from './expense-duties';
+import {expenseAmounts,intakeValue} from '@kdos/contracts';
 import {historicalDivision,routeProblem} from './expense-suggestion';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import type { EntityManager as Manager } from 'typeorm';
@@ -70,7 +74,8 @@ const label:Record<string,string>={DEPARTMENT:'部门责任判定',PERSONAL:'个
 @Injectable()
 export class ClassifiedApplication {
   constructor(readonly basics:AbnormalExpenseBasicsApplication,readonly app:ExtraLogisticsApplication,
-    readonly sales:ExtraLogisticsSalesQuery,readonly notices:NotificationService){}
+    readonly sales:ExtraLogisticsSalesQuery,readonly notices:NotificationService,@Optional() @Inject(OBJECT_STORAGE) private readonly dutyStore?:ObjectStorage){}
+  catalog(tenant:string){return dutyCatalog(this.dutyStore,tenant);}
   async testMode(actor:Actor){
     if(!actor.abnormalExpenseTestMode||!actor.userId)throw new ForbiddenException('当前账号未启用异常费用测试模式');
     return this.basics.transaction(actor,async m=>{
@@ -173,8 +178,8 @@ export class ClassifiedApplication {
   submit(body:Row,key:unknown,actor:Actor,revision?:{id:string;version:number}){
     logisticsAssert(actor,'create');
     if(revision&&!Number.isSafeInteger(revision.version))throw new BadRequestException('缺少原申请版本');
-    only(body,['departmentId','receivingId','occurrenceId','discoveredOn','loss','quantity','reason','customer_code','order_number','item_codes','sales_delivery_id','shop_name','product_files','evidence_files','categories','materials','testAcceptance','historyId','historyVersion','historyCopy']);
-    logisticsWriteFields(actor,{initiator_department_id:body.departmentId,receiving_department_id:body.receivingId,actual_amount:body.loss,
+    only(body,['departmentId','receivingId','occurrenceId','discoveredOn','loss','estimatedLoss','amountVerified','intake','quantity','reason','customer_code','order_number','item_codes','sales_delivery_id','shop_name','product_files','evidence_files','categories','materials','testAcceptance','historyId','historyVersion','historyCopy']);
+    logisticsWriteFields(actor,{initiator_department_id:body.departmentId,receiving_department_id:body.receivingId,actual_amount:body.loss,...(body.intake?{estimated_amount:body.estimatedLoss}:{}),
       description:body.reason,customer_code:body.customer_code,order_number:body.order_number,item_codes:body.item_codes,quantity:body.quantity,subcategory_id:body.categories,
       ...Object.fromEntries(['sales_delivery_id','shop_name','product_files','evidence_files'].filter(k=>body[k]!=null).map(k=>[k,body[k]]))},true);
     return this.basics.transaction(actor,async m=>{
@@ -214,9 +219,13 @@ export class ClassifiedApplication {
       const unit=(id:string)=>{const row=units.find(u=>u.id===expenseUuid(id));if(!row)throw new BadRequestException('部门不存在或已停用');return row;};
       if(!testBatch&&!user.department_paths.some((path:string[])=>JSON.stringify(path)===JSON.stringify(unit(body.departmentId).path)))throw new ForbiddenException('请选择本人所属部门');
       const receiving=unit(body.receivingId),occurrence=unit(body.occurrenceId);
-      if(!(await m.query(`SELECT id FROM abnormal_workflow_roles WHERE tenant_id=$1 AND department_id=$2 AND is_enabled AND deleted_at IS NULL AND role_code IN
-        ('RECEIVING_DIVISION_1','RECEIVING_DIVISION_2','RECEIVING_DIVISION_3','RECEIVING_DIVISION_4','RECEIVING_PURCHASING')`,[tenant,receiving.id])).length)throw new BadRequestException('接单部门不在允许范围');
-      const loss=checked(()=>fixed(scaled(body.loss,2))),severity=checked(()=>expenseLevel(loss)),date=day(testBatch?new Date(testBatch.test_clock_at):new Date());
+      const intake=body.intake!==undefined?checked(()=>intakeValue(body.intake)):undefined;
+      if(body.amountVerified!==undefined&&(!intake||typeof body.amountVerified!=='boolean'||(historical&&body.amountVerified)))
+        throw new BadRequestException('实际金额核实标记无效');
+      if(!intake&&body.estimatedLoss!==undefined)throw new BadRequestException('请填写异常环节和偏差');
+      if(intake&&body.materials!==undefined)throw new BadRequestException('新版申请无需提交旧版费用凭证字段');
+      const amountsInput=intake?checked(()=>expenseAmounts(body.estimatedLoss,body.loss)):undefined;
+      const loss=amountsInput?.loss??checked(()=>fixed(scaled(body.loss,2))),severity=checked(()=>expenseLevel(loss)),date=day(testBatch?new Date(testBatch.test_clock_at):new Date());
       const levels=await m.query(`SELECT id,severity_name FROM incident_severity_levels WHERE tenant_id=$1 AND is_enabled AND deleted_at IS NULL AND
         ($2>amount_min OR ($2=amount_min AND include_min)) AND (amount_max IS NULL OR $2<amount_max OR ($2=amount_max AND include_max))`,[tenant,loss]);
       if(levels.length!==1||levels[0].severity_name+'事故'!==severity)throw new ConflictException('事故级别配置不一致');
@@ -250,7 +259,7 @@ export class ClassifiedApplication {
       if(categories.length!==parts.length||categories.some(c=>!Object.hasOwn(expenseCenters,c.sub_category)))throw new BadRequestException('异常分类无效');
       const application:Row={initiator:user.display_name,initiatedOn:date,departmentId:body.departmentId,department:unit(body.departmentId).pathLabel,
         receivingId:receiving.id,receiving:receiving.pathLabel,occurrenceId:occurrence.id,occurrence:occurrence.pathLabel,discoveredOn:expenseDate(body.discoveredOn),
-        loss,severity,quantity,reason:expenseText(body.reason,'异常发生原因',4000,true),customer_code:customer,order_number:order,item_codes:items,
+        loss,...(intake?{intake,amountVerified:body.amountVerified===true,estimatedLoss:amountsInput!.estimatedLoss}:{}),severity,quantity,reason:expenseText(body.reason,'异常发生原因',4000,true),customer_code:customer,order_number:order,item_codes:items,
         shop_name:expenseText(body.shop_name,'店铺名称',200),sales_delivery_id:delivery?.id,documentNo:delivery?.documentNo,shipping_on:delivery?.shippingOn??null,
         categories:categories.map(c=>({...c,ratio:parts.find((p:Row)=>p.id===c.id)!.ratio,amount:amounts[c.id]}))};
       if(!expenseDay(application.discoveredOn,day()))throw new BadRequestException('请核对发现日期，不能使用占位日期或未来日期');
@@ -259,7 +268,7 @@ export class ClassifiedApplication {
         application.silentRun=true;
       }
       if(historical){
-        if(historical.source.application.price!==loss||body.materials?.values?.basis!=='预估')throw new BadRequestException('历史核查须保留原预估金额');
+        if(historical.source.application.price!==loss||(intake?amountsInput!.estimatedLoss!==loss:body.materials?.values?.basis!=='预估'))throw new BadRequestException('历史核查须保留原预估金额');
         application.historyNo=historical.source_no;
         if(copy){
           application.evidenceSource=historical.id;
@@ -277,6 +286,7 @@ export class ClassifiedApplication {
         if(before?.test_batch_id&&actor.abnormalExpenseTestMode!==true)throw new ForbiddenException('测试单仅限测试操作员修订');
         if(!before)throw new ConflictException('仅原申请人可按最新退回版本重新提交');
         if(station(before))throw new ConflictException('站内验收不可转为普通申请');
+        if(!!before.application.intake!==!!intake)throw new ConflictException('请按原申请表版本修订');
         useMaterials=before.application.materials?.version===1;
         if(before.application.evidenceVersion===evidenceVersion)application.evidenceVersion=evidenceVersion;
         application.initiatedOn=before.application.initiatedOn;
@@ -302,7 +312,8 @@ export class ClassifiedApplication {
       application.evidence_files=await this.files(m,body.evidence_files??[],'EVIDENCE',actor,root.id);
       if(useMaterials){
         if(!revision)application.evidenceVersion=evidenceVersion;
-        const materials=checked(()=>validateMaterials({stage:'application',amount:loss,categories:categories.map(c=>c.sub_category),hasFile:application.evidence_files.length>0},body.materials));
+        const materials:ReturnType<typeof validateMaterials>=intake?{version:1,groups:[],extra:[],values:{basis:application.amountVerified?'实际':'预估'}}:
+          checked(()=>validateMaterials({stage:'application',amount:loss,categories:categories.map(c=>c.sub_category),hasFile:application.evidence_files.length>0},body.materials));
         if(revision){
           const [previous]=await m.query('SELECT application FROM classified_expenses WHERE tenant_id=$1 AND id=$2',[tenant,root.id]);
           const oldLines=previous.application.materials?.values?.mlines??[];
@@ -316,11 +327,11 @@ export class ClassifiedApplication {
         const binding=await configured(m,tenant,role);
         const route=role==='QUALITY_CENTER' && process.env.KDOS_QUALITY_DIVISION_ROUTING==='true'
           ?await qualityDestination(m,tenant,receiving.id):null;
-        const unitId=route?route.unitId:binding?.department_id;
+        const unitId=route?.division?route.unitId:binding?.department_id;
         const approver=await resolveFunctionalLeader(m,tenant,unitId);
         await this.issue(m,actor,root,{kind:'DEPARTMENT',number:expenseChildNumber(number,i+1),unitId,assignee:approver?.id,
           categoryId:c.id,amount:c.amount,ratio:c.ratio,payload:{category:c.sub_category,role,approver,functional:true,
-            ...(route?{qualityRoute:{...route,requiresDirector:qualityReviewRequired(c.amount)}}:{})}});
+            ...(route?.division?{qualityRoute:{...route,requiresDirector:qualityReviewRequired(c.amount)}}:{})}});
       }
       await this.basics.auditIn(m,actor,resource,root.id,'classified.submitted',null,application);
       return {id:root.id,number};
@@ -525,7 +536,7 @@ export class ClassifiedApplication {
         if(!['PENDING','CONFIG','AI_PENDING'].includes(prior.status))throw new ConflictException('岗位判定已开始，须复核新增来源');
         const amount=sumMoney([prior.amount,...rows.map(s=>s.amount)]);
         const [next]=await m.query(`UPDATE classified_tasks SET amount=$4,status=CASE WHEN assignee_id IS NULL THEN 'CONFIG' ELSE 'PENDING' END,
-          payload=(payload-'posts'-'members'-'departmentFact'-'materials'-'automaticFact')||'{"sourcesChanged":true}'::jsonb,
+          payload=(payload-'posts'-'members'-'departmentFact'-'duties'-'materials'-'automaticFact')||'{"sourcesChanged":true}'::jsonb,
           version=version+1,updated_at=now(),updated_by=$5 WHERE tenant_id=$1 AND id=$2 AND version=$3 RETURNING *`,
           [actor.tenantId,prior.id,prior.version,amount,actor.userId]);
         if(!next)throw new ConflictException('任务已更新，请刷新');
@@ -763,7 +774,7 @@ export class ClassifiedApplication {
         if(root.application.historyNo&&!root.application.aiPreview)
           throw new ConflictException('请先运行 AI 预判，待核时可补充事实并审核');
         const historyReview=root.test_batch_id&&root.application.historySample;
-        only(data,['ruleId','sopStatus','sop','sopFiles','supplier','shares',...materialKeys,...(historyReview?['reviewBasis','discoveredOn','occurrenceId']:[])]);
+        only(data,[...(guided?['compact']:[]),'ruleId','sopStatus','sop','sopFiles','supplier','shares',...materialKeys,...(historyReview?['reviewBasis','discoveredOn','occurrenceId']:[])]);
         if(historyReview){
           const basis=expenseText(data.reviewBasis,'审核事实与依据',2000,true);
           const discoveredOn=expenseDate(data.discoveredOn),occurrenceId=expenseUuid(data.occurrenceId);
@@ -776,7 +787,7 @@ export class ClassifiedApplication {
         if(data.sopStatus&&!sopChoices.includes(data.sopStatus))throw new BadRequestException('SOP选项无效');
         const sop=expenseText(data.sop,'制度说明'),supplier=expenseText(data.supplier,'供应商',200),sopFiles=await this.files(m,data.sopFiles??[],'SOP',actor,id);
         if(sopChoices.slice(0,2).includes(data.sopStatus)&&!sop&&!sopFiles.length)throw new BadRequestException('请填写制度说明或上传制度附件');
-        const materials=structured?checked(()=>validateMaterials({stage:'department',guided,category:task.payload.category,
+        const materials=structured?checked(()=>validateMaterials({stage:'department',guided,compact:guided&&(!!root.application.intake||data.compact===true),category:task.payload.category,
           categories:root.application.categories.map((c:Row)=>c.sub_category),fee:root.application.materials.values.fee,
           singleCharge:root.application.materials.values.multi==='否',loss:root.application.loss,
           amount:task.amount,condition:rule.accident_type+' '+rule.conditions,supplier:supplier??undefined},data.materials)):undefined;
@@ -798,7 +809,7 @@ export class ClassifiedApplication {
         }
         await this.finishDepartment(m,actor,root,task,{mapping:data});
       }else if(task.kind==='PERSONAL'&&body.action==='PERSONAL'){
-        only(data,['people','confirmed','departmentFact',...materialKeys]);
+        only(data,['people','confirmed','departmentFact',...(guided?['duties']:[]),...materialKeys]);
         const departmentFact=expenseText(data.departmentFact,'本部门职责与事实',2000);
         if(departmentFact&&departmentFact.length<4)throw new BadRequestException('请具体说明本部门职责和偏差');
         if(!guided&&!departmentFact&&(await m.query("SELECT 1 FROM classified_tasks WHERE tenant_id=$1 AND root_id=$2 AND revision=$3 AND kind='PERSONAL' AND unit_id<>$4 LIMIT 1",[tenant,id,root.revision,task.unit_id])).length)
@@ -807,8 +818,17 @@ export class ClassifiedApplication {
         const posts=positions(root.loss,rules,data.people,data.confirmed===true),ids=posts.flatMap(p=>p.users);
         const members=await m.query('SELECT id,display_name,position FROM users WHERE tenant_id=$1 AND enabled AND id=ANY($2::uuid[]) FOR SHARE',[tenant,ids]);
         if(members.length!==ids.length)throw new BadRequestException('存在已停用或非本租户人员');
+        if(guided&&data.duties!==undefined){
+          if(data.departmentFact!==undefined||data.materials!==undefined)throw new BadRequestException('请勿混用新旧岗位字段');
+          const unit=(await this.app.organizationIn(m)).find(u=>u.enabled&&u.id===task.unit_id);
+          if(!unit)throw new ConflictException('责任部门不可用');
+          const report=dutyReport(data.duties,data.people,applicableDuties(await this.catalog(tenant),unit.path));
+          await this.change(m,actor,task,'AI_PENDING',{posts,members,...report,sourcesChanged:false,automaticFact:false});
+        }else{
+        if(guided&&root.application.intake)throw new BadRequestException('请核实本部门职责与事实');
         const materials=structured?checked(()=>validateMaterials({stage:'personal',guided,asOf:root.application.discoveredOn??root.application.initiatedOn,named:ids.length>0,fact:departmentFact??undefined},data.materials)):undefined;
         await this.change(m,actor,task,'AI_PENDING',{posts,members,departmentFact:departmentFact||(guided&&materials?localDutySummary(materials):null),materials,...(guided?{sourcesChanged:false,automaticFact:!departmentFact}:{})});
+        }
       }else if(task.kind==='APPEAL'&&body.action==='DECIDE'){
         await this.decideAppeal(m,actor,root,task,data);
       }else if(task.kind==='REVIEW'&&body.action==='APPROVE'){

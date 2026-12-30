@@ -91,20 +91,14 @@ export function MaterialSources({root,task}:{root:Row;task:Row}){
   return <>{root.tasks.filter((d:Row)=>ids.has(d.id)).map((d:Row)=><MaterialSummary key={d.id} value={d.payload.materials} title={d.payload.category+' · '+d.number}/>)}</>;
 }
 export function EvidencePanel({support,root,task}:{support?:Row;root:Row;task:Row}){
-  const form=Form.useFormInstance();
-  const dutyKind=Form.useWatch(['materials','values','dutyKind'],form);
-  const people=Form.useWatch('people',form);
-  const named=Object.values(people??{}).flat().some(Boolean);
   if(root.application.evidenceVersion!==2)return null;
   const ids=new Set(root.shares.filter((s:Row)=>s.personal_id===task.id).map((s:Row)=>s.department_id));
   const sources=root.tasks.filter((t:Row)=>ids.has(t.id));
   const production=support?.production;
   const ref=(t:Row)=>[t.number,t.payload.rule?.policy_version,t.payload.rule?.policy_clause,t.payload.sop].filter(Boolean).join(' · ');
-  const cite=(text:string,key='duty')=>{
-    const draft=form.getFieldValue('materials')??{};
-    const v=draft.values??{};
-    if(v[key]?.includes(text))return;
-    form.setFieldValue('materials',{...draft,values:{...v,[key]:[v[key],text].filter(Boolean).join('\n')}});
+  const product=(n:number)=>{
+    const code=root.application.item_codes?.[n-1];
+    return [code||'第'+n+'项',support?.itemNames?.[n]||'品名待核'].join(' · ');
   };
   return <>
     {task.payload.sourcesChanged&&<p role="alert">新增分类已合并，请按最新金额重新确认本部门职责和人员。</p>}
@@ -112,21 +106,14 @@ export function EvidencePanel({support,root,task}:{support?:Row;root:Row;task:Ro
       <p>可先核对岗位。其他分类尚未完成，金额确定后才开始 AI 判定。</p>}
     {sources.map((t:Row)=><div className="mat-auto" key={t.id}>{ref(t)}
       {t.payload.sopFiles?.length>0&&<span> · 已关联 {t.payload.sopFiles.length} 份制度附件</span>}
-      {named&&t.payload.sop&&<Button type="link" onClick={()=>cite(ref(t))}>引用至岗位义务</Button>}
-      {named&&t.payload.sopFiles?.map((f:Row,i:number)=>{
-        const file=t.number+' · 附件 '+(i+1)+' · '+f.name;
-        return <div key={f.id}>{f.name}
-          <Button type="link" onClick={()=>cite(file)}>引用岗位依据</Button>
-          {['有效制度','基本技能'].includes(dutyKind)&&<Button type="link" onClick={()=>cite(file,'trainingRef')}>确认属于告知或培训凭据</Button>}
-          {dutyKind==='临时授权'&&<Button type="link" onClick={()=>cite(file,'delegationRef')}>引用授权记录</Button>}</div>;
-      })}</div>)}
+      {t.payload.sopFiles?.map((f:Row)=><div key={f.id}>{f.name}</div>)}</div>)}
     {support&&<div className="mat-overview">
       <div className="mat-caption">KDOS 核查记录 · 计划与报工不代表实际交接</div>
-      <div className="mat-grid">{support.lines.map((l:Row)=><div key={l.source+l.item+l.key}><small>{l.source} · 第{l.item}项 · {l.key}</small><b>{l.value}</b></div>)}</div>
+      <div className="mat-grid">{support.lines.map((l:Row)=><div key={l.source+l.item+l.key}><small>{l.source} · {product(l.item)} · {l.key}</small><b>{l.value}</b></div>)}</div>
       {support.notes.map((n:string)=><div key={n}>{n}</div>)}
       {production&&<Collapse size="small" items={[{key:'records',label:production.state,children:<>
-        {production.plans?.map((r:Row)=><p key={r.plan}>周计划 {r.plan} · 第{r.item}项 · 客户交期 {r.customerDue??'待核'} · 评审交期 {r.reviewDue??'待核'} · 数量 {r.quantity}</p>)}
-        {production.reports?.map((r:Row,i:number)=><p key={i}>周计划 {r.plan} · 报工 {r.day} · {r.process} · 数量 {r.quantity}</p>)}
+        {production.plans?.map((r:Row)=><p key={r.plan}>周计划 {r.plan} · {product(r.item)} · 客户交期 {r.customerDue??'待核'} · 评审交期 {r.reviewDue??'待核'} · 数量 {r.quantity}</p>)}
+        {production.reports?.map((r:Row,i:number)=><p key={i}>周计划 {r.plan} · {product(production.plans?.find((p:Row)=>p.plan===r.plan)?.item)} · 报工 {r.day} · {r.process} · 数量 {r.quantity}</p>)}
       </>}]}/>}
     </div>}
   </>;
@@ -135,8 +122,8 @@ export function MaterialHeader({root,task}:{root:Row;task:Row}){
   const a=root.application;
   return <div className="mat-overview">
     <div className="mat-caption"><CheckCircleFilled/> 已从关联单据带入 <span>{root.document_no}</span></div>
-    <div className="mat-grid">{[['费用项目',a.materials.values.fee],['销售订单',a.order_number===virtualExpense.orders?virtualLabels.orders:a.order_number],['发现日期',a.discoveredOn],['本次判定金额',task.amount+' 元']].map(([k,x])=>
+    <div className="mat-grid">{[a.intake?['发生环节',a.intake.stage]:['费用项目',a.materials.values.fee],['销售订单',a.order_number===virtualExpense.orders?virtualLabels.orders:a.order_number],['发现日期',a.discoveredOn],['本次判定金额',task.amount+' 元']].map(([k,x])=>
       <div key={k}><small>{k}</small><b>{x}</b></div>)}</div>
-    <div className="mat-reason">{a.reason}</div>
+    <div className="mat-reason">{a.intake&&<strong>{a.intake.event} · </strong>}{a.reason}{a.intake?.impact&&' · '+a.intake.impact}</div>
   </div>;
 }

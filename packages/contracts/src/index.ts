@@ -1390,3 +1390,4 @@ export { retiredAbnormalCostResources,isRetiredAbnormalCostResource } from './ab
 export * from './classified-expense';
 export * from './expense-materials';
 export * from './expense-assist';
+export * from './expense-intake';

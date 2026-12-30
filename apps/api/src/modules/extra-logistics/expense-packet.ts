@@ -56,7 +56,7 @@ export function expensePacket(root:Row,header:{printedBy:string;printedAt:string
   add('异常费用申请表',root.document_no,root.status,[...pairs({
     发起人:a.initiator,发起日期:a.initiatedOn,发起部门:a.department,接单部门:a.receiving,发生部门:a.occurrence,发现日期:a.discoveredOn,
     销售订单:a.order_number===virtualExpense.orders?virtualLabels.orders:a.order_number,销货单:a.documentNo,
-    图号:a.item_codes?.map((v:string)=>v===virtualExpense.items?virtualLabels.items:v).join('、'),损失金额:money(root.loss),
+    图号:a.item_codes?.map((v:string)=>v===virtualExpense.items?virtualLabels.items:v).join('、'),...(a.intake?{预估损失:a.estimatedLoss?money(a.estimatedLoss):'—',实际损失:money(root.loss),异常环节:a.intake.stage,偏差:a.intake.event,影响:a.intake.impact}:{损失金额:money(root.loss)}),
     分类分摊:a.categories?.map((c:Row)=>c.sub_category+' '+c.ratio+'% · '+money(c.amount)).join('；'),
     异常原因:a.reason,附件索引:[...(a.product_files??[]),...(a.evidence_files??[])].map(f=>f.name).join('、')
   }),...material(a.materials)]);

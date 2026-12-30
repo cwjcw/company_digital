@@ -5,7 +5,7 @@ import {hasMasterPlanFieldPermission,hasMasterPlanPermission,type MasterPlanActo
 export const productionEvidenceFields:Record<string,string[]>={
   'sales-orders':['orderDate','customerCode','itemNumber','orderNumber','sourceSystem','sourceDatabase','plannedDeliveryDate','reviewDueDate'],
   'rd-order-bom-report':['orderNumber','itemCode','orderDate','rdExpectedDate'],
-  'mps-order-allocations':['orderDate','orderNumber','customerCode','itemCode','expectedShippingDate','unit'],
+  'mps-order-allocations':['orderDate','orderNumber','customerCode','itemCode','itemName','expectedShippingDate','unit'],
   'mps-weekly-plans':['customerCode','orderNumber','itemCode','latestCustomerDueDate','latestReviewDueDate','plannedQuantity'],
   'mps-process-reports':['weeklyPlanId','orderNumber','itemCode','processCode','productionDate','productionQuantity']
 };

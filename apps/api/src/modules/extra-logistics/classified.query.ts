@@ -1,3 +1,5 @@
+import {applicableDuties} from './expense-duties';
+import {expenseAssert} from './abnormal-expense.policy';
 import {aiReadActor} from './extra-logistics-ai.authorization';
 import {supportIn} from './expense-support.query';
 import {actualDay} from './extra-logistics-sales.query';
@@ -33,6 +35,11 @@ async function testClockIn(manager:import('typeorm').EntityManager,tenant:string
 @Injectable()
 export class ClassifiedQuery {
   constructor(private readonly service:ClassifiedApplication){}
+  async dutyFiles(actor:Actor){
+    expenseAssert(actor,'abnormal-department-responsibility-rules');
+    if(!expenseAdmin(actor))throw new ForbiddenException('仅异常费用管理员可查阅职能目录');
+    return (await this.service.catalog(actor.tenantId)).map(({key,name})=>({id:key,name}));
+  }
   async list(actor:Actor,exporting=false){
     return this.service.basics.transaction(actor,async m=>{
       const params:unknown[]=[actor.tenantId,actor.userId];
@@ -46,7 +53,7 @@ export class ClassifiedQuery {
         scope=`(${scope}) OR ((${rootFilter}) AND EXISTS(SELECT FROM classified_tasks t WHERE t.tenant_id=record.tenant_id AND t.root_id=record.id AND t.revision=record.revision
           AND (t.assignee_id=$2::uuid OR t.payload->>'appellant'=$2::text OR t.payload->'firstOpinion'->>'by'=$2::text OR t.payload->'LIU_LIQIU'->>'actor'=$2::text)))`;
       }
-      const rows:Row[]=await m.query(`SELECT record.id,record.document_no,record.status,record.loss,record.test_batch_id,batch.batch_code,
+      const rows:Row[]=await m.query(`SELECT record.id,record.document_no,record.status,record.loss,record.application->>'estimatedLoss' AS "estimatedLoss",record.test_batch_id,batch.batch_code,
         record.application->>'initiator' initiator,record.application#>>'{aiFlow,conclusion}' AS "aiConclusion",record.application->>'historyNo' AS "historyNo",
         ARRAY(SELECT t.kind FROM classified_tasks t WHERE t.tenant_id=record.tenant_id AND t.root_id=record.id AND t.revision=record.revision
           AND t.status NOT IN ('DONE','SUPERSEDED','REJECTED','RESOLVED','EFFECTIVE')) pending,
@@ -55,7 +62,7 @@ export class ClassifiedQuery {
           AND record.status='ACTIVE' AND t.revision=record.revision AND t.assignee_id=$2::uuid AND t.status IN ('PENDING','MAPPING','FAILED','PROPOSED','MANUAL','REJUDGE','VERIFY_SOURCE')) mine
         FROM classified_expenses record LEFT JOIN abnormal_expense_test_batches batch ON batch.tenant_id=record.tenant_id AND batch.id=record.test_batch_id
         WHERE record.tenant_id=$1 AND (${scope}) ORDER BY record.created_at DESC`,params);
-      for(const r of rows){r.phase=phase(r.status,r.pending);delete r.pending;}
+      for(const r of rows){if(!logisticsField(actor,'estimated_amount'))delete r.estimatedLoss;r.phase=phase(r.status,r.pending);delete r.pending;}
       return actor.abnormalExpenseTestMode===true?rows:rows.map(r=>r.test_batch_id?{...r,mine:[]}:r);
     });
   }
@@ -63,21 +70,28 @@ export class ClassifiedQuery {
     const workbook=new ExcelJS.Workbook(),sheet=workbook.addWorksheet('异常费用申请表');
     const testColumn=actor.abnormalExpenseTestMode===true;
     sheet.addRow(['异常单号','发起日期','发起人','图号','损失金额（元）','事故级别','状态',...(testColumn?['测试批次']:[])]);
-    for(const row of await this.list(actor,true))sheet.addRow([row.document_no,row.day,row.initiator,
+    const rows=await this.list(actor,true);
+    for(const row of rows)sheet.addRow([row.document_no,row.day,row.initiator,
       row.items.map((i:string)=>i===virtualExpense.items?virtualLabels.items:i).join('|'),row.loss,row.severity,({ARCHIVED:'已归档',VOID:'已作废',WITHDRAWN:'已撤销',RETURNED:'待重新提交',ACTIVE:'处理中'} as Row)[row.status],
       ...(testColumn?[row.test_batch_id?(row.batch_code??'测试'):'正式']:[])]);
+    if(rows.some(row=>row.estimatedLoss!=null)){
+      const amounts=workbook.addWorksheet('损失金额口径');
+      amounts.addRow(['异常单号','预估损失（元）','实际损失（元）',...(testColumn?['测试批次']:[])]);
+      for(const r of rows)if(r.estimatedLoss!=null)amounts.addRow([r.document_no,r.estimatedLoss,r.loss,
+        ...(testColumn?[r.test_batch_id?(r.batch_code??'测试'):'正式']:[])]);
+    }
     return workbook.xlsx.writeBuffer();
   }
   detail(id:string,actor:Actor){return classifiedDetail(this.service.basics,id,actor);}
   options(actor:Actor,taskId?:string){
     return this.service.basics.transaction(actor,async m=>{
       const tenant=actor.tenantId;
-      let kind='CREATE',support;
+      let kind='CREATE',support,unitId:string|undefined;
       if(taskId){
         taskAccess(actor);taskAccess(actor,true);
-        const [task]=await m.query("SELECT task.kind,root.application FROM classified_tasks task JOIN classified_expenses root ON root.tenant_id=task.tenant_id AND root.id=task.root_id WHERE task.tenant_id=$1 AND task.id=$2 AND task.status IN ('PENDING','MAPPING') AND (($4::boolean AND root.test_batch_id IS NOT NULL) OR (root.test_batch_id IS NULL AND task.assignee_id=$3::uuid))",[tenant,expenseUuid(taskId),actor.userId,actor.abnormalExpenseTestMode===true]);
+        const [task]=await m.query("SELECT task.kind,task.unit_id,root.application FROM classified_tasks task JOIN classified_expenses root ON root.tenant_id=task.tenant_id AND root.id=task.root_id WHERE task.tenant_id=$1 AND task.id=$2 AND task.status IN ('PENDING','MAPPING') AND (($4::boolean AND root.test_batch_id IS NOT NULL) OR (root.test_batch_id IS NULL AND task.assignee_id=$3::uuid))",[tenant,expenseUuid(taskId),actor.userId,actor.abnormalExpenseTestMode===true]);
         if(!task)throw new ForbiddenException('任务无效');
-        kind=task.kind;
+        kind=task.kind;unitId=task.unit_id;
         if(task.application?.evidenceVersion===2&&['DEPARTMENT','PERSONAL'].includes(kind))support=await supportIn(m,aiReadActor(actor,true),task.application);
       }else if(!logisticsCan(actor,'create'))throw new ForbiddenException('没有申请权限');
       const units=(await this.service.app.organizationIn(m)).filter(u=>u.enabled).map(({id,name,parent_id,pathLabel,level,path})=>({id,name,parent_id,pathLabel,level,path}));
@@ -92,7 +106,9 @@ export class ClassifiedQuery {
       const rules:Row[]=kind==='DEPARTMENT'?await m.query("SELECT id,version,conditions,accident_type,shares,split_mode FROM abnormal_department_responsibility_rules WHERE tenant_id=$1 AND is_enabled AND deleted_at IS NULL ORDER BY rule_code",[tenant]):[];
       const users=kind==='PERSONAL'?await m.query(`SELECT id,display_name,username,employee_no,department_paths FROM users WHERE tenant_id=$1 AND enabled ORDER BY display_name`,[tenant]):[];
       const posts=kind==='PERSONAL'?await m.query("SELECT role_code,general_ratio,serious_ratio,major_ratio,catastrophic_ratio FROM abnormal_personnel_responsibility_rules WHERE tenant_id=$1 AND is_enabled AND deleted_at IS NULL",[tenant]):[];
-      return {support,structuredMaterials:process.env.KDOS_ABNORMAL_MATERIALS_ENABLED==='true',units,own,approvers:Object.fromEntries(approvals.map(a=>[a.id,a.display_name])),initiator:person.display_name,bindings:Object.fromEntries(bindings.map(b=>[b.role_code,b.department_id])),categories,
+      const unit=units.find(u=>u.id===unitId);
+      const duties=kind==='PERSONAL'&&unit?applicableDuties(await this.service.catalog(tenant),unit.path):[];
+      return {duties,support,structuredMaterials:process.env.KDOS_ABNORMAL_MATERIALS_ENABLED==='true',units,own,approvers:Object.fromEntries(approvals.map(a=>[a.id,a.display_name])),initiator:person.display_name,bindings:Object.fromEntries(bindings.map(b=>[b.role_code,b.department_id])),categories,
         rules:rules.map(rule=>({...rule,defaults:references(rule)})),users,posts};
     });
   }
@@ -172,7 +188,7 @@ export async function classifiedDetail(basics:ClassifiedApplication['basics'],id
             }))};
         }
         if(t.kind==='PERSONAL'&&!full&&!owned){
-          delete payload.sopFiles;delete payload.materials;delete payload.supplement;delete payload.departmentFact;
+          delete payload.sopFiles;delete payload.materials;delete payload.supplement;delete payload.departmentFact;delete payload.duties;
           delete payload.proposal;delete payload.proposalReview;delete payload.members;delete payload.posts;delete payload.analysis;delete payload.humanDecision;
         }
         const requiresDepartmentFact=t.kind==='PERSONAL'&&tasks.some(other=>other.kind==='PERSONAL'&&other.unit_id!==t.unit_id);
@@ -189,6 +205,10 @@ export async function classifiedDetail(basics:ClassifiedApplication['basics'],id
       const canPreview=!viewOnly&&root.status==='ACTIVE'&&(!root.test_batch_id||testCanActOnRoot)&&
         result.some((t:Row)=>t.kind==='DEPARTMENT'&&!t.payload.qualityReview?.pending&&
           ['CONFIG','PENDING','MAPPING'].includes(t.status)&&(admin||['DEPARTMENT','MAP'].includes(t.action)));
+      if(!admin&&!logisticsField(actor,'estimated_amount')){
+        delete root.application.estimatedLoss;
+        for(const prior of root.previous??[])delete prior.application.estimatedLoss;
+      }
       return {...root,canPreview,canPrint,canRevise,canManage:!root.application?.aiFlow&&!viewOnly&&admin&&['ACTIVE','ARCHIVED','RETURNED'].includes(root.status),tasks:result,shares:shares.filter(s=>selected.some(t=>t.id===s.department_id))};
     });
   }

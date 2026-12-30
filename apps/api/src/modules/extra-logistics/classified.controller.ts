@@ -1,4 +1,4 @@
-import { Body,Controller,Get,Param,Patch,Post,Query,Req,Res,UseGuards } from '@nestjs/common';
+import { Header,Body,Controller,Get,Param,Patch,Post,Query,Req,Res,UseGuards } from '@nestjs/common';
 import type { Request,Response } from 'express';
 import { AuthGuard } from '../../auth';
 import { expenseActor } from './abnormal-expense-basics.controller';
@@ -15,6 +15,8 @@ export class ClassifiedController{
   @Post('history/:id/dispatch') dispatch(@Param('id') id:string,@Body() body:{version:number},@Req() req:Session){
     return this.commands.dispatchHistory(id,body.version,expenseActor(req));
   }
+  @Get('duty-files') @Header('Cache-Control','private, no-store')
+  dutyFiles(@Req() req:Session){return this.query.dutyFiles(expenseActor(req));}
   @Get('test-mode') testMode(@Req() req:Session){return this.commands.testMode(expenseActor(req));}
   @Post('test-batches') openTestBatch(@Req() req:Session){return this.commands.openTestBatch(expenseActor(req));}
   @Patch('test-batches/:id/clock') testClock(@Param('id') id:string,@Body() body:{testClockAt:string;expectedVersion:number},@Req() req:Session){return this.commands.setTestClock(id,body.testClockAt,body.expectedVersion,expenseActor(req));}

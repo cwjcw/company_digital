@@ -11,7 +11,7 @@ export type MaterialDraft = { extra?:string[]; values?:MaterialValues };
 export type MaterialSnapshot = {version:1; extra:string[]; groups:string[]; values:MaterialValues};
 export type MaterialContext = {
   stage:'application'|'department'|'personal'|'more';
-  guided?:boolean;asOf?:string;itemUnit?:string;reason?:string;category?:string; categories?:string[]; fee?:string; condition?:string; supplier?:string;
+  compact?:boolean;guided?:boolean;asOf?:string;itemUnit?:string;reason?:string;category?:string; categories?:string[]; fee?:string; condition?:string; supplier?:string;
   amount?:string; loss?:string; singleCharge?:boolean; named?:boolean; hasFile?:boolean; fact?:string;
 };
 export const extraScenes=['P','D','H','V','X','L','Q','T','C'];
@@ -49,6 +49,7 @@ export function materialPlan(c:MaterialContext,d:MaterialDraft={}){
   const fields:MaterialField[]=[];
   for(const g of groups){
     for(const f of materialFields.filter(x=>x.group===g&&(c.guided||!factFields.includes(x)))){
+      if(c.compact&&['firstStep','tno'].includes(f.id))continue;
       if(c.guided&&f.id==='defence'&&['尚未取得','待核'].includes(String(v.statement)))continue;
       if(g==='M'&&v.multi!=='是'&&f.id!=='mreason')continue;
       if(f.rule==='confirmProof'){

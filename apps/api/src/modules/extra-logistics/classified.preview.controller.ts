@@ -1,6 +1,6 @@
 import {logisticsAssert,logisticsWriteFields} from './extra-logistics.policy';
 import {checkAdvice,ruleSql} from './expense-suggestion';
-import {expenseLevel} from '@kdos/contracts';
+import {expenseLevel,expenseDay,intakeValue} from '@kdos/contracts';
 import {Body, ConflictException, Controller, ForbiddenException, Header, Param, Post, Req, ServiceUnavailableException, UseGuards} from '@nestjs/common';
 import type {Request} from 'express';
 import {AuthGuard} from '../../auth';
@@ -13,6 +13,7 @@ import {checked,only} from './classified.domain';
 
 function maskedInput(a:ExpenseRow) {
   let fact = String(a.reason);
+  if(a.intake?.impact)fact+='，'+a.intake.impact;
   for (const token of [a.initiator,a.shop_name,a.customer_code,a.order_number,a.documentNo,...(a.item_codes??[])]) {
     if (token) fact = fact.split(String(token)).join('□');
   }
@@ -23,7 +24,10 @@ function maskedInput(a:ExpenseRow) {
   const factText = cleaned.replace(/□+/g,'□');
   const kind = a.categories.map((item:ExpenseRow)=>item.sub_category).join('、');
   const fee = String(a.materials?.values?.fee??'').replace(/[^一-龥]/g,'').slice(0,24);
-  return {x:1,kind,fee,fact:factText.replace(/[^一-龥]/g,'').length>=4?factText:'描述不足'};
+  const context=a.intake?{stage:a.intake.stage,event:a.intake.event,quantity:Number.isSafeInteger(a.quantity)?a.quantity:undefined,
+    discovered:expenseDay(a.discoveredOn),shipped:expenseDay(a.shipping_on),itemCount:a.item_codes?.length,
+    loss:a.loss,estimated:a.estimatedLoss}:undefined;
+  return {x:1,kind,fee,...(context?{context}:{}),fact:factText.replace(/[^一-龥]/g,'').length>=4?factText:'描述不足'};
 }
 
 @Controller('abnormal-expense/classified')
@@ -48,9 +52,13 @@ export class ClassifiedPreviewController {
   async suggest(@Body() body:ExpenseRow,@Req() req:Request & {user:any;requestId:string}){
     const actor=expenseActor(req);
     logisticsAssert(actor,'create');
-    only(body,['reason','loss','fee','shop_name','customer_code','order_number','item_codes']);
+    only(body,['reason','loss','fee','shop_name','customer_code','order_number','item_codes','intake','quantity','discoveredOn','shipping_on','estimatedLoss']);
     logisticsWriteFields(actor,{description:body.reason,actual_amount:body.loss,subcategory_id:[]},true);
     checked(()=>expenseLevel(body.loss));
+    if(body.intake){
+      body.intake=checked(()=>intakeValue(body.intake));
+      checked(()=>expenseLevel(body.estimatedLoss));
+    }
     if(typeof body.reason!=='string'||body.reason.trim().length<4||body.reason.length>4000||
        !Array.isArray(body.item_codes)||body.item_codes.length>200||body.item_codes.some((v:unknown)=>typeof v!=='string'))
       throw new ConflictException('请先核实异常描述及图号');
@@ -65,6 +73,7 @@ export class ClassifiedPreviewController {
       const rules=await this.app.basics.transaction(actor,m=>m.query(ruleSql,[actor.tenantId]));
       const result=Array.isArray(rows)&&rows.length===1&&checkAdvice(input,rows[0],rules,body.loss);
       if(!result||call.modelId!=='deepseek-flash')throw new ServiceUnavailableException('分类建议未通过校验，请重试');
+      if(body.intake)return {...result,rule:undefined,posts:undefined};
       return result;
     }finally{this.pending.delete(key);}
   }

@@ -1,3 +1,4 @@
+import {Table} from 'antd';
 import { useEffect, useRef, useState } from 'react';
 import { Alert, App, Button, Dropdown, Form, Input, InputNumber, Modal, Select, Space, Switch, Typography, Upload } from 'antd';
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons';
@@ -73,7 +74,7 @@ export function AbnormalExpenseBasicTable({resource,initialId}:{resource:keyof t
   return <>
     {(rows.error||initial.error)&&<Alert type="error" message={errorText(rows.error??initial.error)}/>}{references.error&&<Alert type="error" message={errorText(references.error)}/>}
     <KdosDataTable<Row> resource={resource} rowKey="id" filterFields={tablePermissionFieldsFor(resource)} columns={fields.map(field=>({key:field.key,dataIndex:field.key,title:field.label,width:field.key==='shares'?360:200,align:'center',render:value=>display(field,value)}))} dataSource={rows.data?.rows??[]} loading={rows.isLoading||opening} scroll={{x:'max-content'}} serverData={{total:rows.data?.total??0,onQueryChange:setQuery}}
-      toolbar={<Space wrap>{create&&<Button type="primary" icon={<PlusOutlined/>} onClick={()=>void begin(null,'create')}>新增</Button>}{['read','create','import'].some(action=>hasResourcePermission(resource,action))&&<Dropdown menu={{items:[{key:'CREATE',label:'新增数据模板'},{key:'UPDATE',label:'更新已有数据模板',disabled:!['read','export','update'].every(action=>hasResourcePermission(resource,action))}],onClick:({key:templateMode})=>void template(templateMode)}}><Button>下载导入模板</Button></Dropdown>}{hasResourcePermission(resource,'import')&&<Upload accept=".xlsx" showUploadList={false} beforeUpload={upload}><Button loading={importing}>导入</Button></Upload>}</Space>}
+      toolbar={<Space wrap>{read&&resource==='abnormal-department-responsibility-rules'&&canViewDutyFiles()&&<DutyFiles/>}{create&&<Button type="primary" icon={<PlusOutlined/>} onClick={()=>void begin(null,'create')}>新增</Button>}{['read','create','import'].some(action=>hasResourcePermission(resource,action))&&<Dropdown menu={{items:[{key:'CREATE',label:'新增数据模板'},{key:'UPDATE',label:'更新已有数据模板',disabled:!['read','export','update'].every(action=>hasResourcePermission(resource,action))}],onClick:({key:templateMode})=>void template(templateMode)}}><Button>下载导入模板</Button></Dropdown>}{hasResourcePermission(resource,'import')&&<Upload accept=".xlsx" showUploadList={false} beforeUpload={upload}><Button loading={importing}>导入</Button></Upload>}</Space>}
       rowActions={row=>row.canUpdate&&<Button size="small" onClick={()=>void begin(row,'edit')}>编辑</Button>} onRecordDoubleClick={row=>void begin(row,'view')}
       deleteAction={hasResourcePermission(resource,'delete')?{permitted:true,canDelete:row=>row.canDelete===true,onDelete:async selected=>{const result=await deleteTableRowsSequentially(selected,row=>row.id,row=>api(`/abnormal-expense/basics/${resource}/${row.id}?expectedVersion=${row.version}`,{method:'DELETE',headers:{'Idempotency-Key':crypto.randomUUID()}}));await rows.refetch();return result;}}:undefined}/>
     <Modal centered className="expense-basic-modal" width={1200} forceRender open={editing!==undefined} maskClosable={false} title={`${mode==='create'?'新增':mode==='edit'?'编辑':'查看'}${[...abnormalExpenseBasicResources,...abnormalExpenseConfigurationResources].find(d=>d.code===resource)?.label??''}`} onCancel={close} footer={<Space><Button onClick={close}>{mode==='view'?'关闭':'取消'}</Button>{mode!=='view'&&<Button type="primary" loading={saving} onClick={()=>void save()}>保存</Button>}</Space>}>
@@ -88,4 +89,22 @@ export function AbnormalExpenseBasicTable({resource,initialId}:{resource:keyof t
       setImporting(true);void api(`/abnormal-expense/basics/${resource}/import-confirm`,{method:'POST',body:JSON.stringify({previewId:preview?.previewId})}).then(async()=>{setPreview(null);await rows.refetch();message.success('导入完成');}).catch(error=>message.error(errorText(error))).finally(()=>setImporting(false));
     }}><Typography.Paragraph>共 {preview?.total??0} 行；确认时将重新核验权限、版本及业务规则。</Typography.Paragraph>{preview?.errors?.map((error:{row:number;reason:string},index:number)=><Alert key={index} type="error" message={`第${error.row}行：${error.reason}`}/>)}</Modal>
   </>;
+}
+
+function canViewDutyFiles(){
+  try{
+    const session=JSON.parse(localStorage.getItem('sessionUser')??'{}');
+    return session.isSystemAdmin===true||session.permissions?.includes('*')||session.moduleAdminCodes?.includes('abnormal-expense');
+  }catch{return false;}
+}
+function DutyFiles(){
+  const [open,setOpen]=useState(false),[filter,setFilter]=useState('');
+  const files=useQuery({queryKey:['expense-duty-files'],queryFn:()=>api<{id:string;name:string}[]>('/abnormal-expense/classified/duty-files'),enabled:open,retry:false,gcTime:0});
+  return <><Button onClick={()=>setOpen(true)}>部门与岗位职能</Button>
+    <Modal title="部门与岗位职能" open={open} footer={null} onCancel={()=>{setFilter('');setOpen(false);}} width={760}>
+      <Input allowClear value={filter} onChange={e=>setFilter(e.target.value)} placeholder="按文件名筛选"/>
+      {files.error?<Alert type="error" message={files.error.message}/>:<Table rowKey="id" size="small" loading={files.isLoading}
+        dataSource={files.data?.filter(f=>f.name.includes(filter.trim()))} columns={[{title:'文件名',dataIndex:'name'}]}
+        pagination={{pageSize:10,showSizeChanger:false,showTotal:n=>'共 '+n+' 份'}}/>}
+    </Modal></>;
 }

@@ -43,6 +43,11 @@ describe('classified expense Flash review',()=>{
     expect(r.state).toBe('DONE');expect(r.sent).toHaveLength(2);expect(r.allocation!.company).toBe('336.00');
     expect(r.allocation!.finals.some(f=>f.userId&&Number(f.amount)>0)).toBe(true);
   });
+  it('rejects assigning positive amounts to a named role with no recorded deviation',async()=>{
+    const test=guided();
+    test.evidence.jobChecks=[{role:'DIRECT',performance:'按要求完成',ability:'是',causality:'不能'}];
+    expect((await test.run([test.answer,test.answer])).state).toBe('MANUAL');
+  });
   it('requires the specific difference and denies attribution against contrary job evidence',async()=>{
     const a=guided(),b=guided();
     const mismatch=await a.run([a.answer,a.severe]);

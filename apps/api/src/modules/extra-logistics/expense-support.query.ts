@@ -46,20 +46,27 @@ export async function supportIn(m:EntityManager,actor:Actor,app:Row){
       LIMIT 101`,args);
     dates('订单',ordersFound,{ordered:'下单日',planned:'计划交期',reviewed:'评审交期'});
   }
+  const itemNames:Record<number,string>={};
   let itemUnit:string|undefined;
   if(all(alloc)&&hasMasterPlanPermission(plan,alloc,'read')&&['orderDate','orderNumber','customerCode','itemCode','expectedShippingDate','unit']
     .every(k=>hasMasterPlanFieldPermission(plan,alloc,k,'read'))){
+    const readName=hasMasterPlanFieldPermission(plan,alloc,'itemName','read');
     const rd=allowed('rd-order-bom-report',['orderNumber','itemCode','orderDate','rdExpectedDate']);
-    const rows:Row[]=await m.query(`SELECT a.item_code item,a.unit,a.expected_shipping_date::text planned
+    const rows:Row[]=await m.query(`SELECT a.item_code item,a.unit,${readName?'a.item_name item_name,':''}a.expected_shipping_date::text planned
       ${rd?',b.rd_expected_date::text drawing':''} FROM mps_order_allocations a
       ${rd?'LEFT JOIN rd_allocation_bom_state b ON b.tenant_id=a.tenant_id AND b.allocation_id=a.id':''}
       WHERE a.tenant_id=$1 AND a.customer_code=$2 AND a.order_number=$3 AND a.item_code=ANY($4::text[])
       AND a.archived_at IS NULL AND a.order_date>'1900-01-01' AND a.order_date<=$5::date LIMIT 101`,args);
+    if(readName&&rows.length<=100)items.forEach((code,index)=>{
+      const matches=rows.filter(r=>r.item===code);
+      const names=new Set(matches.map(r=>r.item_name?.trim()));
+      if(names.size===1&&matches[0]?.item_name?.trim())itemNames[index+1]=matches[0].item_name.trim();
+    });
     dates('订单分配',rows,{planned:'预计发货日',drawing:'研发预计日'});
     if(items.length===1&&rows.length&&rows.length<=100&&rows[0]!.unit&&new Set(rows.map(r=>r.unit)).size===1)
       itemUnit=items[0]+' / '+rows[0]!.unit;
   }
   const production=await expenseProductionEvidence(m,plan,{customer_code:app.customer_code,order_number:app.order_number,item_codes:items},asOf);
   if(!lines.length)notes.push('无唯一且可读的订单或分配日期');
-  return {lines,notes,itemUnit,production};
+  return {lines,notes,itemUnit,production,itemNames};
 }

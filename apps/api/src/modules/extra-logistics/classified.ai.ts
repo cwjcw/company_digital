@@ -82,6 +82,10 @@ export class ClassifiedAiQuery {
       ...(a.historyReference?{historicalOrderUnmatched:a.historyReference.orderUnmatched,claimedShippingDate:a.historyReference.statedDay}:{} )}:{}),...(structured?{applicationMaterials:materialEvidence(a.materials,clean),departmentMaterials,
       additionalMaterials:materialEvidence(p.supplement?.materials,clean)}:{}),departmentCount,department:clean(p.unit),testCase:!!root.test_batch_id,casebook,
       contextOnly:'整单原因及附件用于背景核对，只能以本部门来源和经确认的本部门事实界定职责。',
+      ...(a.intake?{incident:{stage:a.intake.stage,event:a.intake.event,impact:clean(a.intake.impact),
+        ...(logisticsField(actor,'estimated_amount')?{estimatedLoss:a.estimatedLoss,actualEqualsEstimate:a.estimatedLoss===root.loss}:{}),amountVerified:a.amountVerified}}:{}),
+      ...(p.duties?{jobChecks:Object.entries(p.duties.jobs??{}).map(([role,r]:[string,any])=>({
+        role,action:r.action,performance:r.result,ability:r.ability,causality:r.impact,reference:clean(r.title)}))}:{}),
       supplement,loss:root.loss,severity:a.severity,reason:clean(a.reason),quantity:a.quantity,discoveredOn:a.discoveredOn,occurrence:clean(a.occurrence),
       categories:a.categories.map((c:Row)=>({category:c.sub_category,ratio:c.ratio,amount:c.amount})),amount:task.amount,
       sources:sources.map((s,i)=>({id:'SOURCE_'+i,role:s.role,category:s.payload.category,

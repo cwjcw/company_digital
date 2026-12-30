@@ -1238,6 +1238,63 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
       await expect(service.submit({...input,materials:undefined},randomUUID(),actor)).rejects.toMatchObject({status:400});
       await expect(service.submit({...input,materials:{extra:[],values:{loss:'0'}}},randomUUID(),actor)).rejects.toMatchObject({status:400});
     }
+    async function runJobs(personal:ExpenseRow[]){
+      const adminReader=aiReadActor(actor);
+      const requests:ExpenseRow[]=[];
+      const ai=new ClassifiedAiJobs(db,new ClassifiedAiQuery(new ResponsibilityHistoryQuery(db),service),service,{
+        complete:async(_alias:string,_system:string,evidence:ExpenseRow)=>{requests.push(evidence);return {content:{
+          nature:'B',review:false,skill:'YES',special:'NONE',sop:'合成规则',basis:'合成操作偏差',facts:'合成事实',unknown:'无',history:'未知',skillReason:'合成培训',natureClause:'5',repeat:false,
+          evidence:evidence.sources.map((s:ExpenseRow)=>s.id),
+          findings:evidence.sources.map((s:ExpenseRow)=>({id:s.id,role:s.role,clause:s.rule.policy_clause,quote:s.localFact.slice(0,6),cause:'本岗偏差所致'})),
+          posts:evidence.posts.map((post:ExpenseRow)=>({id:post.id,ratio:post.ratio,reason:'合成依据',fact:'本岗偏差',clause:'8',evidence:[evidence.sources[0].id]}))
+        }}}
+      } as never);
+      await withScheduled(async()=>{
+        for(let i=0;i<personal.length;i++)expect(await ai.process(tenant,async()=>adminReader)).toBe(true);
+      });
+      return {ai,adminReader,requests};
+    }
+    if(withMaterials){
+      const fresh={...input,receivingId:secondary,estimatedLoss:'8000',intake:{stage:'生产装配',event:'延误',impact:'错过入仓'},materials:undefined};
+      await expect(service.submit({...fresh,estimatedLoss:'-1'},randomUUID(),actor)).rejects.toMatchObject({status:400});
+      const stamp=randomUUID(),submitted=await service.submit(fresh,stamp,actor);
+      expect((await service.submit(fresh,stamp,actor)).id).toBe(submitted.id);
+      const read=new ClassifiedQuery(service);
+      const created=await read.detail(submitted.id,actor);
+      expect(created.application).toMatchObject({estimatedLoss:'8000.00',loss:'12000.00',receivingId:secondary,intake:fresh.intake});
+      expect(created.tasks).toHaveLength(2);
+      const rules=await db.query('SELECT id,rule_code FROM abnormal_department_responsibility_rules WHERE tenant_id=$1',[tenant]);
+      for(const t of created.tasks){
+        const quality=t.payload.category==='品质原因';
+        await service.act(submitted.id,{action:'DEPARTMENT',taskId:t.id,expectedVersion:t.version,data:{
+          ruleId:rules.find((r:ExpenseRow)=>r.rule_code===(quality?'QUALITY_PROCESS_01':'DELIVERY_03')).id,
+          compact:true,materials:{extra:[],values:quality?
+            {qstep:'首检工序',qstd:'标准A',qobs:'孔位不符合图纸',qtotal:'10',qbad:'2',qinspect:'首次巡检记录',qrework:'否'}:
+            {tplan:'2026-12-10T09:00',tend:'2026-12-10T12:00',tcut:'2026-12-10T10:00',tlink:'延误造成等待费',talert:'否'}},
+          shares:quality?[{role:'PRODUCTION',unitId:primary,ratio:'100'}]:[{role:'PRODUCTION',unitId:primary,ratio:'80'},{role:'PMC',unitId:secondary,ratio:'20'}]
+        }},randomUUID(),actor);
+      }
+      const jobs=(await read.detail(submitted.id,actor)).tasks.filter((r:ExpenseRow)=>r.kind==='PERSONAL');
+      expect(jobs).toHaveLength(2);
+      for(const task of jobs){
+        const named=task.unit_id===primary;
+        await service.act(submitted.id,{action:'PERSONAL',taskId:task.id,expectedVersion:task.version,data:{
+          confirmed:true,people:named?{DIRECT:[user]}:{},duties:named?{statement:'已核无异议',record:'合成工单首件未检',
+            jobs:{DIRECT:{action:'检查放行',result:'未执行',ability:'是',impact:'可以'}}}:{vacancy:'人员尚未确认'}
+        }},randomUUID(),actor);
+      }
+      const facts=(await read.detail(submitted.id,actor)).tasks.filter((r:ExpenseRow)=>r.kind==='PERSONAL');
+      expect(facts.map((t:ExpenseRow)=>t.payload.departmentFact).join()).toContain('检查放行');
+      expect(facts.map((t:ExpenseRow)=>t.payload.departmentFact).join()).toContain('人员尚未确认');
+      const {requests:captured}=await runJobs(jobs);
+      expect(captured).toHaveLength(2);
+      expect(captured[0]).toEqual(captured[1]);
+      expect(captured[0]!.incident).toMatchObject({event:'延误',stage:'生产装配',estimatedLoss:'8000.00',amountVerified:false});
+      expect(captured[0]!.jobChecks).toEqual([expect.objectContaining({role:'DIRECT',performance:'未执行',ability:'是'})]);
+      const result=(await read.detail(submitted.id,actor)).tasks.filter((r:ExpenseRow)=>r.kind==='PERSONAL');
+      expect(result.find((t:ExpenseRow)=>t.unit_id===primary)?.action).toBe('CONFIRM_AI');
+      expect(result.find((t:ExpenseRow)=>t.unit_id===secondary)?.status).toBe('MANUAL');
+    }
     const key=randomUUID();
     const [a,b]=await Promise.all([service.submit(input,key,actor),service.submit(input,key,actor)]);
     expect(a.id).toBe(b.id);
@@ -1295,19 +1352,7 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
       data:{...(withMaterials?{materials:{extra:[],values:{duty:'文件四第2条',defence:'已提交设备停机反证，经核不影响本岗操作',jobRef:'指令012',dutyKind:'基本技能',
         trainingRef:'培训记录01',performance:'未执行',ability:'是',causality:'可以',statement:'已核无异议'}}}:{}),departmentFact:t.unit_id===primary?'合成生产首件检查遗漏':'合成生管未及时改约',people:{DIRECT:[user],...(peer&&t.unit_id===primary?{TEAM_LEAD:[peer]}:{})},confirmed:true}},randomUUID(),actor);
     expect((await tasks()).filter(t=>t.status==='AI_PENDING')).toHaveLength(2);
-    const adminReader=aiReadActor(actor);
-    const requests:ExpenseRow[]=[];
-    const ai=new ClassifiedAiJobs(db,new ClassifiedAiQuery(new ResponsibilityHistoryQuery(db),service),service,{
-      complete:async(_alias:string,_system:string,evidence:ExpenseRow)=>{requests.push(evidence);return {content:{
-        nature:'B',review:false,skill:'YES',special:'NONE',sop:'合成规则',basis:'合成操作偏差',facts:'合成事实',unknown:'无',history:'未知',skillReason:'合成培训',natureClause:'5',repeat:false,
-        evidence:evidence.sources.map((s:ExpenseRow)=>s.id),
-        findings:evidence.sources.map((s:ExpenseRow)=>({id:s.id,role:s.role,clause:s.rule.policy_clause,quote:s.localFact.slice(0,6),cause:'本岗偏差所致'})),
-        posts:evidence.posts.map((post:ExpenseRow)=>({id:post.id,ratio:post.ratio,reason:'合成依据',fact:'本岗偏差',clause:'8',evidence:[evidence.sources[0].id]}))
-      }}}
-    } as never);
-    await withScheduled(async()=>{
-      for(let i=0;i<personal.length;i++)expect(await ai.process(tenant,async()=>adminReader)).toBe(true);
-    });
+    const {ai,adminReader,requests}=await runJobs(personal);
     if(withMaterials){
       const detail=await view.detail(a.id,actor);
       expect(detail.application.materials.values.fee).toBe('其他');
@@ -1618,7 +1663,7 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
     await db.transaction(async m=>{
       await m.query(`CREATE TEMP TABLE sales_orders(item_number text,source_system text,source_database text,order_date date,planned_delivery_date date,review_due_date date,customer_code text,order_number text) ON COMMIT DROP;
         CREATE TEMP TABLE sales_delivery_lines(tenant_id text,source_system text,source_database text) ON COMMIT DROP;
-        CREATE TEMP TABLE mps_order_allocations(id uuid,tenant_id text,item_code text,unit text,expected_shipping_date date,customer_code text,order_number text,archived_at date,order_date date) ON COMMIT DROP;
+        CREATE TEMP TABLE mps_order_allocations(id uuid,tenant_id text,item_code text,item_name text,unit text,expected_shipping_date date,customer_code text,order_number text,archived_at date,order_date date) ON COMMIT DROP;
         CREATE TEMP TABLE rd_allocation_bom_state(tenant_id text,allocation_id uuid,rd_expected_date date) ON COMMIT DROP;
         CREATE TEMP TABLE mps_weekly_plans(id uuid,tenant_id text,customer_code text,order_number text,item_code text,latest_customer_due_date date,latest_review_due_date date,planned_quantity numeric,created_at timestamptz) ON COMMIT DROP;
         CREATE TEMP TABLE mps_process_reports(id uuid DEFAULT uuidv7(),tenant_id text,weekly_plan_id uuid,order_number text,item_code text,process_code text,production_date date,production_quantity numeric) ON COMMIT DROP;
@@ -1626,13 +1671,13 @@ const socket=process.env.ABNORMAL_V51_TEST_PG_SOCKET;
       `);
       const id=randomUUID();
       await m.query("INSERT INTO sales_delivery_lines VALUES ($1,'S','D'),('OTHER','S','D2')",[tenant]);
-      await m.query("INSERT INTO mps_order_allocations VALUES ($1,$2,'I','个','2026-03-01','C','O',null,'2026-01-01')",[id,tenant]);
+      await m.query("INSERT INTO mps_order_allocations VALUES ($1,$2,'I','测试展示架','个','2026-03-01','C','O',null,'2026-01-01')",[id,tenant]);
       await m.query("INSERT INTO rd_allocation_bom_state VALUES ($1,$2,'2026-01-04')",[tenant,id]);
       await m.query("INSERT INTO mps_weekly_plans VALUES ($1,$2,'C','O','I',null,null,10,'2026-01-01')",[id,tenant]);
       await m.query("INSERT INTO mps_process_reports VALUES (DEFAULT,$1,$2,'O','I','cut','2026-01-02',2),(DEFAULT,$1,$2,'O','I','cut','2026-04-01',5)",[tenant,id]);
       const s=await supportIn(m,aiReadActor(actor,true),{item_codes:['I'],order_number:'O',customer_code:'C',initiatedOn:'2026-01-03'});
       expect(s.lines.map(l=>l.value)).toEqual(['2026-01-01','2026-02-01','2026-03-01','2026-01-04']);
-      expect(s.itemUnit).toBe('I / 个');expect(s.production?.reports).toHaveLength(1);
+      expect(s.itemNames).toEqual({1:'测试展示架'});expect(s.itemUnit).toBe('I / 个');expect(s.production?.reports).toHaveLength(1);
     });
   });
   it.each([false,true])('V6.2 test batch - one named person, five days, 5000 exactly, station receipt %s',async station=>{
