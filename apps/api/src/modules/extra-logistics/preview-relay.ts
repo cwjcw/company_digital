@@ -1,3 +1,4 @@
+import {expenseAmounts,expenseDay,incidentStages,incidentEvents} from '@kdos/contracts';
 import {advicePrompt,ruleSql} from './expense-suggestion';
 import {Injectable} from '@nestjs/common';
 import {randomUUID} from 'node:crypto';
@@ -5,6 +6,27 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {DataSource,type EntityManager} from 'typeorm';
 import {AiCallError,type AiCompletion,type AiModelClient} from '../../integrations/ai/ai-model.client';
 import {instructions,type PreviewInput} from './classified.preview';
+
+const previewKeys='fact,fee,kind,x';
+const contextKeys=['stage','event','quantity','discovered','shipped','itemCount','loss','estimated'];
+
+// The relay transports JSON. Validate the actual wire shape, including optional
+// dates serialized as null, before handing any evidence to the model.
+export function validPreviewItem(item:PreviewInput,advice:boolean){
+  if(!item||!Number.isSafeInteger(item.x)||[item.fact,item.kind,item.fee].some(s=>typeof s!=='string'||s.length>4096||/https?:|www\\./i.test(s)))return false;
+  const keys=Object.keys(item).sort().join();
+  if(keys===previewKeys)return true;
+  if(!advice||keys!=='context,'+previewKeys||!('context' in item))return false;
+  const raw=item.context;
+  if(!raw||typeof raw!=='object'||Array.isArray(raw)||Object.keys(raw).some(k=>!contextKeys.includes(k)))return false;
+  const c=raw as Record<string,unknown>;
+  if(typeof c.stage!=='string'||!incidentStages.includes(c.stage)||typeof c.event!=='string'||!incidentEvents.includes(c.event))return false;
+  if(c.quantity!==undefined&&(!Number.isSafeInteger(c.quantity)||Number(c.quantity)<0||Number(c.quantity)>2147483647))return false;
+  if(!Number.isSafeInteger(c.itemCount)||Number(c.itemCount)<0||Number(c.itemCount)>200)return false;
+  if([c.discovered,c.shipped].some(v=>v!=null&&(typeof v!=='string'||expenseDay(v)!==v)))return false;
+  if(typeof c.estimated!=='string'||typeof c.loss!=='string')return false;
+  try{expenseAmounts(c.estimated,c.loss);return true;}catch{return false;}
+}
 
 function scoped<T>(db:DataSource,tenant:string,fn:(m:EntityManager)=>Promise<T>){
   return db.transaction(async m=>{
@@ -60,8 +82,7 @@ export class PreviewConsumer{
     try{
       const advise=!Array.isArray(row.inputs);
       const items=Array.isArray(row.inputs)?row.inputs:row.inputs.advice;
-      if(!Array.isArray(items)||!items.length||items.length>8||items.some(v=>!v||!Number.isSafeInteger(v.x)||
-        Object.keys(v).sort().join()!=='fact,fee,kind,x'||[v.fact,v.kind,v.fee].some(s=>typeof s!=='string'||s.length>4096||/https?:|www\./i.test(s))))
+      if(!Array.isArray(items)||!items.length||items.length>8||items.some(v=>!validPreviewItem(v,advise)))
         throw new AiCallError('AI_EVIDENCE_UNAVAILABLE');
       const fix=row.repair?'上次校验失败，请逐字引用原文，核对序号及枚举。':'';
       const prompt=advise?advicePrompt(await scoped(db,tenant,m=>m.query(ruleSql,[tenant]))):instructions;
