@@ -227,7 +227,8 @@ class SendingTest(unittest.TestCase):
         self.assertNotIn('高婷武', c['production_recipients'])
         self.assertNotIn('崔玮杰', c['production_recipients'])
         self.assertEqual(c['production_recipients'][-2:], ['李光明', 'Linton'])
-        self.assertEqual(len(c['production_recipients']), 11)
+        self.assertNotIn('周志明', c['production_recipients'])
+        self.assertEqual(len(c['production_recipients']), 10)
         self.assertEqual(c['schedule'], {'time': '12:00', 'timezone': 'Asia/Shanghai', 'mode': '--send-production --confirm-production'})
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/'config.json'
@@ -294,7 +295,7 @@ class MainWorkflowTest(unittest.TestCase):
             self.assertEqual([x[0] for x in pusher.calls], ['text', 'operation_image'])
             self.assertFalse((Path(folder)/'2026-10-29/reporting.png').exists())
 
-    def test_enabled_confirmed_production_routes_only_the_eleven_report_recipients(self):
+    def test_enabled_confirmed_production_routes_only_the_ten_report_recipients(self):
         config = {**report.read_config(), 'text_delay_seconds': 0, 'reporting_image_delay_seconds': 0}
         p = FakePusher(); names = config['production_recipients']
         p.get_contacts = lambda **kwargs: [{'name': name, 'userid': 'formal-'+str(i)} for i, name in enumerate(names)]
@@ -302,19 +303,38 @@ class MainWorkflowTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, patch.object(report, 'read_config', return_value=config), patch.object(report, 'load_live_summary', return_value=fixture()), patch.object(report, 'reporting_window', return_value=(date(2026, 10, 23), date(2026, 10, 29))), patch.dict('sys.modules', {'wechat': module}), contextlib.redirect_stdout(io.StringIO()):
             report.main(['--send-production', '--confirm-production', '--output-dir', folder])
             report.main(['--send-production', '--confirm-production', '--output-dir', folder])
-            self.assertEqual(len(p.calls), 33)
+            self.assertEqual(len(p.calls), 30)
             self.assertTrue((Path(folder)/'2026-10-29/production/production-receipt.json').exists())
             self.assertFalse((Path(folder)/'2026-10-29/test-receipt.json').exists())
             for i, name in enumerate(names):
                 self.assertEqual(p.calls[i*3][1].splitlines()[0], f'您好,{name},请收')
                 self.assertEqual([x[2] for x in p.calls[i*3:i*3+3]], ['formal-'+str(i)]*3)
 
+    def test_missing_formal_contact_stops_before_any_personal_or_group_delivery(self):
+        names = report.read_config()['production_recipients']
+        pusher = FakePusher()
+        pusher.get_contacts = lambda **kwargs: [
+            {'name': name, 'userid': f'formal-{i}'} for i, name in enumerate(names[:-1])
+        ]
+        with (tempfile.TemporaryDirectory() as folder,
+              patch.object(report, 'create_pusher', return_value=pusher),
+              patch.object(report, 'load_live_summary', return_value=fixture()),
+              patch.object(report, 'reporting_window', return_value=(date(2026, 10, 23), date(2026, 10, 29))),
+              patch.object(report, 'render_operation_report', return_value=Path(folder) / 'operation.png'),
+              patch.object(report, 'submit_notification_event') as group):
+            with self.assertRaisesRegex(RuntimeError, '通讯录未找到'):
+                report.main(['--send-production', '--confirm-production', '--submit-notification-event',
+                             '--output-dir', folder])
+            self.assertEqual(pusher.calls, [])
+            group.assert_not_called()
+            self.assertFalse(list(Path(folder).rglob('*receipt.json')))
+
     def test_formal_preflight_checks_contacts_without_sending(self):
         config = report.read_config(); p = FakePusher()
         p.get_contacts = lambda **kwargs: [{'name': name, 'userid': 'formal-'+str(i)} for i, name in enumerate(config['production_recipients'])]
         with tempfile.TemporaryDirectory() as folder, patch.object(report, 'create_pusher', return_value=p), patch.object(report, 'load_live_summary', return_value=fixture()), patch.object(report, 'reporting_window', return_value=(date(2026, 10, 23), date(2026, 10, 29))), contextlib.redirect_stdout(io.StringIO()) as stream:
             report.main(['--check-production', '--output-dir', folder])
-            data = json.loads(stream.getvalue()); self.assertTrue(data['ready']); self.assertFalse(data['sent']); self.assertEqual(data['recipientCount'], 11); self.assertEqual(p.calls, [])
+            data = json.loads(stream.getvalue()); self.assertTrue(data['ready']); self.assertFalse(data['sent']); self.assertEqual(data['recipientCount'], 10); self.assertEqual(p.calls, [])
 
     def test_operational_failure_alert_is_separate_and_never_queries_business(self):
         p = FakePusher()
@@ -350,10 +370,10 @@ class WorkflowDefinitionTest(unittest.TestCase):
 
     def test_validator_rejects_nonzero_missing_json_wrong_mode_count_or_sequence(self):
         code = next(n['parameters']['jsCode'] for n in self.workflow['nodes'] if n['type']=='n8n-nodes-base.code')
-        result = {'mode':'production','recipientCount':11,'sent':True,'reportingImageSent':True,'sequence':['text','operation_image','reporting_image'],'groupQueued':True,'groupSequence':['text','operation_image','reporting_image']}
+        result = {'mode':'production','recipientCount':len(report.read_config()['production_recipients']),'sent':True,'reportingImageSent':True,'sequence':['text','operation_image','reporting_image'],'groupQueued':True,'groupSequence':['text','operation_image','reporting_image']}
         cases = [(True, {'code':0,'stdout':json.dumps(result)})]
         cases += [(False, {'code':1,'stdout':json.dumps(result)}), (False, {'code':0,'stdout':'not json'})]
-        for update in ({'mode':'test'}, {'recipientCount':9}, {'sent':False}, {'sequence':['operation_image','text']}, {'groupQueued':False}, {'groupSequence':['text']}):
+        for update in ({'mode':'test'}, {'recipientCount':9}, {'recipientCount':11}, {'sent':False}, {'sequence':['operation_image','text']}, {'groupQueued':False}, {'groupSequence':['text']}):
             cases.append((False, {'code':0,'stdout':json.dumps({**result,**update})}))
         for expected, item in cases:
             worker = "const fs=require('fs');const x=JSON.parse(fs.readFileSync(0,'utf8'));try {new Function('$input',x.code)({first:()=>({json:x.item})});}catch(e){process.exitCode=1}"
@@ -421,7 +441,7 @@ class NotificationEventSubmissionTest(unittest.TestCase):
             calls=[]
             def send_personal(*args,**kwargs):
                 calls.append('personal')
-                return {'sent':True,'recipientCount':11,'reportingImageSent':False,'sequence':['text','operation_image']}
+                return {'sent':True,'recipientCount':10,'reportingImageSent':False,'sequence':['text','operation_image']}
             def queue_group(*args,**kwargs):
                 calls.append('group')
                 return {'groupQueued':True,'groupSequence':['text','operation_image']}
@@ -435,7 +455,7 @@ class NotificationEventSubmissionTest(unittest.TestCase):
                 report.main(['--send-production','--confirm-production','--submit-notification-event','--output-dir',folder])
             result=json.loads(stream.getvalue())
             self.assertEqual(calls,['personal','group'])
-            self.assertTrue(result['sent']); self.assertTrue(result['groupQueued']); self.assertEqual(result['recipientCount'],11)
+            self.assertTrue(result['sent']); self.assertTrue(result['groupQueued']); self.assertEqual(result['recipientCount'],10)
 
     def test_main_preview_never_sends(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(report, 'load_live_summary', return_value=fixture()), patch.object(report, 'reporting_window', return_value=(date(2026, 10, 23), date(2026, 10, 29))), patch.object(report, 'send_report') as sender:

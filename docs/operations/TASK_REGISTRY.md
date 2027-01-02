@@ -72,8 +72,8 @@
 | ERP-005 | `finished-goods-inbound-v1` 投影消费者 | 同一 Timer 模板 | 已验证消费者 / 后续 KDOS Worker | TIMER_ENABLED / LAST_SUCCESS 2026-11-18 10:08 CST | 10:05定时运行和10:08补偿投影均成功；保留原定时任务 |
 | ERP-006 | `finished-goods-outbound-v1` 投影消费者 | 同一 Timer 模板 | 已验证消费者 / 后续 KDOS Worker | TIMER_ENABLED / LAST_SUCCESS 2026-11-18 10:05 CST | 10:05投影运行完成；保留原定时任务 |
 | RD-001 | E10研发物料；`data-operations/rd-sync/sync-rd-items.sh` | 仓库有受控脚本；既有 n8n SSH 方案 | n8n | UNVERIFIED_RUNTIME | 验证工作流 ID/启用及最近成功 |
-| EQ-001 | 设备运行/填报双日报；`equipment-governance-daily/report.py` | 复用e0dwMjv9OnWmcESk；12:00 Asia/Shanghai；正式名单11人，SSH双确认 | n8n | ACTIVE_VERIFIED（2026-11-04运行加载已核验） | 12:00执行旧版本的原因已查明；无运行任务窗口安全重启后加载个人+群新版，11人不发送预检PASS，下一次11月5日12:00；未提前补发 |
-| MSG-001 | 企业微信 Dispatcher；`dispatcher.py` | 常驻 systemd user Service，约1秒轮询；现有 release `d0e7bbf` 支持 WECHAT_WORK 与按 API claim 返回的 WECHAT_GROUP_WEBHOOK 路由 | systemd Service | Dispatcher ACTIVE_VERIFIED（2026-11-04）；EQ-001新版本已加载 | 保留同一常驻服务；“设备管理群”收件人组含四个事业部设备群，`equipment.daily_report` 绑定该组；EQ-001新版保留11人个人发送并在个人成功后另提交幂等群日报。`equipment.status.fault_changed` 支持额外群路由，仍需在消息中心将该事件绑定到设备管理群；无群路由时仍走原个人规则。11月4日22时已在无运行任务窗口重启加载，17个工作流定义/13个激活及全部配置hash不变；日报群提交默认地址修正为现有15172端口。 |
+| EQ-001 | 设备运行/填报双日报；`equipment-governance-daily/report.py` | 原工作流 e0dwMjv9OnWmcESk，每天 12:00 Asia/Shanghai，正式名单 10 人，SSH 双确认 | n8n | 2027-01-02 名单与人数校验同步调整，运行证据见下文 | 移除周志明，原 10 人、群路由与告警不变，1 月 1 日和 2 日漏发的两期不补发 |
+| MSG-001 | 企业微信 Dispatcher；`dispatcher.py` | 常驻 systemd user Service，约1秒轮询；现有 release `d0e7bbf` 支持 WECHAT_WORK 与按 API claim 返回的 WECHAT_GROUP_WEBHOOK 路由 | systemd Service | Dispatcher ACTIVE_VERIFIED（2026-11-04）；EQ-001新版本已加载 | 保留同一常驻服务；“设备管理群”收件人组含四个事业部设备群，`equipment.daily_report` 绑定该组；EQ-001于2026年11月的版本保留11人个人发送并在个人成功后另提交幂等群日报。`equipment.status.fault_changed` 支持额外群路由，仍需在消息中心将该事件绑定到设备管理群；无群路由时仍走原个人规则。11月4日22时已在无运行任务窗口重启加载，17个工作流定义/13个激活及全部配置hash不变；日报群提交默认地址修正为现有15172端口。 |
 | OPS-001 | PostgreSQL 与上传文件备份；`scripts/backup.sh` | 只确认脚本，未发现仓库定时器 | systemd Timer | UNVERIFIED_RUNTIME | 核实生产备份策略、日志与恢复测试 |
 | OPS-002 | DWG本地索引 | 本仓库未发现定义；主机存在 `dwg-index-update.timer` | systemd Timer | TIMER_ENABLED / RUN_SUCCESS_UNVERIFIED | 已核实系统级启用，查作业日志及任务归属 |
 | SUP-001 | T+供应商导入；`automation/tplus_supplier_import/extract.py` | 脚本存在、仓库未确认周期触发 | n8n（若周期化） | UNVERIFIED_RUNTIME | 不自行激活 |
@@ -795,3 +795,10 @@ V5.1运行记录入口：本节以上带日期的“未启用/拟用”均为当
 ### MPS 历史保护范围内的当前分配改量（候选，未部署）
 
 沿用既有计划任务、频率、租户范围、保护清单和失败事件状态。未增加调度器。受保护的当前分配数量编辑由 MasterPlanApplicationService 在源事务内聚合，使用锁、原数量、同步基线、执行归属及版本校验。成功时写数量审计，不再投递同键的旧保护事件。冲突回滚并提示，普通键仍经原 outbox。既有周计划与来源部门冲突时，base-to-weekly 保留执行身份并记录保护原因。旧差额的核准更正不接入 HTTP 或定时任务，不重放历史失败。发布与回退均须校验保护清单、权限、在途任务及已提交的业务版本，禁止整库覆盖。
+
+
+### EQ-001 设备管理日报收件人维护（2027-01-02）
+
+- 原工作流 1 月 1 日和 2 日中午按时触发，执行 12593、12981 均在首条消息前因通讯录缺人失败。经确认仅移除周志明，其余 10 人和顺序保留。同步将原工作流的正式人数校验改为 10 人。缺失、重名、错误人数、群提交失败仍须告警。
+- 保留原工作流 ID、SSH 凭据引用、12:00 上海时间调度、五单位只读取数、逐人回执、非并发锁、按业务日防重、群路由与维护人告警。不增加任务入口，无业务库迁移。不重放这两期，不删除或更改原回执。
+- 验收使用独立输出目录执行 `--check-production`，检查人数、两张图片和未发送状态。发布记录与下次自然执行的状态分别核验，证据见 `outputs/CODEX_PROGRESS.md` 和 `outputs/logs/2027-01-02/eq-daily-recipients/`。回退时一并恢复原配置、同 ID 的工作流并检查激活状态，额外重启须另行确认。
